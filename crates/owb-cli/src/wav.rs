@@ -5,7 +5,7 @@
 //! dead-code lint is noise for this file only. Keep the allow scoped here.
 #![allow(dead_code)]
 
-use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
+use hound::{SampleFormat, WavSpec, WavWriter};
 use owb_core::frame::Frame;
 use std::io;
 use std::path::Path;
@@ -51,13 +51,8 @@ fn f32_to_i24(v: f32) -> i32 {
     }
 }
 
-/// Dequantise an integer PCM sample of `bits` bits to normalised `f32`.
-#[inline]
-fn i_to_f32(sample: i32, bits: u16) -> f32 {
-    let bits = bits.clamp(1, 32);
-    let scale = (1i64 << (bits - 1)) as f32;
-    sample as f32 / scale
-}
+/// The shared stereo WAV decode lives in `owb-audio::music` (the mixer's bed reader).
+pub use owb_audio::music::read_stereo;
 
 /// Write frames back to back as a 24-bit PCM stereo WAV at `fs`.
 ///
@@ -112,61 +107,6 @@ pub fn write_wav(path: &Path, frames: &[Frame], fs: f64) -> std::io::Result<()> 
     writer.finalize().map_err(to_io)
 }
 
-/// Read a stereo WAV into interleaved f32 samples (`[L0, R0, L1, R1, …]`) and its rate.
-///
-/// Non-stereo or unreadable input is an `io::Error`; 16/24-bit PCM and 32-bit float are
-/// accepted (whatever `hound` decodes as `Int`/`Float`), an odd sample count is a
-/// malformed stereo file.
-pub fn read_stereo(path: &Path) -> std::io::Result<(Vec<f32>, f64)> {
-    let mut reader = WavReader::open(path).map_err(to_io)?;
-    let spec = reader.spec();
-    if spec.channels != 2 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "expected a 2-channel (stereo) WAV, found {} channel(s)",
-                spec.channels
-            ),
-        ));
-    }
-
-    // Flatten to interleaved stereo f32.
-    let mut interleaved: Vec<f32> = Vec::new();
-    match spec.sample_format {
-        SampleFormat::Int => {
-            for sample in reader.samples::<i32>() {
-                interleaved.push(i_to_f32(sample.map_err(to_io)?, spec.bits_per_sample));
-            }
-        }
-        SampleFormat::Float => {
-            if spec.bits_per_sample != 32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "unsupported float WAV bit depth: {} (hound exposes 32-bit float only)",
-                        spec.bits_per_sample
-                    ),
-                ));
-            }
-            for sample in reader.samples::<f32>() {
-                interleaved.push(sample.map_err(to_io)?);
-            }
-        }
-    }
-
-    if interleaved.len() % 2 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "malformed stereo WAV: odd sample count ({})",
-                interleaved.len()
-            ),
-        ));
-    }
-
-    Ok((interleaved, spec.sample_rate as f64))
-}
-
 /// Read a stereo WAV into fixed-size frames (`n` samples each), returning (frames, fs).
 ///
 /// Interleaved left = X, right = Y; the last frame is zero-padded when the
@@ -211,6 +151,7 @@ pub fn read_wav(path: &Path, n: u32) -> std::io::Result<(Vec<Frame>, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hound::WavReader;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 

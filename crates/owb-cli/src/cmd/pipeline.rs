@@ -44,9 +44,8 @@ use owb_sim::render::{save_png, save_png_rgb};
 use owb_sim::{ScopeProfile, ScopeSim};
 
 use crate::wav::write_wav;
+use owb_audio::music::MusicBed;
 use owb_dsp::mix::{mix_into, MixGains};
-
-use super::music::MusicBed;
 
 pub(crate) use crate::cmd::args::{
     option_value, parse_beat, parse_beats, parse_bpm, parse_rate, parse_res, Fail, Look,
@@ -714,7 +713,10 @@ pub(crate) fn render(
     // mixer, so an offline render and a live run at the same position agree sample for
     // sample. Without `--music` the gains are the shape alone and `mix_into` is a no-op.
     let music = match &req.music {
-        Some(request) => Some(MusicBed::load(&request.path, req.fs)?),
+        Some(request) => Some(
+            MusicBed::load(&request.path, req.fs)
+                .map_err(|err| Fail::failed(format!("--music {err}")))?,
+        ),
         None => None,
     };
     let mix_gains = req

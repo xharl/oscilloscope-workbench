@@ -75,10 +75,50 @@ parser's message and the previous show stays loaded.
   while stopped jumps to the frame under the playhead.
 - **Gains**: host parameters read once per block, ramped per sample (5 ms at the host
   rate). Automate them straight from the DAW — no CC needed.
-- **Post-mix tap**: every output sample is copied into a lock-free ring
-  (`OwbMixPlug::drain_tap`): what a preview draws is the signal after the mix — the sum,
-  not the shape alone. (No embedded editor window, D7/D9; `owb project render --music
-  --out frame.png` is the same post-mix picture offline.)
+- **Post-mix tap + preview raster**: every output sample is copied into a lock-free ring
+  (`OwbMixPlug::drain_tap`), and `preview::MixPreview` drains it into an RGB8 scope frame
+  (`MixPreview::step(&plug)` → `frame_rgb()`, same raster rules as the show plugin's
+  `ScopePreview`: `(x, y)` clamped to ±1 mapped to a `raster²` square, trace colour added
+  with saturation). What the preview draws is the signal after the mix — the sum, not the
+  shape alone. No embedded editor window (D7/D9): the rasterizer is the host-free core an
+  `Editor` backend wraps, and `owb project render --music --out frame.png` is the same
+  post-mix picture offline.
+
+## Automation: host parameters or MIDI CC
+
+The four gains can be driven two ways, and they combine per channel:
+
+- **Host parameters** — `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r`
+  (automatable lanes in the DAW; the parameter value is the gain until a CC for that
+  channel arrives).
+- **MIDI CC** — CC 20 → shape X, CC 21 → shape Y, CC 22 → music left, CC 23 → music
+  right. A 7-bit value maps linearly to `0 ..= 2.0` (0 = silence, 64 ≈ unity, 127 = +6 dB).
+  Once a controller has been seen it overrides the parameter for its channel; the 5 ms
+  per-sample ramp turns each 1/127 step into a glide. Other CCs are ignored.
+
+```
+CC 20 -> mix.shape_x   |  CC 22 -> mix.music_l
+CC 21 -> mix.shape_y   |  CC 23 -> mix.music_r
+```
+
+## Standalone: `owb project play --music` and the GUI live run
+
+The same mixer without a DAW:
+
+```sh
+owb project play show.owb --music bed.wav [--mix-shape 0.7,0.7] [--mix-music 0.5,0.5]
+owb project play show.owb --dry --frames 240 --music bed.wav     # deterministic, no device
+```
+
+The bed is read and converted to 96 kHz (the live stream rate, stereo-linked) before the
+device opens, and every frame pushed to the device — and every frame a `--dry` run
+renders — is `frame(k) · gs + bed[k·n .. k·n+n] · gm`. A stopped transport still plays the
+music (the shape is the silence frame). The GUI live run (`live_start`) takes the same
+three options in `LiveOptions` — `music`, `mixShape`, `mixMusic` (camelCase) — and the
+live panel's **MUSIC / SHAPE / MUSIC G** fields send them; `LiveRunner::turn` does the
+mixing, so a GUI run, a CLI run and the plugin at the same frame agree sample for sample.
+The bed loader lives in `owb_audio::music::MusicBed` (shared by the CLI, the GUI and the
+plugin's sibling tools).
 
 ## Headroom
 
@@ -88,11 +128,13 @@ music 0.7) or use the DAW's gain staging / limiter after the plugin.
 
 ## Tests
 
-`cargo test -p owb-mix-plug` — 18 host-free tests (no DAW, no audio device): the block
+`cargo test -p owb-mix-plug` — 22 host-free tests (no DAW, no audio device): the block
 cursor and frame map (beat-0 play, frame roll, seek jump, backward seek recovery,
 starvation repeat, stopped hold, no-document music pass-through, non-finite input, gain
 ramp, post-mix tap), the producer (lookahead, seeks, idle when stopped), document + state
-round-trip with a refused malformed document, the layout/params/pin, and
+round-trip with a refused malformed document, the layout/params/pin, the CC mapping (CC
+20..=23 → the four gains, 0..=2.0, overrides over the parameters), the preview raster
+(post-mix pixel for pixel, not the shape alone, settings validation), and
 `live_output_matches_the_offline_rule_sample_for_sample` — the whole live path driven over
 three frames of the fixture against the offline `frame k ↔ (k+0.5)·bpf, bed k·n..k·n+n`
 rule.

@@ -2574,6 +2574,12 @@ pub struct LiveOptions {
     pub dry: bool,
     /// cpal output device id or name; absent = the host's default device.
     pub device: Option<String>,
+    /// Path to a stereo WAV music bed mixed into every frame (the CLI's `--music`).
+    pub music: Option<String>,
+    /// Per-channel gain on the shape pair `[X, Y]`, default 1,1 (`--mix-shape`).
+    pub mix_shape: Option<[f32; 2]>,
+    /// Per-channel gain on the music pair `[left, right]`, default 1,1 (`--mix-music`).
+    pub mix_music: Option<[f32; 2]>,
 }
 
 /// One output device, as `live_devices` lists it.
@@ -2756,6 +2762,10 @@ struct LiveRunner {
     /// Set by the live thread once the device is open.
     device: Option<String>,
     underruns: u64,
+    /// The music bed (`music`), already converted to `LIVE_FS`; `None` = shape only.
+    music: Option<owb_audio::music::MusicBed>,
+    /// The mixer gains (`mixShape` / `mixMusic`, default 1,1 each).
+    mix_gains: owb_dsp::mix::MixGains,
 }
 
 impl LiveRunner {
@@ -2799,6 +2809,35 @@ impl LiveRunner {
                     .to_string(),
             );
         }
+
+        // Mixer options: the music bed is read and converted to LIVE_FS here, before any
+        // device or port is touched (the CLI's order), and the gains are range-checked.
+        let music = match options.music.as_deref() {
+            Some("") => return Err("live: music must not be empty".to_string()),
+            Some(path) => Some(
+                owb_audio::music::MusicBed::load(Path::new(path), LIVE_FS)
+                    .map_err(|err| format!("live: music {err}"))?,
+            ),
+            None => None,
+        };
+        let mix_shape = options.mix_shape.unwrap_or([1.0, 1.0]);
+        let mix_music = options.mix_music.unwrap_or([1.0, 1.0]);
+        for (name, g) in [
+            ("mixShape", mix_shape[0]),
+            ("mixShape", mix_shape[1]),
+            ("mixMusic", mix_music[0]),
+            ("mixMusic", mix_music[1]),
+        ] {
+            if !(g.is_finite() && g.abs() <= 8.0) {
+                return Err(format!(
+                    "live: {name} gain {g} is out of range (|g| <= 8)"
+                ));
+            }
+        }
+        if options.mix_music.is_some() && music.is_none() {
+            return Err("live: mixMusic needs music (a stereo WAV path)".to_string());
+        }
+        let mix_gains = owb_dsp::mix::MixGains::new(mix_shape, mix_music);
 
         let text = fs::read_to_string(path).map_err(|err| format!("live: read {path}: {err}"))?;
         let mut project =
@@ -2852,6 +2891,8 @@ impl LiveRunner {
             last_bpm: project_bpm,
             device: None,
             underruns: 0,
+            music,
+            mix_gains,
         })
     }
 
@@ -2936,7 +2977,14 @@ impl LiveRunner {
                 self.session.on_midi(&msg, now_secs, self.quantise);
             }
         }
-        let frame = self.session.frame_now(now_secs)?;
+        let mut frame = self.session.frame_now(now_secs)?;
+        // The mixer: frame k (the count before this one) takes bed samples k·n .. k·n+n and
+        // sums them into the shape (shape·gs + music·gm) — the offline `--music` rule. A
+        // stopped transport still plays the music (the shape is the silence frame).
+        if let Some(bed) = &self.music {
+            let target = frame.get_or_insert_with(|| Frame::new(0, self.n));
+            owb_dsp::mix::mix_into(&mut target.xy, bed.frame(self.frames, self.n), self.mix_gains);
+        }
         self.frames += 1;
         if frame.is_none() {
             self.silent += 1;
@@ -7270,5 +7318,86 @@ mod tests {
             "the exported PNG bytes must be the Show frame"
         );
         let _ = fs::remove_file(&path);
+    }
+
+    /// A 24-bit stereo WAV at `rate`: both channels `(i % 97) / 128 - 0.5`.
+    fn write_bed_wav(path: &Path, rate: u32, pairs: usize) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).expect("create the bed");
+        let scale = 8_388_608.0f32;
+        for i in 0..pairs {
+            let v = ((i % 97) as f32) / 128.0 - 0.5;
+            w.write_sample((v * scale).round() as i32).unwrap();
+            w.write_sample((v * scale).round() as i32).unwrap();
+        }
+        w.finalize().expect("finalise the bed");
+    }
+
+    fn bed_value(i: usize) -> f32 {
+        ((i % 97) as f32) / 128.0 - 0.5
+    }
+
+    /// The GUI live twin of `owb project play --music`: the bed is summed into every frame
+    /// with the offline rule (frame k = bed samples k·n .. k·n+n, shape·gs + music·gm).
+    #[test]
+    fn live_runner_sums_a_music_bed_into_the_frames() {
+        let path = live_path();
+        let bed = std::env::temp_dir().join(format!(
+            "owb-gui-live-bed-{}.wav",
+            std::process::id()
+        ));
+        write_bed_wav(&bed, 96_000, 4_000);
+        let options = LiveOptions {
+            dry: true,
+            music: Some(bed.to_string_lossy().into_owned()),
+            mix_shape: Some([0.0, 0.0]),
+            mix_music: Some([1.0, 1.0]),
+            ..LiveOptions::default()
+        };
+        let mut runner = LiveRunner::prepare(&path, &options).expect("the run prepares");
+        runner.start_transport();
+        let dt = runner.dt;
+        let n = runner.n as usize;
+        let f0 = runner
+            .turn(0.0)
+            .expect("frame 0 renders")
+            .expect("a beat at t = 0");
+        runner.advance(dt);
+        let f1 = runner.turn(dt).expect("frame 1 renders").expect("a beat");
+
+        // Shape gain 0: the frame is the bed alone, frame k from bed pair k·n.
+        for i in 0..8 {
+            assert!(
+                (f0.xy[2 * i] - bed_value(i)).abs() < 1e-6,
+                "frame 0 pair {i}: {} != {}",
+                f0.xy[2 * i],
+                bed_value(i)
+            );
+            assert!(
+                (f1.xy[2 * i] - bed_value(n + i)).abs() < 1e-6,
+                "frame 1 pair {i} comes from bed pair n + i"
+            );
+        }
+        let _ = std::fs::remove_file(&bed);
+
+        // A missing bed is refused at prepare, before any device or transport.
+        let bad = LiveOptions {
+            dry: true,
+            music: Some("/nonexistent/owb-gui-bed-missing.wav".to_string()),
+            ..LiveOptions::default()
+        };
+        assert!(LiveRunner::prepare(&path, &bad).is_err());
+        // mixMusic without music is refused too.
+        let orphan = LiveOptions {
+            dry: true,
+            mix_music: Some([1.0, 1.0]),
+            ..LiveOptions::default()
+        };
+        assert!(LiveRunner::prepare(&path, &orphan).is_err());
     }
 }

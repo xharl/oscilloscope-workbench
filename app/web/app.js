@@ -3678,7 +3678,7 @@
   function liveControlsDisabled(disabled) {
     // #wbBpm too (#109): Go live reads the tempo once at start; editing it during a run
     // changed the field but not the transport (readout stayed on the old bpm).
-    for (const sel of ['#wbClock', '#wbMidiPort', '#wbOscPort', '#wbQuantise', '#wbDevice', '#wbDry', '#wbRefreshPorts', '#wbRewind', '#wbPlay', '#wbBeat', '#wbBpm']) {
+    for (const sel of ['#wbClock', '#wbMidiPort', '#wbOscPort', '#wbQuantise', '#wbDevice', '#wbDry', '#wbRefreshPorts', '#wbRewind', '#wbPlay', '#wbBeat', '#wbBpm', '#wbMusic', '#wbMixShape', '#wbMixMusic']) {
       const el = $(sel);
       if (el) el.disabled = disabled;
     }
@@ -3792,14 +3792,29 @@
     if (notes.length) wbMsg(notes.join(' · '));
   }
 
+  // A `--music` gain field: empty = default (null), one number = both channels, `gx,gy`.
+  function wbGainPair(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return null;
+    const parts = text.split(',').map((p) => Number(p.trim()));
+    if (parts.length < 1 || parts.length > 2 || parts.some((v) => !Number.isFinite(v))) {
+      throw new Error(`gain "${text}" must be a number or gx,gy`);
+    }
+    return parts.length === 1 ? [parts[0], parts[0]] : [parts[0], parts[1]];
+  }
+
   function wbLiveOptions() {
     const doc = wbp().doc;
     const clock = $('#wbClock').value;
     const port = $('#wbMidiPort').value;
     const device = $('#wbDevice').value;
     const oscPort = Math.max(0, Math.min(65535, Math.round(Number($('#wbOscPort').value) || 0)));
+    const music = String($('#wbMusic').value || '').trim();
     return {
       clock,
+      music: music || null,
+      mixShape: wbGainPair($('#wbMixShape').value),
+      mixMusic: wbGainPair($('#wbMixMusic').value),
       bpm: clock === 'internal' ? clampWbBpm($('#wbBpm').value, doc.bpm) : null,
       midiPort: clock === 'midi' && port ? port : null,
       quantise: $('#wbQuantise').value,
@@ -3826,7 +3841,14 @@
       }
       doc = wbp().doc || doc;
     }
-    const options = wbLiveOptions();
+    let options;
+    try {
+      options = wbLiveOptions();
+    } catch (err) {
+      wbMsg(errText(err));
+      showStageError(errText(err));
+      return;
+    }
     if (options.dry && options.clock === 'midi') {
       wbMsg('dry steps the internal clock: switch CLOCK to internal (or uncheck dry)');
       showStageError('dry steps the internal clock: switch CLOCK to internal (or uncheck dry)');

@@ -1655,6 +1655,7 @@ name = "owb-audio"
 version = "0.2.0-beta.1"
 dependencies = [
  "cpal",
+ "hound",
  "owb-core",
  "owb-dsp",
  "rtrb",

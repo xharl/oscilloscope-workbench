@@ -502,6 +502,169 @@ fn a_backward_seek_clears_out_of_order_entries_and_recovers() {
     assert_eq!(shared.want(), 3, "asking for frame 3 next");
 }
 
+// ---- MIDI CC → gain ---------------------------------------------------------------------
+
+#[test]
+fn cc_20_to_23_drive_the_four_gains() {
+    assert_eq!(cc::cc_index(cc::CC_SHAPE_X), Some(0));
+    assert_eq!(cc::cc_index(cc::CC_SHAPE_Y), Some(1));
+    assert_eq!(cc::cc_index(cc::CC_MUSIC_L), Some(2));
+    assert_eq!(cc::cc_index(cc::CC_MUSIC_R), Some(3));
+    assert_eq!(
+        (
+            cc::CC_SHAPE_X,
+            cc::CC_SHAPE_Y,
+            cc::CC_MUSIC_L,
+            cc::CC_MUSIC_R
+        ),
+        (20, 21, 22, 23)
+    );
+    assert_eq!(cc::cc_index(0), None);
+    assert_eq!(
+        cc::cc_index(74),
+        None,
+        "an unmapped controller is left alone"
+    );
+
+    assert_eq!(cc::cc_gain(0), 0.0);
+    assert_eq!(cc::cc_gain(127), cc::CC_GAIN_MAX);
+    assert!((cc::cc_gain(64) - 64.0 / 127.0 * 2.0).abs() < 1e-7);
+    assert_eq!(cc::cc_gain(200), cc::CC_GAIN_MAX, "values above 127 clamp");
+
+    let mut overrides = [None; 4];
+    assert!(cc::apply_cc(&mut overrides, 22, 127));
+    assert_eq!(overrides, [None, None, Some(2.0), None]);
+    assert!(
+        !cc::apply_cc(&mut overrides, 7, 100),
+        "CC 7 (channel volume) is not a mixer CC"
+    );
+    assert_eq!(overrides, [None, None, Some(2.0), None]);
+
+    let params = MixGains::new([1.0, 1.0], [1.0, 1.0]);
+    let gains = cc::gains_with_overrides(params, &overrides);
+    assert_eq!(
+        gains.shape,
+        [1.0, 1.0],
+        "no CC on the shape: the params apply"
+    );
+    assert_eq!(gains.music, [2.0, 1.0], "music left follows CC 22");
+
+    // A CC of 0 silences only its channel.
+    let mut zero = [None; 4];
+    cc::apply_cc(&mut zero, 20, 0);
+    let gains = cc::gains_with_overrides(params, &zero);
+    assert_eq!(gains.shape, [0.0, 1.0]);
+    assert_eq!(gains.music, [1.0, 1.0]);
+}
+
+#[test]
+fn host_cc_values_scale_to_the_seven_bit_range() {
+    assert_eq!(cc::unit_to_u7(0.0), 0);
+    assert_eq!(cc::unit_to_u7(1.0), 127);
+    assert_eq!(cc::unit_to_u7(0.5), 64);
+    assert_eq!(cc::unit_to_u7(2.0), 127, "over-range clamps");
+    assert_eq!(cc::unit_to_u7(-1.0), 0);
+    assert_eq!(cc::unit_to_u7(f32::NAN), 0, "NaN reads as 0");
+}
+
+// ---- the post-mix preview --------------------------------------------------------------
+
+/// Process 4 samples through a default plugin (one frame in its ring, the music input
+/// constant 0.5) with the given gains and return the preview raster after one step.
+fn preview_after(shape_gain: f32, music_gain: f32) -> Vec<u8> {
+    let mut plug = OwbMixPlug::default();
+    {
+        let mut slot = plug.pending_ring.lock().unwrap();
+        let mut ring = slot.take().expect("the pending ring producer");
+        ring.push((0, test_frame(0))).unwrap();
+    }
+    // The audio side is driven directly (the host-param read lives in `Plugin::process`).
+    plug.rt.set_ramp_len(0);
+    plug.rt.set_gains(MixGains::new(
+        [shape_gain, shape_gain],
+        [music_gain, music_gain],
+    ));
+    plug.shared.set_n(N);
+    let mut l = vec![0.5f32; 4];
+    let mut r = vec![0.5f32; 4];
+    let view = BlockView {
+        playing: true,
+        bpm: BPM,
+        pos_beats: 0.0,
+        fs: FS,
+    };
+    plug.rt
+        .process(&mut [&mut l[..], &mut r[..]], &view, &plug.shared);
+
+    let mut preview = MixPreview::new(PreviewSettings {
+        raster: 32,
+        fps: 30.0,
+    })
+    .expect("32x32 preview");
+    assert_eq!(
+        preview.step(&plug),
+        8,
+        "4 post-mix pairs drawn from the tap"
+    );
+    preview.frame_rgb().to_vec()
+}
+
+#[test]
+fn the_preview_draws_the_post_mix_signal_not_the_shape() {
+    let music_only = preview_after(0.0, 1.0);
+    // (0.5, 0.5) at raster 32: col = round(0.75·31) = 23, row = round(0.25·31) = 8;
+    // four hits of the trace colour (32, 96, 64), saturating.
+    let px = (8 * 32 + 23) * 3;
+    assert_eq!(
+        &music_only[px..px + 3],
+        &[128, 255, 255],
+        "the music landed on its pixel"
+    );
+    assert_eq!(music_only.len(), 32 * 32 * 3);
+
+    let shape_only = preview_after(1.0, 0.0);
+    assert_ne!(
+        shape_only, music_only,
+        "the preview follows the mix, not the shape alone"
+    );
+    // With the shape gain at 8 (the fixture's tiny deflection reaches the 32-px grid),
+    // both signals land: a raster unlike either alone.
+    let both = preview_after(8.0, 1.0);
+    assert_ne!(both, shape_only);
+    assert_ne!(both, music_only);
+}
+
+#[test]
+fn the_preview_validates_its_settings_and_clears_to_background() {
+    assert!(MixPreview::new(PreviewSettings {
+        raster: 16,
+        fps: 30.0
+    })
+    .is_err());
+    assert!(MixPreview::new(PreviewSettings {
+        raster: 32,
+        fps: f64::NAN
+    })
+    .is_err());
+    let mut preview = MixPreview::new(PreviewSettings {
+        raster: 32,
+        fps: 30.0,
+    })
+    .unwrap();
+    preview.draw(&[0.0, 0.0, f32::NAN, 0.0]);
+    assert_ne!(preview.frame_rgb(), &vec![0u8; 32 * 32 * 3][..]);
+    preview.clear();
+    assert_eq!(preview.frame_rgb(), &vec![0u8; 32 * 32 * 3][..]);
+    preview
+        .set_settings(PreviewSettings {
+            raster: 64,
+            fps: 60.0,
+        })
+        .unwrap();
+    assert_eq!(preview.frame_rgb().len(), 64 * 64 * 3);
+    assert_eq!(preview.settings().raster, 64);
+}
+
 // ---- document + state ------------------------------------------------------------------
 
 #[test]

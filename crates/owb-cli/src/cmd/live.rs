@@ -115,7 +115,8 @@ fn usage() -> &'static str {
     "usage: owb project play <file.owb> [--clock <internal|midi>] [--midi-port <name>]\n\
      \x20                     [--device <id>] [--seconds <S> | --frames <N>]\n\
      \x20                     [--bpm <tempo>] [--quantise <now|beat|bar>]\n\
-     \x20                     [--lead-ms <ms>]\n\
+     \x20                     [--lead-ms <ms>] [--music <file.wav>]\n\
+     \x20                     [--mix-shape <g|gx,gy>] [--mix-music <g|gl,gr>]\n\
      \x20      owb project play --list-devices | --list-ports\n\n\
      Plays a .owb project live: a beat source (the internal clock, or an incoming MIDI\n\
      clock) drives the project's Session and every frame (n samples at 96000 Hz) goes to\n\
@@ -131,6 +132,9 @@ fn usage() -> &'static str {
      --bpm <tempo>       internal clock tempo override, 20..=300\n  \
      --lead-ms <ms>      produce frames this far ahead of the device (internal clock only;\n\
      \x20                    default 100, 0 = no lead: one frame queued, no headroom)\n  \
+     --music <file.wav>  mix this stereo WAV (the music signal) into every frame\n  \
+     --mix-shape <g>     shape gain, one value or gx,gy, default 1,1 (|g| <= 8)\n  \
+     --mix-music <g>     music gain, one value or gl,gr, default 1,1 with --music (|g| <= 8)\n  \
      --quantise <when>   when cue triggers apply: now, beat (default) or bar\n  \
      --list-devices      print the host's output devices and exit\n  \
      --list-ports        print the host's MIDI input ports and exit\n  \
@@ -238,6 +242,12 @@ struct Args {
     /// `--lead-ms`: production lead in milliseconds (internal clock only;
     /// `None` = [`DEFAULT_LEAD_MS`]).
     lead_ms: Option<f64>,
+    /// `--music`: a stereo WAV mixed into every frame (the music signal).
+    music: Option<PathBuf>,
+    /// `--mix-shape`: per-channel gain on the shape pair (X, Y), default 1,1.
+    mix_shape: [f32; 2],
+    /// `--mix-music`: per-channel gain on the music pair (left → X, right → Y).
+    mix_music: Option<[f32; 2]>,
     quantise: When,
     list_devices: bool,
     list_ports: bool,
@@ -253,6 +263,9 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
     let mut seconds: Option<f64> = None;
     let mut bpm: Option<f64> = None;
     let mut lead_ms: Option<f64> = None;
+    let mut music: Option<PathBuf> = None;
+    let mut mix_shape: [f32; 2] = [1.0, 1.0];
+    let mut mix_music: Option<[f32; 2]> = None;
     let mut quantise = When::Beat;
     let mut list_devices = false;
     let mut list_ports = false;
@@ -321,6 +334,19 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
                 }
                 lead_ms = Some(ms);
             }
+            "--music" => {
+                music = Some(PathBuf::from(option_value(
+                    args, &mut i, inline, "--music",
+                )?))
+            }
+            "--mix-shape" => {
+                let v = option_value(args, &mut i, inline, "--mix-shape")?;
+                mix_shape = super::pipeline::parse_gain_pair(&v, "--mix-shape")?;
+            }
+            "--mix-music" => {
+                let v = option_value(args, &mut i, inline, "--mix-music")?;
+                mix_music = Some(super::pipeline::parse_gain_pair(&v, "--mix-music")?);
+            }
             "--quantise" => {
                 let v = option_value(args, &mut i, inline, "--quantise")?;
                 quantise = When::parse(&v)?;
@@ -375,6 +401,15 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
             "missing <file.owb> (or use --list-devices / --list-ports)",
         ));
     }
+    let music = match music {
+        Some(p) if p.as_os_str().is_empty() => {
+            return Err(Fail::usage("--music must not be empty"))
+        }
+        other => other,
+    };
+    if mix_music.is_some() && music.is_none() {
+        return Err(Fail::usage("--mix-music needs --music <file.wav>"));
+    }
 
     Ok(Args {
         input,
@@ -384,11 +419,52 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
         bound,
         bpm,
         lead_ms,
+        music,
+        mix_shape,
+        mix_music,
         quantise,
         list_devices,
         list_ports,
         dry,
     })
+}
+
+/// The `--music` bed for a run: read and converted to the stream rate before any input
+/// opens (a missing or unreadable bed never leaves a device open).
+fn load_music(args: &Args, fs: f64) -> Result<Option<owb_audio::music::MusicBed>, Fail> {
+    match &args.music {
+        Some(path) => owb_audio::music::MusicBed::load(path, fs)
+            .map(Some)
+            .map_err(|err| Fail::failed(format!("--music {err}"))),
+        None => Ok(None),
+    }
+}
+
+/// The gains the run mixes with (`--mix-shape` / `--mix-music`; music 1,1 by default).
+fn mix_gains(args: &Args) -> owb_dsp::mix::MixGains {
+    owb_dsp::mix::MixGains::new(args.mix_shape, args.mix_music.unwrap_or([1.0, 1.0]))
+}
+
+/// The line naming the music bed and the gains, printed by both the dry and the live run.
+fn music_line(
+    args: &Args,
+    bed: &owb_audio::music::MusicBed,
+    gains: owb_dsp::mix::MixGains,
+) -> String {
+    let path = args
+        .music
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    format!(
+        "owb project play: music {path} ({} stereo pairs at {} Hz, shape {},{} / music {},{} gains)",
+        bed.pairs(),
+        DEFAULT_FS,
+        gains.shape[0],
+        gains.shape[1],
+        gains.music[0],
+        gains.music[1]
+    )
 }
 
 /// What one completed run did (the structured counterpart of the printed lines).
@@ -918,7 +994,13 @@ fn dry_run(
         Some(frames) => frames,
         None => one_pass_frames(info.total_beats, beats_per_frame, dt)?,
     };
+    // The bed loads before the header: an unreadable `--music` prints no header.
+    let music = load_music(args, DEFAULT_FS)?;
+    let gains = mix_gains(args);
     let _ = writeln!(out, "{}", info.header(args, "dry run (no device)"));
+    if let Some(bed) = &music {
+        let _ = writeln!(out, "{}", music_line(args, bed, gains));
+    }
 
     let mut reporter = Reporter::new(info.bar_beats, &info.cue_names, &info.cue_starts);
     let mut outcome = info.outcome(true);
@@ -929,7 +1011,13 @@ fn dry_run(
         // sums `dt` in f64, so a beat that should sit exactly on a cue start can land a few
         // ULPs below it and the cut shows one frame later (see the module docs).
         match session.frame_now(clock) {
-            Ok(Some(_frame)) => {}
+            Ok(Some(mut frame)) => {
+                // The same slice-and-sum the live run and `project render --music` do:
+                // the frame is then dropped (dry), the engine and the bed still work.
+                if let Some(bed) = &music {
+                    owb_dsp::mix::mix_into(&mut frame.xy, bed.frame(k, info.n), gains);
+                }
+            }
             Ok(None) => outcome.silent += 1,
             Err(err) => return Err(Fail::failed(format!("cannot render frame {k}: {err}"))),
         }
@@ -978,6 +1066,11 @@ fn live_run(
     // A bound that cannot be converted is a usage error and must not open anything.
     let limit = bound_frames(args.bound, dt)?;
 
+    // The music bed first too: a missing or unreadable file fails like a dead MIDI port,
+    // before any device is opened or a header is printed.
+    let music = load_music(args, fs)?;
+    let gains = mix_gains(args);
+
     // Inputs first (no output yet): a dead MIDI port never opens the device, and a dead
     // device never leaves a header behind.
     let mut midi = match args.clock {
@@ -1014,6 +1107,9 @@ fn live_run(
         "owb project play: device {device_label} @ {fs} Hz stereo {:?}",
         sink.sample_format()
     );
+    if let Some(bed) = &music {
+        let _ = writeln!(out, "{}", music_line(args, bed, gains));
+    }
 
     let mut reporter = Reporter::new(info.bar_beats, &info.cue_names, &info.cue_starts);
     let mut outcome = info.outcome(false);
@@ -1060,15 +1156,22 @@ fn live_run(
                 break;
             }
         };
-        let picture = match &frame {
+        // The mixer: frame k takes bed samples k·n .. k·n+n and sums them into the shape
+        // (shape·gs + music·gm) — the offline `--music` rule, so a live run and a render
+        // of the same project at the same frame agree sample for sample. A stopped
+        // transport still plays the music (the shape is the silence frame).
+        let mut picture = match frame {
             Some(frame) => frame,
             None => {
                 // Stopped (or a MIDI clock that has not locked): keep the stream fed.
                 outcome.silent += 1;
-                &silence
+                silence.clone()
             }
         };
-        if let Err(err) = push_frame(&mut sink, picture) {
+        if let Some(bed) = &music {
+            owb_dsp::mix::mix_into(&mut picture.xy, bed.frame(k, n), gains);
+        }
+        if let Err(err) = push_frame(&mut sink, &picture) {
             failed = Some(err);
             break;
         }
@@ -1879,6 +1982,9 @@ mod tests {
             "--frames",
             "--bpm",
             "--lead-ms",
+            "--music",
+            "--mix-shape",
+            "--mix-music",
             "--quantise",
             "--list-devices",
             "--list-ports",
@@ -1952,5 +2058,102 @@ mod tests {
                 .code,
             2
         );
+    }
+
+    #[test]
+    fn live_music_flags_parse_and_are_validated() {
+        let a = parse_args(&args(&[
+            "x.owb",
+            "--music",
+            "bed.wav",
+            "--mix-shape",
+            "0.5,0.25",
+            "--mix-music",
+            "1",
+        ]))
+        .expect("music flags parse");
+        assert_eq!(a.music.as_deref(), Some(Path::new("bed.wav")));
+        assert_eq!(a.mix_shape, [0.5, 0.25]);
+        assert_eq!(
+            a.mix_music,
+            Some([1.0, 1.0]),
+            "one value sets both channels"
+        );
+        let d = parse_args(&args(&["x.owb"])).expect("defaults");
+        assert!(d.music.is_none(), "no bed by default");
+        assert_eq!(d.mix_shape, [1.0, 1.0]);
+        assert!(d.mix_music.is_none());
+        for bad in [
+            vec!["x.owb", "--mix-music", "1"],
+            vec!["x.owb", "--music", "b.wav", "--mix-shape", "9"],
+            vec!["x.owb", "--music", "b.wav", "--mix-shape", "1,2,3"],
+            vec!["x.owb", "--music", ""],
+        ] {
+            assert_eq!(
+                parse_args(&args(&bad)).unwrap_err().code,
+                2,
+                "{bad:?} is a usage error"
+            );
+        }
+    }
+
+    /// A 24-bit stereo WAV at 96 kHz: both channels `(i % 97) / 128 - 0.5`.
+    fn write_bed(path: &Path, pairs: usize) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 96_000,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).expect("create the bed");
+        let scale = 8_388_608.0f32;
+        for i in 0..pairs {
+            let s = ((i % 97) as f32) / 128.0 - 0.5;
+            w.write_sample((s * scale).round() as i32).unwrap();
+            w.write_sample((s * scale).round() as i32).unwrap();
+        }
+        w.finalize().expect("finalise the bed");
+    }
+
+    #[test]
+    fn live_dry_with_a_music_bed_reports_it_and_a_missing_bed_is_exit_1() {
+        let mut scratch = Scratch::new("livemusic");
+        let input = write_project(&mut scratch, &project("tiny"));
+        let i = input.to_str().unwrap().to_string();
+        let bed = scratch.file("music.wav", "");
+        write_bed(&bed, 5_000);
+        let m = bed.to_str().unwrap().to_string();
+
+        let (text, outcome) = run_ok(&args(&[
+            &i,
+            "--dry",
+            "--frames",
+            "4",
+            "--music",
+            &m,
+            "--mix-shape",
+            "0.5,0.5",
+            "--mix-music",
+            "0.25",
+        ]));
+        assert_eq!(outcome.frames, 4);
+        assert!(
+            text.contains("music ") && text.contains("music.wav"),
+            "the run names the bed: {text}"
+        );
+        assert!(
+            text.contains("shape 0.5,0.5 / music 0.25,0.25 gains"),
+            "the run names the gains: {text}"
+        );
+
+        let (code, _, _) = run_capture(&args(&[
+            &i,
+            "--dry",
+            "--frames",
+            "2",
+            "--music",
+            "/nonexistent/owb-live-bed-missing.wav",
+        ]));
+        assert_exit(code, 1);
     }
 }

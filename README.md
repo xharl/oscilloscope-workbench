@@ -180,6 +180,7 @@ cargo run --release -p owb-cli -- convert star.svg --out star.png --wav star.wav
 cargo run --release -p owb-cli -- osc render demo.osc --out osc.png --wav osc.wav  # one oscillation
 cargo run --release -p owb-cli -- project render demo.owb --out beat.png --wav show.wav --beat 10
 cargo run --release -p owb-cli -- project play demo.owb --dry --frames 240        # timeline dry-run
+cargo run --release -p owb-cli -- project play demo.owb --music bed.wav          # live shape + music bed
 cargo run --release -p owb-cli -- project play demo.owb --clock midi --midi-port "loopMIDI Port 0"
 cargo run --release -p owb-cli -- show demo.owb --dry --out show.png --control show.jsonl   # headless show
 cargo run --release -p owb-cli -- scope demo.owb --port 8099                     # live show preview, http://127.0.0.1:8099/

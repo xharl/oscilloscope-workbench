@@ -368,6 +368,18 @@
                 <label class="mini-label" for="wbDevice">DEVICE</label>
                 <select class="select dark compact" id="wbDevice"><option value="">default</option></select>
               </span>
+              <span class="wb-field">
+                <label class="mini-label" for="wbMusic">MUSIC</label>
+                <input type="text" class="inline-input" id="wbMusic" placeholder="bed.wav" title="Stereo WAV mixed into every frame like `owb project play --music` (frame k = bed samples k·n..k·n+n); empty = shape only" />
+              </span>
+              <span class="wb-field">
+                <label class="mini-label" for="wbMixShape">SHAPE</label>
+                <input type="text" class="inline-input" id="wbMixShape" placeholder="1,1" title="Shape gain: one value or gx,gy (|g| <= 8)" />
+              </span>
+              <span class="wb-field">
+                <label class="mini-label" for="wbMixMusic">MUSIC G</label>
+                <input type="text" class="inline-input" id="wbMixMusic" placeholder="1,1" title="Music gain: one value or gl,gr (|g| <= 8); needs MUSIC" />
+              </span>
               <span class="wb-live-read" id="wbLiveRead">no live run</span>
             </div>
           </div>

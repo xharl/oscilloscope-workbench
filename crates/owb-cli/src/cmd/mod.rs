@@ -5,8 +5,6 @@ pub(crate) mod args;
 pub mod bench;
 pub mod convert;
 pub mod live;
-/// The `--music` music bed: stereo WAV → render rate → per-frame slices for the mixer.
-pub(crate) mod music;
 pub mod osc;
 /// The render pipeline `owb osc render` and `owb project render` share (issue #33).
 pub mod pipeline;

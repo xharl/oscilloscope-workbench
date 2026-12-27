@@ -37,10 +37,16 @@ owb-project = { path = "../../crates/owb-project" }
 # Both are workspace path crates, so the Windows-gnu `cargo check --tests` links the
 # backends CI already builds for `owb-cli`; the OSC surface is std-only.
 owb-audio = { path = "../../crates/owb-audio" }
+# The mixer arithmetic (`MixGains`, `mix_into`) and the music bed (`owb_audio::music`).
+owb-dsp = { path = "../../crates/owb-dsp" }
 owb-control = { path = "../../crates/owb-control" }
 # Parameter registry: the GUI's parameter table, ranges and defaults come from
 # `owb-params` — one source of truth shared with the graph, host and show surfaces.
 owb-params = { path = "../../crates/owb-params" }
+
+[dev-dependencies]
+# The GUI live-music test writes a 24-bit stereo bed WAV.
+hound = "3.5.1"
 
 [profile.release]
 opt-level = 3

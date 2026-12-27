@@ -68,8 +68,10 @@ use std::sync::{Arc, Mutex};
 
 use nih_plug::prelude::*;
 
+pub mod cc;
 pub mod doc;
 pub mod params;
+pub mod preview;
 pub mod producer;
 pub mod rt;
 pub mod shared;
@@ -79,6 +81,7 @@ mod tests;
 
 pub use doc::{build_timeline, DocState, Timeline};
 pub use params::{MixParams, MIX_PARAM_IDS, STATE_OWB_KEY};
+pub use preview::{MixPreview, PreviewSettings};
 pub use producer::Producer;
 pub use rt::{BlockView, MixRt, RingEntry};
 pub use shared::Shared;
@@ -133,6 +136,9 @@ pub struct OwbMixPlug {
     stop: Arc<AtomicBool>,
     producer_started: bool,
     sample_rate: f64,
+    /// Per-channel CC gain overrides (`cc::apply_cc` fills one slot per controller seen;
+    /// `None` = the host parameter is the gain). Audio-thread local, no lock.
+    cc: [Option<f32>; 4],
 }
 
 impl Default for OwbMixPlug {
@@ -152,6 +158,7 @@ impl Default for OwbMixPlug {
             stop: Arc::new(AtomicBool::new(false)),
             producer_started: false,
             sample_rate: FALLBACK_FS,
+            cc: [None; 4],
         }
     }
 }
@@ -227,7 +234,8 @@ impl Plugin for OwbMixPlug {
         ..AudioIOLayout::const_default()
     }];
 
-    const MIDI_INPUT: MidiConfig = MidiConfig::None;
+    /// MIDI CCs in: CC 20..=23 drive the four gains (`cc::CC_SHAPE_X` .. `CC_MUSIC_R`).
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
     const MIDI_OUTPUT: MidiConfig = MidiConfig::None;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
@@ -275,8 +283,9 @@ impl Plugin for OwbMixPlug {
         true
     }
 
-    /// Audio thread: read the host transport, aim the gains at the host parameters and
-    /// run the mixer over the block in place. No locks, no allocation, no logging.
+    /// Audio thread: read the host transport, fold the block's MIDI CCs into the gain
+    /// overrides (CC 20..=23), aim the gains and run the mixer over the block in place.
+    /// No locks, no allocation, no logging.
     fn process(
         &mut self,
         buffer: &mut Buffer,
@@ -290,7 +299,15 @@ impl Plugin for OwbMixPlug {
             pos_beats: transport.pos_beats().unwrap_or(0.0),
             fs: resolve_fs(f64::from(transport.sample_rate), self.sample_rate),
         };
-        self.rt.set_gains(self.params.gains());
+        // MIDI CCs arrive at block granularity (SAMPLE_ACCURATE_AUTOMATION is false);
+        // the per-sample ramp glides to each new target.
+        while let Some(event) = context.next_event() {
+            if let NoteEvent::MidiCC { cc, value, .. } = event {
+                crate::cc::apply_cc(&mut self.cc, cc, crate::cc::unit_to_u7(value));
+            }
+        }
+        let target = crate::cc::gains_with_overrides(self.params.gains(), &self.cc);
+        self.rt.set_gains(target);
         self.rt.process(buffer.as_slice(), &view, &self.shared);
         ProcessStatus::Normal
     }

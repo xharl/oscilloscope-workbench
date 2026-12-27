@@ -46,6 +46,22 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   - Post-mix tap ring (`OwbMixPlug::drain_tap`): the preview feed is the output after the
     mix, not the shape alone.
   - `docs/mix.md`: reference, DAW install/load, headroom, tests.
+- **Mixer — remaining surfaces** (`owb-mix-plug`, `owb project play`, GUI live):
+  - `owb-mix-plug::preview::{MixPreview, PreviewSettings}`: the post-mix preview rasterizer
+    — drains the plugin's post-mix tap (`drain_tap`) into an RGB8 scope frame (32..=1024 px,
+    the show plugin's raster rules). The preview draws the mixed output, not the shape.
+  - `owb-mix-plug::cc`: MIDI CC 20..=23 drive the four gains directly (0..=2.0 linear per
+    7-bit value; once seen, a CC overrides its channel's host parameter; the 5 ms ramp
+    glides between steps). `MIDI_INPUT` is now `MidiCCs`.
+  - `owb project play --music <wav> [--mix-shape g|gx,gy] [--mix-music g|gl,gr]`: the
+    standalone live mixer — the bed (converted to 96 kHz) is summed into every frame pushed
+    to the device (and into the frames a `--dry` run renders) with the offline rule; a
+    stopped transport still plays the music. The header names the bed and the gains.
+  - GUI live (`live_start` / `LiveOptions`): `music`, `mixShape`, `mixMusic` options and
+    the live panel's MUSIC / SHAPE / MUSIC G fields; `LiveRunner::turn` mixes the bed into
+    every frame (dry and device).
+  - `owb_audio::music::MusicBed` (with `read_stereo`): the bed loader moved from `owb-cli`
+    to `owb-audio` so the CLI, the GUI and the plugin share one implementation.
 
 - **Rate fallback, buffer and ring control on the audio device path** (`owb-dsp`, `owb-audio`,
   `owb play`, `owb project play`, GUI live):

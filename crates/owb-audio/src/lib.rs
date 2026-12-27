@@ -7,5 +7,6 @@
 
 pub mod cpal_sink;
 pub mod device;
+pub mod music;
 pub mod output;
 pub mod ring;
