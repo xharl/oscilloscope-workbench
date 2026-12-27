@@ -87,6 +87,42 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   beat k·dt whether prefilled or paced. `owb play` is ring-paced — it never sleeps on a
   wall-clock grid, so the ring stays full instead of one frame deep.
 
+### Fixed
+
+- **`owb-project` cross-cue morph indexed `cue_osc` twice** (`ProjectEngine::frame_at`): the
+  morph branch passed the already-resolved oscillation indices into `morph_frame`, which
+  indexes `cue_osc[incoming_cue]` again — wrong side when the oscillation list is not in cue
+  order, and `index out of bounds` (`engine.rs:1256`) when an oscillation index exceeds the
+  cue count. The call now passes the cue indices (`morph_frame`'s actual contract). Tests:
+  `morph_is_resolved_by_cue_not_by_oscillation_order`,
+  `morph_with_more_oscillations_than_cues_does_not_panic`,
+  `a_timeline_with_unsorted_oscillations_matches_the_sorted_one` (`owb-mix-plug`).
+- **`owb project play --dry` sampled frame k at the frame start** (`k·bpf`) instead of the
+  documented centre `(k + 0.5)·bpf` the offline render and the mix plugin use: the dry clock
+  now takes half a step before frame 0, so `--dry --music` frame k equals `project render
+  --music` frame k. The printed beats move to the centre (`frame 0 … beat 0.017`, the cut to
+  cue 1 at frame 120) — test `dry_frame_k_is_rendered_at_the_frame_centre`.
+- **`CpalSink` resampler flush** emitted the last converted chunk a second time instead of
+  the converter's tail: `write` now clears the scratch after queuing it. Tests:
+  `write_clears_the_scratch_and_flush_emits_the_converters_tail`,
+  `slots_for_is_an_upper_bound_on_the_converted_frame`; the device-gated rate-fallback
+  test's two wrong assertions (`slots_for(8) >= 16`, `device_samples(1600) == 0`) fixed.
+- **`owb-mix-plug`: deterministic offline bounce.** The audio callback took frames only from
+  the producer's async ring (2 ms passes, 3-frame lookahead) and repeated the last frame on
+  a miss; a qtractor freewheel export (≈45× realtime) outran the producer, lost the shape
+  and differed run to run. On a ring miss the callback now renders
+  `frame_at((k + 0.5)·bpf)` inline through a `FrameSource` (document mutex taken on that
+  path only); `rt::grid_beat` is the one grid rule the producer and the inline path share,
+  so ring frames and rendered frames are bit-identical. Tests:
+  `a_missed_frame_is_rendered_at_the_frame_centre_not_repeated`,
+  `the_frame_source_does_not_change_the_output`, `grid_beat_is_the_offline_render_beat`.
+  `docs/mix.md` and the `lib.rs` header now describe the ring as a prefetch cache.
+- **Docs**: `docs/instrument.md` Known limits — host automation is effective for the five
+  live `inst.*` params only (the other 36 are baked at `initialize`), and the instrument
+  plays the beat-0 frame loop, not the timeline; `docs/live.md` Known limits — the Show
+  plugin has no in-DAW observable and qtractor feeds MIDI only to MIDI-track chains;
+  `docs/gui.md` dry mode (samples the frame start; the CLI/render/plugin sample the centre).
+
 ## [v0.2.0-beta.1] - 2026-12-26
 
 First public beta release: `owb` CLI, `owb-gui` desktop app, `owb-instrument` and

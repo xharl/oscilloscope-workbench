@@ -281,3 +281,15 @@ a real CLAP host, audio device or MIDI controller.
 | `docs/live.md` Show plugin acceptance checklist, CHANGELOG lines, CI coverage | ok | This section and the show plugin lines in `CHANGELOG.md` `[Unreleased]`; `owb-show-plug` is a workspace member, so `cargo test --workspace` in `.github/workflows/ci.yml` builds and tests it on ubuntu and windows (docs-only changes are skipped by the CI path filter). |
 | workspace tests and fmt green with `owb-show-plug` included | gate run | CI runs `cargo fmt --all -- --check` and `cargo test --workspace` on both ubuntu and windows (`ci.yml`). A docs-only change does not trigger a run. |
 | real host: the plugin loads in a CLAP host/DAW as a stereo effect, the host transport drives the show clock, host MIDI reaches the trigger table and audio passes through a real device | hardware run | Needs a real CLAP host, audio device and controller; the same paths are asserted host-free above (`plugin_clock_free_runs_snaps_and_stops_the_tap`, `pass_through_stays_bitwise_identical_with_a_show_loaded`, `midi_note_trigger_row_launches_its_scene`, `feed_transport_starts_and_stops_on_playing_edges`). |
+
+## Known limits (DAW integration run, 2026-12-27)
+
+- **No in-DAW observable for the Show plugin.** `Plugin::editor()` is `None` (D7/D9), the
+  `show.*` params are not read by `process` (the "not wired" row above), and the audio is a
+  bitwise pass-through — a DAW shows the plugin only as a null insert. In-DAW verification
+  of the show runtime stays blocked until the editor window / the unified plugin
+  (`docs/plugin-design.md`); the host-free preview core and `owb scope` are the observable
+  today.
+- **qtractor sends a track's MIDI only to the plugin chain of a MIDI track.** An OWB Show
+  insert on an audio track never receives the trigger clip; a MIDI-track chain is the only
+  in-DAW route to `ShowHost::handle_midi`.

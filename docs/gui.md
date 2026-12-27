@@ -678,8 +678,10 @@ last one. There is no `/owb/session/quantise` (the quantise a press lands on is 
 run was started with).
 
 **Dry mode.** With `dry` checked (or `dry: true`) there is no device and no MIDI input: the thread
-steps the internal clock by exactly `dt` per frame (frame k at beat `k . dt . bpm / 60`, the
-mapping `owb project play --dry` documents), OSC still works, and frames are rendered and dropped.
+steps the internal clock by exactly `dt` per frame and samples frame `k` at the frame start,
+beat `k . dt . bpm / 60` (while `owb project render`, `owb project play --dry` and the mix
+plugin sample the frame centre `(k + 0.5) . dt . bpm / 60`), OSC still works, and frames are
+rendered and dropped.
 That is the whole glue with no hardware, and what the six `issue_31_*` tests drive: the dry
 transport's frames/beat/cue (including the one-frame cut offset), every OSC verb over a real
 datagram to the listener's ephemeral loopback port, the no-device refusal (naming the device and

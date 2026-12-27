@@ -577,3 +577,14 @@ and none of it is claimed by the table above. These are the manual hardware chec
 - The embedded-document loop install is covered host-free, through a real
   `Plugin::initialize` call and by a raw-ABI CLAP host run (peak 0.405 with a loaded
   document, 0.000 without one).
+- **Host automation is effective for five host parameters only.** `apply_inst_params` reads
+  `inst.glide`, `inst.keytrack`, `inst.deflection` and `inst.pitch_mode` in `process`, and
+  `effective_gain` reads `inst.gain`; the other 36 host parameters are baked into the
+  `Voice` bank ladder when the document is installed (`rebuild_voice`) and only change on
+  the next `initialize` / state load. An automation lane on any other id (e.g. `xform.rz`,
+  `motion.amp`, `cam.dist`, `cam.mode`) is inert in a DAW today — the one-pipeline rework
+  (`docs/plugin-design.md` §5) is what makes all 41 live.
+- **The instrument is not the timeline renderer.** The embedded document is compiled to its
+  beat-0 frame (`loop_source_from_document` → `frame_at(0.0)`) and played at the
+  MIDI-note rate: a DAW instrument bounce cannot be compared frame-for-frame with
+  `owb project render` — that oracle applies to the Mix / timeline path only.
