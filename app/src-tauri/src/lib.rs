@@ -7492,7 +7492,15 @@ mod tests {
         ));
         write_bed_wav(&bed, 96_000, 5_000);
 
-        let plain = e.project_frame_raw(&project_req(0.0)).expect("plain render");
+        // The payload is `[u32 meta length][meta JSON][RGB image]` and the meta carries
+        // timings (`total_ms`, `eval_ms`, `crt_ms`), so compare the image bytes only.
+        fn image_of(payload: &[u8]) -> &[u8] {
+            let n = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+            &payload[4 + n..]
+        }
+
+        let plain_payload = e.project_frame_raw(&project_req(0.0)).expect("plain render");
+        let plain = image_of(&plain_payload);
         let mut req = project_req(0.0);
         req.music = Some(bed.to_string_lossy().into_owned());
         req.mix_frame = Some(0);
@@ -7501,22 +7509,27 @@ mod tests {
         req.mix_shape = Some([1.0, 1.0]);
         req.mix_music = Some([0.0, 0.0]);
         let zero = e.project_frame_raw(&req).expect("music gain 0 render");
-        assert_eq!(zero, plain, "music gain 0 leaves the shape frame");
+        assert_eq!(
+            image_of(&zero),
+            plain,
+            "music gain 0 leaves the shape frame"
+        );
 
         // Shape 0, music 1: the bed alone — a different picture.
         req.mix_shape = Some([0.0, 0.0]);
         req.mix_music = Some([1.0, 1.0]);
         let bed_only = e.project_frame_raw(&req).expect("bed-only render");
         assert_ne!(
-            bed_only, plain,
+            image_of(&bed_only),
+            plain,
             "the preview draws the post-mix signal, not the shape"
         );
 
         // Both at unity: a third picture.
         req.mix_shape = Some([1.0, 1.0]);
         let both = e.project_frame_raw(&req).expect("mixed render");
-        assert_ne!(both, plain);
-        assert_ne!(both, bed_only);
+        assert_ne!(image_of(&both), plain);
+        assert_ne!(image_of(&both), image_of(&bed_only));
 
         // A bad bed path is an error, not a blank frame.
         req.music = Some("/nonexistent/owb-preview-bed.wav".to_string());
