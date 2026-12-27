@@ -120,6 +120,11 @@ mixing, so a GUI run, a CLI run and the plugin at the same frame agree sample fo
 The bed loader lives in `owb_audio::music::MusicBed` (shared by the CLI, the GUI and the
 plugin's sibling tools).
 
+Known caveat: the app's preview pane still draws the shape-only picture (`project_render`
+at the reported beat) even when a music bed is set — the device hears the mix, the panel
+shows the shape. A mixed preview there is the same `mix_into` call on that render; it is
+not wired yet.
+
 ## Headroom
 
 Nothing limits the sum: shape XY spans most of ±1 and the music can too. The output is
