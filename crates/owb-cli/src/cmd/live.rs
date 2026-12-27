@@ -37,20 +37,20 @@
 //! # `--dry`: the deterministic CI path
 //!
 //! No device, no wall clock: the internal clock is stepped by exactly `dt` per frame, frames
-//! are rendered (so the engine really runs) and dropped. The beat at frame `k` is therefore
-//! `k . dt . bpm / 60`, the same mapping `owb project render` documents. Without
-//! `--frames`/`--seconds` a dry run plays one pass of the set (`ceil(total_beats /
-//! beats_per_frame)` frames, the count `project render` prints for the same project). A pass
-//! past [`MAX_FRAMES`] is the *same* `limit 200000` usage error `project render` raises: the
-//! pass is refused, not silently truncated to the ceiling (issue #63).
+//! are rendered (so the engine really runs) and dropped. Frame `k` is rendered at the centre
+//! of its span, `(k + 0.5) . dt . bpm / 60` — the same grid `owb project render` and the mix
+//! plugin use (`docs/mix.md`), so a `--dry --music` frame is the render's frame of the same
+//! index. Without `--frames`/`--seconds` a dry run plays one pass of the set
+//! (`ceil(total_beats / beats_per_frame)` frames, the count `project render` prints for the
+//! same project). A pass past [`MAX_FRAMES`] is the *same* `limit 200000` usage error
+//! `project render` raises: the pass is refused, not silently truncated to the ceiling
+//! (issue #63).
 //!
 //! One line is printed per bar boundary (*bar N frame K beat B*) and one per cue reached or
 //! changed (*cue I (name) frame K beat B (cue starts at beat S)*), plus a summary; the same
-//! command line always prints the same bytes. A cut that should land exactly on a bar line
-//! shows on the first frame whose beat *reaches* the cue start: the transport sums `dt` in
-//! `f64`, so the beat at frame 120 of the 120 bpm fixture is `4 - 4e-16` — still cue 0 — and
-//! the cut appears on frame 121. The cue line's "(cue starts at beat S)" makes that one-frame
-//! offset read as arithmetic rather than as a bug.
+//! command line always prints the same bytes. `B` is the centre beat the frame was rendered
+//! at, so the first frame whose centre reaches a cue start is the frame that shows the new
+//! cue; the cue line's "(cue starts at beat S)" names the grid boundary itself.
 //!
 //! # While the transport is stopped
 //!
@@ -981,7 +981,8 @@ fn run_project(args: &Args, input: &PathBuf, out: &mut dyn fmt::Write) -> Result
 }
 
 /// `--dry`: the deterministic virtual clock. No device, no wall clock — frame `k` is
-/// produced at beat `k . dt . bpm / 60` and dropped.
+/// produced at the centre of its span, beat `(k + 0.5) . dt . bpm / 60` (the grid
+/// `owb project render` and the mix plugin use), and dropped.
 fn dry_run(
     args: &Args,
     session: &mut Session,
@@ -1005,12 +1006,14 @@ fn dry_run(
     let mut reporter = Reporter::new(info.bar_beats, &info.cue_names, &info.cue_starts);
     let mut outcome = info.outcome(true);
     session.transport_start(0.0);
-    let mut clock = 0.0;
+    // Frame k is rendered at the centre of its span, `(k + 0.5)·beats_per_frame` — the grid
+    // `owb project render` and the mix plugin use (`docs/mix.md`). Half a step first, then
+    // one whole step per frame; the internal transport ignores the `now_secs` argument.
+    session.advance_internal(dt * 0.5);
     for k in 0..frames {
-        // Produce frame k at beat k . beats_per_frame, then step the clock: the transport
-        // sums `dt` in f64, so a beat that should sit exactly on a cue start can land a few
-        // ULPs below it and the cut shows one frame later (see the module docs).
-        match session.frame_now(clock) {
+        // Produce frame k at the centre of its span; the transport is stepped by the session
+        // (`advance_internal` below), so the wall-clock argument is not read.
+        match session.frame_now(0.0) {
             Ok(Some(mut frame)) => {
                 // The same slice-and-sum the live run and `project render --music` do:
                 // the frame is then dropped (dry), the engine and the bed still work.
@@ -1021,11 +1024,10 @@ fn dry_run(
             Ok(None) => outcome.silent += 1,
             Err(err) => return Err(Fail::failed(format!("cannot render frame {k}: {err}"))),
         }
-        if let Some(position) = session.position(clock) {
+        if let Some(position) = session.position(0.0) {
             reporter.observe(out, k, position.beat, position.cue_index);
         }
         session.advance_internal(dt);
-        clock += dt;
     }
     outcome.frames = frames;
     outcome.seconds = frames as f64 * dt;
@@ -1432,13 +1434,15 @@ mod tests {
         assert!(outcome.dry);
         assert_eq!(outcome.device, None, "--dry opens no device");
 
+        // Frame 0 is rendered at its centre, (0 + 0.5)·beats_per_frame = 1/60 beat = 0.017;
+        // the cue starts at the grid boundary 0.000.
         assert!(
-            text.contains("bar 0  frame 0  beat 0.000"),
-            "the run opens on bar 0 at frame 0: {text}"
+            text.contains("bar 0  frame 0  beat 0.017"),
+            "the run opens on bar 0 at frame 0's centre: {text}"
         );
         assert!(
-            text.contains("cue 0 (a)  frame 0  beat 0.000  (cue starts at beat 0.000)"),
-            "the setlist opens on cue 0 (A) at beat 0 (never \"-0.000\"): {text}"
+            text.contains("cue 0 (a)  frame 0  beat 0.017  (cue starts at beat 0.000)"),
+            "the setlist opens on cue 0 (A) at frame 0's centre, cue starts at 0.000: {text}"
         );
         assert!(
             text.contains("dry run: 40 frames"),
@@ -1456,32 +1460,67 @@ mod tests {
         let input = write_project(&mut scratch, &project("tiny"));
         let i = input.to_str().unwrap().to_string();
 
-        // 250 frames = 8.333 beats: bars at beats 0, 4 and 8 (frames 0, 120, 240), and the
-        // setlist cuts from A to B at beat 4.
+        // 250 frames × 1/30 beat: frame k's centre is (k + 0.5)/30, so bars at beats 0, 4 and
+        // 8 are frames 0, 120 and 240, and the setlist cuts from A to B at beat 4.
         let (text, outcome) = run_ok(&args(&[&i, "--dry", "--frames", "250"]));
 
         assert_eq!(outcome.frames, 250);
         assert_eq!(outcome.bars, 3, "beats 0, 4 and 8: {text}");
         assert_eq!(outcome.cue_changes, 1, "A -> B once: {text}");
         assert!(
-            text.contains("bar 1  frame 120  beat 4.000"),
-            "bar 1 must land on frame 120: {text}"
+            text.contains("bar 1  frame 120  beat 4.017"),
+            "bar 1 must land on frame 120 (centre 120.5/30): {text}"
         );
         assert!(
-            text.contains("bar 2  frame 240  beat 8.000"),
-            "bar 2 must land on frame 240: {text}"
+            text.contains("bar 2  frame 240  beat 8.017"),
+            "bar 2 must land on frame 240 (centre 240.5/30): {text}"
         );
-        // The cut to cue 1 lands on the first frame whose beat *reaches* 4.0. The transport
-        // sums `dt` in f64, so the beat at frame 120 is 4 - 4e-16 (displayed as 4.000, still
-        // cue 0): the cut shows on frame 121 at beat 4.033, and the line says where the cue
-        // starts so the one-frame offset reads as arithmetic, not as a bug.
+        // A frame is rendered at the centre of its span, (k + 0.5)·beats_per_frame, so the
+        // cut to cue 1 lands on the first frame whose centre *reaches* 4.0 — frame 120 at
+        // beat 4.017. The cue line names the grid boundary (4.000) itself.
         assert!(
-            text.contains("cue 1 (b)  frame 121  beat 4.033  (cue starts at beat 4.000)"),
-            "the cut to B must land on the first frame past beat 4: {text}"
+            text.contains("cue 1 (b)  frame 120  beat 4.017  (cue starts at beat 4.000)"),
+            "the cut to B must land on the first frame whose centre reaches beat 4: {text}"
         );
         assert!(
             text.contains("3 bar lines, 1 cue change"),
             "the summary counts both: {text}"
+        );
+    }
+
+    /// The dry run renders frame k at its centre: `(k + 0.5)·beats_per_frame`, the grid
+    /// `owb project render` and the mix plugin use (docs/mix.md). Pinned at the `Session`
+    /// level too: a fresh internal transport reads beat 0, half a frame step reads half a
+    /// frame of beats.
+    #[test]
+    fn dry_frame_k_is_rendered_at_the_frame_centre() {
+        let mut scratch = Scratch::new("centre");
+        let input = write_project(&mut scratch, &project("tiny"));
+        let i = input.to_str().unwrap().to_string();
+        let dt = 1600.0 / 96_000.0;
+        let bpf = dt * (BPM / 60.0);
+
+        let mut session =
+            Session::new(project("tiny"), ClockSource::Internal).expect("the session builds");
+        session.transport_start(0.0);
+        assert_eq!(
+            session.beat_now(0.0),
+            Some(0.0),
+            "a fresh internal transport is at beat 0"
+        );
+        session.advance_internal(dt * 0.5);
+        let centre = session.beat_now(0.0).expect("the transport is playing");
+        assert!(
+            (centre - 0.5 * bpf).abs() < 1e-12,
+            "half a frame step is half a frame of beats: {centre} != {}",
+            0.5 * bpf
+        );
+
+        let (text, outcome) = run_ok(&args(&[&i, "--dry", "--frames", "1"]));
+        assert_eq!(outcome.frames, 1);
+        assert!(
+            text.contains("bar 0  frame 0  beat 0.017"),
+            "frame 0's centre is (0.5)/30 beat and the line prints it: {text}"
         );
     }
 
