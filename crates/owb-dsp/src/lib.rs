@@ -5,4 +5,5 @@
 pub mod delay;
 pub mod effects;
 pub mod filters;
+pub mod mix;
 pub mod resample;

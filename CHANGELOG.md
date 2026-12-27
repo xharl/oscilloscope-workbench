@@ -6,6 +6,22 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Shape × music mixer — offline parity** (`owb-dsp::mix`, `owb project render --music`):
+  - `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — the mixer sums the stereo music pair
+    into the shape XY pair per channel: `X = shape_x·shape[0] + music_l·music[0]`,
+    `Y = shape_y·shape[1] + music_r·music[1]` (`shape` = [X, Y], `music` = [left → X,
+    right → Y], no channel swap). Non-finite samples and gains read as 0; a short music
+    slice leaves the shape alone on the rest while still applying its gain. `RampedGains`
+    is the per-sample linear gain ramp for live automation (0-length = instant step).
+  - `owb project render --music <file.wav> [--mix-shape <g|gx,gy>] [--mix-music <g|gl,gr>]`:
+    the bed is read once, converted to the render's `--fs` (stereo-linked
+    `StereoResampler`, bypassed when the rates match) and sliced by frame index
+    (`k·n .. k·n+n`). The WAV, the MP4 and the `--out` PNG all carry the post-mix signal
+    (the preview draws the mixed frame); a bed shorter than the render plays zero music
+    past its end; per-channel gains are range-checked (`|g| <= 8`), `--mix-music` without
+    `--music` is a usage error, and the summary line reports the bed and the gains.
+  - `wav::read_stereo` (interleaved stereo f32 + rate) extracted from `read_wav`.
+
 - **Rate fallback, buffer and ring control on the audio device path** (`owb-dsp`, `owb-audio`,
   `owb play`, `owb project play`, GUI live):
   - `owb_dsp::resample::StereoResampler` — a streaming windowed-sinc sample-rate converter with

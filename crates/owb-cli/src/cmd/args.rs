@@ -1091,6 +1091,7 @@ mod tests {
             fs: 96_000.0,
             res: 128,
             look: Look::Scope,
+            music: None,
         };
         let outcome =
             pipeline::render(&project, Path::new("morph.owb"), &request, Subject::Project)?;

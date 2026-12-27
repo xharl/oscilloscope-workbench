@@ -23,6 +23,20 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   starts a fresh tube (tables rebuilt, phosphor and analog state reset) at its first frame.
   `--out` builds a fresh simulator for the cue at `--beat`.
 
+- **Mixer — offline parity first** (`owb project render --music <file.wav>`): the music signal
+  is summed into the shape pair before anything is drawn or written, sample for sample:
+  `X = shape_x·shape[0] + music_l·music[0]`, `Y = shape_y·shape[1] + music_r·music[1]`
+  (`owb_dsp::mix::mix_into`). The gains are per channel — `--mix-shape <g|gx,gy>` (default
+  1,1) and `--mix-music <g|gl,gr>` (default 1,1 with `--music`; `|g| <= 8`). Frame `k` takes
+  bed samples `k·n .. k·n+n` of the stream (the bed is converted to the render's `--fs`
+  once, stereo-linked; a bed that ends plays zero music), so the WAV, the MP4 and the
+  `--out` PNG all carry the **post-mix** signal — the preview draws what the scope draws.
+  The same `mix_into` is what the live/plugin path must call for its frame slice: an
+  offline render and a live run at the same position agree sample for sample. There is no
+  limiter: the sum can exceed ±1 and the WAV writer clips at ±1 — leave headroom with the
+  gains. The plugin side (a `mix` mode fed by the DAW's stereo stream, with a post-mix tap
+  for the preview) is the next slice.
+
 ## 1. `.osc` — one oscillation
 
 ```json

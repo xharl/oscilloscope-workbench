@@ -112,19 +112,12 @@ pub fn write_wav(path: &Path, frames: &[Frame], fs: f64) -> std::io::Result<()> 
     writer.finalize().map_err(to_io)
 }
 
-/// Read a stereo WAV into fixed-size frames (`n` samples each), returning (frames, fs).
+/// Read a stereo WAV into interleaved f32 samples (`[L0, R0, L1, R1, …]`) and its rate.
 ///
-/// Interleaved left = X, right = Y; the last frame is zero-padded when the
-/// file's sample count is not a multiple of `n`. A file with no audio yields no
-/// frames. Non-stereo or unreadable input is an `io::Error`.
-pub fn read_wav(path: &Path, n: u32) -> std::io::Result<(Vec<Frame>, f64)> {
-    if n == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "frame size n must be at least 1 sample",
-        ));
-    }
-
+/// Non-stereo or unreadable input is an `io::Error`; 16/24-bit PCM and 32-bit float are
+/// accepted (whatever `hound` decodes as `Int`/`Float`), an odd sample count is a
+/// malformed stereo file.
+pub fn read_stereo(path: &Path) -> std::io::Result<(Vec<f32>, f64)> {
     let mut reader = WavReader::open(path).map_err(to_io)?;
     let spec = reader.spec();
     if spec.channels != 2 {
@@ -171,6 +164,24 @@ pub fn read_wav(path: &Path, n: u32) -> std::io::Result<(Vec<Frame>, f64)> {
         ));
     }
 
+    Ok((interleaved, spec.sample_rate as f64))
+}
+
+/// Read a stereo WAV into fixed-size frames (`n` samples each), returning (frames, fs).
+///
+/// Interleaved left = X, right = Y; the last frame is zero-padded when the
+/// file's sample count is not a multiple of `n`. A file with no audio yields no
+/// frames. Non-stereo or unreadable input is an `io::Error`.
+pub fn read_wav(path: &Path, n: u32) -> std::io::Result<(Vec<Frame>, f64)> {
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "frame size n must be at least 1 sample",
+        ));
+    }
+
+    let (interleaved, fs) = read_stereo(path)?;
+
     let total = interleaved.len() / 2; // stereo frames available
     let per = n as usize;
     let count = total.div_ceil(per);
@@ -194,7 +205,7 @@ pub fn read_wav(path: &Path, n: u32) -> std::io::Result<(Vec<Frame>, f64)> {
         });
     }
 
-    Ok((frames, spec.sample_rate as f64))
+    Ok((frames, fs))
 }
 
 #[cfg(test)]

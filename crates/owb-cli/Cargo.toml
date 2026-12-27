@@ -16,6 +16,7 @@ image = { version = "0.25.6", default-features = false, features = ["jpeg"] }
 owb-audio = { workspace = true }
 owb-control = { workspace = true }
 owb-core = { workspace = true }
+owb-dsp = { workspace = true }
 owb-geom = { workspace = true }
 owb-graph = { workspace = true }
 owb-import = { workspace = true }

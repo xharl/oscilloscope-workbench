@@ -474,6 +474,7 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
         fs: args.fs,
         res: args.res,
         look: args.look,
+        music: None,
     };
     let outcome = pipeline::render(&project, &args.input, &request, Subject::Oscillation)?;
 

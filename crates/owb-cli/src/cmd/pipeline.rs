@@ -44,11 +44,61 @@ use owb_sim::render::{save_png, save_png_rgb};
 use owb_sim::{ScopeProfile, ScopeSim};
 
 use crate::wav::write_wav;
+use owb_dsp::mix::{mix_into, MixGains};
+
+use super::music::MusicBed;
 
 pub(crate) use crate::cmd::args::{
     option_value, parse_beat, parse_beats, parse_bpm, parse_rate, parse_res, Fail, Look,
     MAX_FRAME_SAMPLES,
 };
+
+/// Largest absolute per-channel gain `--mix-shape` / `--mix-music` accept.
+pub(crate) const MAX_MIX_GAIN: f32 = 8.0;
+
+/// The `--music` request: a stereo WAV plus the per-channel mixer gains.
+#[derive(Debug, Clone)]
+pub(crate) struct MusicRequest {
+    /// The music file (`--music`).
+    pub(crate) path: PathBuf,
+    /// Per-channel gains (`--mix-shape` on the shape pair, `--mix-music` on the music).
+    pub(crate) gains: MixGains,
+}
+
+/// Parse `g` or `gx,gy` into a per-channel gain pair.
+///
+/// One number sets both channels; two set them independently (shape: X then Y, music:
+/// left then right). Every value must be finite and within [`MAX_MIX_GAIN`]; anything
+/// else is a usage error naming the flag.
+pub(crate) fn parse_gain_pair(raw: &str, flag: &str) -> Result<[f32; 2], Fail> {
+    let parse_one = |text: &str| -> Result<f32, Fail> {
+        let g: f32 = text.trim().parse().map_err(|_| {
+            Fail::usage(format!(
+                "{flag} {raw:?} is not a gain (expected a number or two numbers gx,gy)"
+            ))
+        })?;
+        if !g.is_finite() {
+            return Err(Fail::usage(format!("{flag} {raw:?} must be finite")));
+        }
+        if g.abs() > MAX_MIX_GAIN {
+            return Err(Fail::usage(format!(
+                "{flag} {g} is out of range (|gain| <= {MAX_MIX_GAIN})"
+            )));
+        }
+        Ok(g)
+    };
+    let parts: Vec<&str> = raw.split(',').collect();
+    match parts.as_slice() {
+        [only] => {
+            let g = parse_one(only)?;
+            Ok([g, g])
+        }
+        [a, b] => Ok([parse_one(a)?, parse_one(b)?]),
+        _ => Err(Fail::usage(format!(
+            "{flag} {raw:?} wants one gain or two (gx,gy)"
+        ))),
+    }
+}
 
 /// Stream rate used when `--fs` is not given (the `ideal-dc` preset's rate).
 pub(crate) const DEFAULT_FS: f64 = 96_000.0;
@@ -575,6 +625,9 @@ pub(crate) struct Request {
     pub(crate) res: u32,
     /// `--look`: which raster the simulator produces.
     pub(crate) look: Look,
+    /// `--music`: the music bed mixed into every frame (shape + music, per-channel
+    /// gains in [`MusicRequest::gains`]); `None` = the shape alone (the old render).
+    pub(crate) music: Option<MusicRequest>,
 }
 
 /// What a render produced, minus the per-command summary wording (name, motion, cue
@@ -654,15 +707,37 @@ pub(crate) fn render(
     let plan = frame_plan(n, req.fs, project.bpm, project.total_beats(), subject)?;
     let frame_index = plan.frame_of(req.beat);
 
+    // 2b. `--music`: read and convert the bed once, before any output is written — a
+    // missing or unreadable file fails cleanly, and the WAV, the MP4 and the PNG all
+    // play the same mixed sample stream (the preview draws the post-mix signal). Frame
+    // k takes bed samples `k*n .. k*n+n`: the same slice in every loop and in the live
+    // mixer, so an offline render and a live run at the same position agree sample for
+    // sample. Without `--music` the gains are the shape alone and `mix_into` is a no-op.
+    let music = match &req.music {
+        Some(request) => Some(MusicBed::load(&request.path, req.fs)?),
+        None => None,
+    };
+    let mix_gains = req
+        .music
+        .as_ref()
+        .map_or(MixGains::SHAPE_ONLY, |request| request.gains);
+    let mix_frame = |k: u64, frame: &mut Frame| {
+        if let Some(bed) = &music {
+            mix_into(&mut frame.xy, bed.frame(k, n), mix_gains);
+        }
+    };
+
     // 3. `--wav`: every frame, in order, through the shared 24-bit stereo writer.
     if let Some(wav) = &req.wav {
         total_samples(plan.frames, n, subject)?;
         let mut frames: Vec<Frame> = Vec::with_capacity(plan.frames as usize);
         for k in 0..plan.frames {
             let beat = plan.beat_of(k);
-            frames.push(engine.frame_at(beat).map_err(|e| {
-                Fail::failed(format!("cannot render frame {k} (beat {beat}): {e}"))
-            })?);
+            let mut frame = engine
+                .frame_at(beat)
+                .map_err(|e| Fail::failed(format!("cannot render frame {k} (beat {beat}): {e}")))?;
+            mix_frame(k, &mut frame);
+            frames.push(frame);
         }
         write_wav(wav, &frames, req.fs)
             .map_err(|e| Fail::failed(format!("cannot write {}: {e}", wav.display())))?;
@@ -679,9 +754,10 @@ pub(crate) fn render(
         let mut sim = build_sim(&profile_name, &tube, req.fs, req.res, req.look)?;
         for k in 0..plan.frames {
             let beat = plan.beat_of(k);
-            let frame = engine
+            let mut frame = engine
                 .frame_at(beat)
                 .map_err(|e| Fail::failed(format!("cannot render frame {k} (beat {beat}): {e}")))?;
+            mix_frame(k, &mut frame);
             let cue_tube = *cue_look_at(project, beat, &first_look);
             if cue_tube != tube {
                 tube = cue_tube;
@@ -695,15 +771,17 @@ pub(crate) fn render(
     }
 
     // 5. `--out`: the frame containing `--beat`, from a fresh simulator — one frame is one
-    // exposure, and the PNG is the same frame the WAV carries (no video trails). The
-    // simulator plays through the look of the cue that owns `--beat`.
+    // exposure, and the PNG is the same frame the WAV carries (no video trails). The PNG
+    // is the mixed signal too: the preview draws what the scope draws. The simulator
+    // plays through the look of the cue that owns `--beat`.
     if let Some(out) = &req.out {
         let beat = plan.beat_of(frame_index);
-        let frame = engine.frame_at(beat).map_err(|e| {
+        let mut frame = engine.frame_at(beat).map_err(|e| {
             Fail::failed(format!(
                 "cannot render frame {frame_index} (beat {beat}): {e}"
             ))
         })?;
+        mix_frame(frame_index, &mut frame);
         let tube = cue_look_at(project, beat, &first_look);
         let mut sim = build_sim(&profile_name, tube, req.fs, req.res, req.look)?;
         let image = render_frame(&mut sim, &frame, req.look);
@@ -1425,6 +1503,7 @@ mod tests {
             fs: 96_000.0,
             res: 128,
             look: Look::Scope,
+            music: None,
         };
 
         let fail = render(&project, &doc, &request, Subject::Project)

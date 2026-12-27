@@ -77,6 +77,8 @@ use std::process::ExitCode;
 
 use owb_project::parse_project;
 
+use owb_dsp::mix::MixGains;
+
 use super::args::{
     apply_to_project, check_stream_rate, param_clause, parse_param, refuse_overwriting,
     ParamOverride,
@@ -93,6 +95,7 @@ fn usage() -> &'static str {
     "usage: owb project render <file.owb> [--wav <file.wav>] [--out <file.png>]\n\
      \x20      [--video <file.mp4>] [--beat <B>] [--fs <hz>] [--res <px>]\n\
      \x20      [--look <scope|oracle>] [--bpm <tempo>] [--param <id>=<value>]...\n\
+     \x20      [--music <file.wav>] [--mix-shape <g|gx,gy>] [--mix-music <g|gl,gr>]\n\
      \x20      owb project play <file.owb> [--clock <internal|midi>] [--midi-port <name>]\n\
      \x20      [--device <id>] [--seconds <S> | --frames <N>] [--bpm <tempo>]\n\
      \x20      [--quantise <now|beat|bar>] [--list-devices] [--list-ports] [--dry]\n\n\
@@ -112,7 +115,10 @@ fn usage() -> &'static str {
      --res <px>        raster edge of the PNG / video, default 1024 (max 4096)\n  \
      --look <name>     scope (photoreal RGB, default) or oracle (grayscale)\n  \
      --bpm <tempo>     project tempo override, 20..=300\n  \
-     --param <id>=<v>  registry parameter override (repeatable; e.g. xform.rx=15)"
+     --param <id>=<v>  registry parameter override (repeatable; e.g. xform.rx=15)\n  \
+     --music <file.wav> the music signal mixed into every frame (shape + music)\n  \
+     --mix-shape <g>   shape gain, one value or gx,gy, default 1,1 (|g| <= 8)\n  \
+     --mix-music <g>   music gain, one value or gl,gr, default 1,1 with --music (|g| <= 8)"
 }
 
 /// Parsed command line (after the `render` subcommand word).
@@ -137,6 +143,12 @@ struct Args {
     bpm: Option<f64>,
     /// `--param <id>=<value>` overrides, in the order given.
     params: Vec<ParamOverride>,
+    /// `--music`: a stereo WAV mixed into every frame (the music signal).
+    music: Option<PathBuf>,
+    /// `--mix-shape`: per-channel gain on the shape pair (X, Y), default 1,1.
+    mix_shape: [f32; 2],
+    /// `--mix-music`: per-channel gain on the music pair (left → X, right → Y).
+    mix_music: Option<[f32; 2]>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, Fail> {
@@ -150,6 +162,9 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
     let mut look = Look::Scope;
     let mut bpm: Option<f64> = None;
     let mut params: Vec<ParamOverride> = Vec::new();
+    let mut music: Option<PathBuf> = None;
+    let mut mix_shape: [f32; 2] = [1.0, 1.0];
+    let mut mix_music: Option<[f32; 2]> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -203,6 +218,19 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
                 let v = pipeline::option_value(args, &mut i, inline, "--param")?;
                 params.push(parse_param(&v)?);
             }
+            "--music" => {
+                music = Some(PathBuf::from(pipeline::option_value(
+                    args, &mut i, inline, "--music",
+                )?))
+            }
+            "--mix-shape" => {
+                let v = pipeline::option_value(args, &mut i, inline, "--mix-shape")?;
+                mix_shape = pipeline::parse_gain_pair(&v, "--mix-shape")?;
+            }
+            "--mix-music" => {
+                let v = pipeline::option_value(args, &mut i, inline, "--mix-music")?;
+                mix_music = Some(pipeline::parse_gain_pair(&v, "--mix-music")?);
+            }
             other if other.len() > 1 && other.starts_with('-') => {
                 return Err(Fail::usage(format!("unknown option {other:?}")));
             }
@@ -241,6 +269,15 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
             "nothing to write: give --wav <file.wav>, --out <file.png> and/or --video <file.mp4>",
         ));
     }
+    let music = match music {
+        Some(p) if p.as_os_str().is_empty() => {
+            return Err(Fail::usage("--music must not be empty"))
+        }
+        other => other,
+    };
+    if mix_music.is_some() && music.is_none() {
+        return Err(Fail::usage("--mix-music needs --music <file.wav>"));
+    }
     // An output equal to the input would replace the project with the render and exit 0
     // (issue #60); refuse before the read.
     refuse_overwriting(
@@ -251,6 +288,17 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
             ("--video", video.as_deref()),
         ],
     )?;
+    // The music bed is an input too: an output that is the music file would destroy it.
+    if let Some(music) = &music {
+        refuse_overwriting(
+            music,
+            &[
+                ("--wav", wav.as_deref()),
+                ("--out", out.as_deref()),
+                ("--video", video.as_deref()),
+            ],
+        )?;
+    }
 
     Ok(Args {
         input,
@@ -263,6 +311,9 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
         look,
         bpm,
         params,
+        music,
+        mix_shape,
+        mix_music,
     })
 }
 
@@ -301,6 +352,8 @@ struct Summary {
     video: Option<PathBuf>,
     /// The effective `--param` clause (empty without overrides).
     params: String,
+    /// `--music`: the bed path and the per-channel gains (`None` = shape only).
+    music: Option<String>,
 }
 
 impl fmt::Display for Summary {
@@ -324,6 +377,9 @@ impl fmt::Display for Summary {
         )?;
         if self.out.is_some() {
             write!(f, ", frame {} at beat {}", self.frame_index, self.beat)?;
+        }
+        if let Some(music) = &self.music {
+            write!(f, ", music {music}")?;
         }
         let mut written: Vec<String> = Vec::new();
         if let Some(wav) = &self.wav {
@@ -385,6 +441,10 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
         fs: args.fs,
         res: args.res,
         look: args.look,
+        music: args.music.clone().map(|path| pipeline::MusicRequest {
+            path,
+            gains: MixGains::new(args.mix_shape, args.mix_music.unwrap_or([1.0, 1.0])),
+        }),
     };
     let outcome = pipeline::render(&project, &args.input, &request, Subject::Project)?;
 
@@ -405,6 +465,16 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
         out: args.out,
         video: args.video,
         params: param_clause(&params),
+        music: request.music.as_ref().map(|m| {
+            format!(
+                "{} (shape {},{} music {},{} gains)",
+                m.path.display(),
+                m.gains.shape[0],
+                m.gains.shape[1],
+                m.gains.music[0],
+                m.gains.music[1]
+            )
+        }),
     })
 }
 
@@ -1691,5 +1761,232 @@ mod tests {
             "the motion override is deterministic"
         );
         assert_eq!(plain.frames, a.frames);
+    }
+
+    // ---- --music: the shape × music mixer (offline parity) ------------------------------
+
+    /// Music bed sample `i` (left / right) — deterministic, inside ±0.4.
+    fn music_l(i: usize) -> f32 {
+        (i % 101) as f32 / 128.0 - 0.39
+    }
+    fn music_r(i: usize) -> f32 {
+        0.4 - (i % 97) as f32 / 128.0
+    }
+
+    /// Write a 96 kHz stereo 24-bit music WAV of `pairs` ramp pairs.
+    fn write_music(scratch: &mut Scratch, pairs: usize) -> PathBuf {
+        let path = scratch.path("music.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 96_000,
+            bits_per_sample: 24,
+            sample_format: SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).expect("create the music WAV");
+        let scale = 8_388_608.0f32;
+        for i in 0..pairs {
+            w.write_sample((music_l(i) * scale).round() as i32).unwrap();
+            w.write_sample((music_r(i) * scale).round() as i32).unwrap();
+        }
+        w.finalize().expect("finalise the music WAV");
+        path
+    }
+
+    /// Every sample of a 24-bit WAV as f32, interleaved.
+    fn wav_samples(path: &Path) -> Vec<f32> {
+        let mut reader = WavReader::open(path).expect("open the WAV");
+        let spec = reader.spec();
+        assert_eq!(spec.bits_per_sample, 24, "the writer always writes 24-bit");
+        reader
+            .samples::<i32>()
+            .map(|s| s.expect("a sample") as f32 / 8_388_608.0)
+            .collect()
+    }
+
+    #[test]
+    fn music_mix_with_a_zero_shape_plays_the_bed_then_silence() {
+        let mut scratch = Scratch::new("music-bed");
+        let input = write_project(&mut scratch, &project("tiny"));
+        let wav = scratch.path("wav");
+        let pairs = 3_200; // two frames of music
+        let music = write_music(&mut scratch, pairs);
+
+        let summary = execute(&args(&[
+            input.to_str().unwrap(),
+            "--wav",
+            wav.to_str().unwrap(),
+            "--music",
+            music.to_str().unwrap(),
+            "--mix-shape",
+            "0",
+            "--mix-music",
+            "1",
+        ]))
+        .expect("the mixed render must succeed");
+
+        let line = summary.to_string();
+        assert!(line.contains("music "), "the summary names the bed: {line}");
+        assert!(
+            line.contains("shape 0,0 music 1,1 gains"),
+            "the summary names the gains: {line}"
+        );
+
+        let out = wav_samples(&wav);
+        assert_eq!(out.len(), 240 * 1600 * 2, "the whole set was rendered");
+        for i in 0..pairs {
+            assert!(
+                (out[2 * i] - music_l(i)).abs() < 2.0e-6,
+                "pair {i} left: {} != {}",
+                out[2 * i],
+                music_l(i)
+            );
+            assert!(
+                (out[2 * i + 1] - music_r(i)).abs() < 2.0e-6,
+                "pair {i} right: {} != {}",
+                out[2 * i + 1],
+                music_r(i)
+            );
+        }
+        assert!(
+            out[2 * pairs..].iter().all(|&s| s == 0.0),
+            "past the bed the shape gain 0 leaves silence"
+        );
+    }
+
+    #[test]
+    fn music_mix_sums_the_shape_and_the_bed_with_per_channel_gains() {
+        let mut scratch = Scratch::new("music-sum");
+        let input = write_project(&mut scratch, &project("tiny"));
+        let plain_wav = scratch.path("wav");
+        let mixed_wav = scratch.path("wav");
+        let pairs = 4_800; // three frames
+        let music = write_music(&mut scratch, pairs);
+
+        execute(&args(&[
+            input.to_str().unwrap(),
+            "--wav",
+            plain_wav.to_str().unwrap(),
+        ]))
+        .expect("shape-only render");
+        execute(&args(&[
+            input.to_str().unwrap(),
+            "--wav",
+            mixed_wav.to_str().unwrap(),
+            "--music",
+            music.to_str().unwrap(),
+            "--mix-shape",
+            "0.5,0.25",
+            "--mix-music",
+            "0.5,0.25",
+        ]))
+        .expect("mixed render");
+
+        let shape = wav_samples(&plain_wav);
+        let mixed = wav_samples(&mixed_wav);
+        assert_eq!(shape.len(), mixed.len());
+        let (gs, gm) = ([0.5f32, 0.25f32], [0.5f32, 0.25f32]);
+        for i in 0..(mixed.len() / 2) {
+            let (ml, mr) = if i < pairs {
+                (music_l(i), music_r(i))
+            } else {
+                (0.0, 0.0)
+            };
+            let want_l = shape[2 * i] * gs[0] + ml * gm[0];
+            let want_r = shape[2 * i + 1] * gs[1] + mr * gm[1];
+            assert!(
+                (mixed[2 * i] - want_l).abs() < 2.0e-6,
+                "pair {i} X: {} != {want_l}",
+                mixed[2 * i]
+            );
+            assert!(
+                (mixed[2 * i + 1] - want_r).abs() < 2.0e-6,
+                "pair {i} Y: {} != {want_r}",
+                mixed[2 * i + 1]
+            );
+        }
+    }
+
+    #[test]
+    fn music_preview_png_is_the_post_mix_frame() {
+        let mut scratch = Scratch::new("music-png");
+        let input = write_project(&mut scratch, &project("tiny"));
+        let plain_png = scratch.path("png");
+        let mixed_png = scratch.path("png");
+        let music = write_music(&mut scratch, 1600);
+
+        execute(&args(&[
+            input.to_str().unwrap(),
+            "--out",
+            plain_png.to_str().unwrap(),
+        ]))
+        .expect("shape-only png");
+        execute(&args(&[
+            input.to_str().unwrap(),
+            "--out",
+            mixed_png.to_str().unwrap(),
+            "--music",
+            music.to_str().unwrap(),
+            "--mix-music",
+            "1",
+        ]))
+        .expect("mixed png");
+
+        let a = read_png(&plain_png);
+        let b = read_png(&mixed_png);
+        assert_ne!(
+            a, b,
+            "the preview must draw the mixed signal, not the shape"
+        );
+    }
+
+    #[test]
+    fn music_usage_errors_exit_2_and_a_missing_bed_exits_1() {
+        let mut scratch = Scratch::new("music-usage");
+        let input = write_project(&mut scratch, &project("tiny"));
+        let i = input.to_str().unwrap().to_string();
+        let out = scratch.path("png");
+        let o = out.to_str().unwrap().to_string();
+        let music = write_music(&mut scratch, 10);
+        let m = music.to_str().unwrap().to_string();
+
+        let usage: [(&str, Vec<String>); 5] = [
+            (
+                "--mix-music without --music",
+                args(&[&i, "--out", &o, "--mix-music", "1"]),
+            ),
+            (
+                "--mix-shape out of range",
+                args(&[&i, "--out", &o, "--music", &m, "--mix-shape", "9"]),
+            ),
+            (
+                "--mix-shape three values",
+                args(&[&i, "--out", &o, "--music", &m, "--mix-shape", "1,2,3"]),
+            ),
+            (
+                "--mix-music not a number",
+                args(&[&i, "--out", &o, "--music", &m, "--mix-music", "loud"]),
+            ),
+            ("--music empty", args(&[&i, "--out", &o, "--music", ""])),
+        ];
+        for (what, argv) in usage {
+            let fail = execute(&argv).expect_err(what);
+            assert_eq!(fail.code, 2, "{what} must be a usage error: {fail:?}");
+            assert!(!out.exists(), "{what} must not write a PNG");
+        }
+        let fail = execute(&args(&[
+            &i,
+            "--out",
+            &o,
+            "--music",
+            "/nonexistent/owb-music-bed-missing.wav",
+        ]))
+        .expect_err("a missing bed must fail");
+        assert_eq!(fail.code, 1, "unreadable music is exit 1: {fail:?}");
+        assert!(
+            fail.msg.contains("--music"),
+            "the error names the flag: {}",
+            fail.msg
+        );
+        assert!(!out.exists(), "a failed bed read must not write a PNG");
     }
 }
