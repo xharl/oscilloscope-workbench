@@ -26,9 +26,10 @@
 //!   music in ────────────┴────────▶ sum ──▶ out (the scope pair) ──▶ post-mix tap ring (preview)
 //! ```
 //!
-//! The audio callback never renders a frame, never locks and never allocates: it consumes
-//! whole frames from the ring, keeps a sample cursor (`pos += 1`, wrap → next frame), and
-//! on starvation repeats the last valid frame and bumps the underrun counter (architecture
+//! The audio callback never renders a frame and never locks: it consumes whole frames from
+//! the ring (the consumed frame's buffer is freed once per frame — the only non-arithmetic
+//! work in the callback), keeps a sample cursor (`pos += 1`, wrap → next frame), and on
+//! starvation repeats the last valid frame and bumps the underrun counter (architecture
 //! §6). The producer renders ahead of the host transport (`want`/`epoch` hand-off in
 //! [`Shared`]); a DAW seek, a tempo change or a stop arrives as a different frame index and
 //! re-snaps the cursor. The gains are host parameters (`mix.shape_x`, `mix.shape_y`,

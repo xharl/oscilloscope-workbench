@@ -63,7 +63,9 @@ parser's message and the previous show stays loaded.
   the host beat at each block start — a DAW seek, a tempo change or a stop all show up as a
   different frame index — then walks `pos += 1`, wrapping to the next ring entry at the
   frame's end. On starvation it repeats the last valid frame and bumps the underrun counter
-  (architecture §6). No locks, no rendering, no allocation.
+  (architecture §6); a seek that lands behind frames already rendered ahead clears the ring
+  so the producer restarts in order. No locks, no rendering, no allocation (the consumed
+  frame's buffer is freed once per frame).
 - **Producer** (`producer::Producer`): renders ring entries ahead of the beat from the
   compiled timeline, nudged by the audio side's `want` index; a seek bumps `epoch` and
   re-lines it up. It holds the document lock the host-side state load also takes; the
@@ -86,10 +88,11 @@ music 0.7) or use the DAW's gain staging / limiter after the plugin.
 
 ## Tests
 
-`cargo test -p owb-mix-plug` — host-free (no DAW, no audio device): the block cursor and
-frame map (beat-0 play, frame roll, seek jump, starvation repeat, stopped hold, no-document
-music pass-through, non-finite input, gain ramp, post-mix tap), the producer (lookahead,
-seeks, idle when stopped), document + state round-trip with a refused malformed document,
-the layout/params/pin, and `live_output_matches_the_offline_rule_sample_for_sample` — the
-whole live path driven over three frames of the fixture against the offline `frame k ↔
-(k+0.5)·bpf, bed k·n..k·n+n` rule.
+`cargo test -p owb-mix-plug` — 18 host-free tests (no DAW, no audio device): the block
+cursor and frame map (beat-0 play, frame roll, seek jump, backward seek recovery,
+starvation repeat, stopped hold, no-document music pass-through, non-finite input, gain
+ramp, post-mix tap), the producer (lookahead, seeks, idle when stopped), document + state
+round-trip with a refused malformed document, the layout/params/pin, and
+`live_output_matches_the_offline_rule_sample_for_sample` — the whole live path driven over
+three frames of the fixture against the offline `frame k ↔ (k+0.5)·bpf, bed k·n..k·n+n`
+rule.

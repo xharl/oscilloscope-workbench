@@ -452,6 +452,56 @@ fn the_producer_is_idle_while_the_transport_is_stopped() {
     assert_eq!(shared.produced.load(Ordering::Relaxed), 0);
 }
 
+#[test]
+fn a_backward_seek_clears_out_of_order_entries_and_recovers() {
+    let shared = Arc::new(Shared::new());
+    shared.set_fs(FS);
+    let doc = Arc::new(Mutex::new(DocState::default()));
+    doc.lock().unwrap().load(&mini_owb()).expect("load fixture");
+    shared.set_n(N);
+    // The host is at beat 0.4 (the audio side is on frame 4): the producer fills 4..7.
+    shared.set_transport(true, BPM, 0.4);
+    shared.set_want(4);
+    let (ring, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    let mut producer = Producer::new(shared.clone(), ring, doc.clone());
+    assert_eq!(producer.pump(), 4);
+    assert_eq!(producer.next_k(), 8);
+
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.0, 0.0]));
+    // Seek back to beat 0.2 (frame 2) while the ring only holds 4..7: the jump cannot
+    // use them (out of order) and clears them, asking the producer to restart at 2.
+    let _ = run(&mut rt, &shared, view(true, 0.2), 0.0, 0.0, 4);
+    assert_eq!(
+        shared.underruns.load(Ordering::Relaxed),
+        1,
+        "first jump starves"
+    );
+    assert_eq!(shared.want(), 2, "the producer is asked for frame 2");
+
+    // The epoch bump re-lines the producer on want = 2: frames 2, 3, 4, 5 arrive in order.
+    assert_eq!(producer.pump(), 4, "re-lined on 2 and rendered 2..=5");
+    assert_eq!(producer.next_k(), 6);
+
+    // Next block: the jump finds frame 2 in order and plays it.
+    let (l, r) = run(&mut rt, &shared, view(true, 0.2), 0.0, 0.0, 4);
+    let mut timeline = build_timeline(&mini_owb()).expect("fixture compiles");
+    let f2 = timeline
+        .engine
+        .frame_at(0.25)
+        .expect("frame at the middle of frame 2");
+    for i in 0..4 {
+        assert_eq!(l[i], f2.xy[2 * i], "frame 2, sample {i}");
+        assert_eq!(r[i], f2.xy[2 * i + 1]);
+    }
+    assert_eq!(
+        shared.underruns.load(Ordering::Relaxed),
+        1,
+        "recovered without a new underrun"
+    );
+    assert_eq!(shared.want(), 3, "asking for frame 3 next");
+}
+
 // ---- document + state ------------------------------------------------------------------
 
 #[test]

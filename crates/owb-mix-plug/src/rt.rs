@@ -175,7 +175,8 @@ impl MixRt {
     fn jump(&mut self, k0: i64, pos0: usize, shared: &Shared) {
         let k = k0.max(0) as u64;
         self.drop_before(k);
-        if self.consumer.peek().ok().map(|entry| entry.0) == Some(k) {
+        let head = self.consumer.peek().ok().map(|entry| entry.0);
+        if head == Some(k) {
             if let Ok((_, frame)) = self.consumer.pop() {
                 self.frame = Some(frame);
                 self.k = k0;
@@ -184,6 +185,12 @@ impl MixRt {
             self.jumps += 1;
             shared.set_want(k + 1);
         } else {
+            if head.is_some() {
+                // Entries for beats ahead of the seek target: the ring is out of order
+                // for this position (the producer rendered past the old cursor). Clear it
+                // so the producer's stream restarts in order at `k`.
+                while self.consumer.pop().is_ok() {}
+            }
             // Not there yet: repeat the last valid frame and ask for the same index again.
             self.pos = pos0;
             shared.underruns.fetch_add(1, Ordering::Relaxed);
@@ -197,13 +204,20 @@ impl MixRt {
     fn advance(&mut self, shared: &Shared) {
         let want = (self.k + 1).max(0) as u64;
         self.drop_before(want);
-        if self.consumer.peek().ok().map(|entry| entry.0) == Some(want) {
+        let head = self.consumer.peek().ok().map(|entry| entry.0);
+        if head == Some(want) {
             if let Ok((_, frame)) = self.consumer.pop() {
                 self.frame = Some(frame);
                 self.k = want as i64;
             }
             shared.set_want(want + 1);
         } else {
+            if head.is_some() {
+                // A future frame where `want` should be: the ordering was broken by a
+                // seek. Clear the ring and have the producer restart at `want`.
+                while self.consumer.pop().is_ok() {}
+                shared.bump_epoch();
+            }
             shared.underruns.fetch_add(1, Ordering::Relaxed);
             shared.set_want(want);
         }
