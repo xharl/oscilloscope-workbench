@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! owb play <file.wav> [--fps 60] [--device ID] [--trim-db 0] [--dc HZ]
-//! [--loops 1]
+//! [--loops 1] [--buffer FRAMES] [--ring-ms MS] [--no-resample]
 //! owb play --list-devices
 //! ```
 //!
@@ -13,6 +13,13 @@
 //! --text HELLO --out hello.png --wav hello.wav` followed by `owb play
 //! hello.wav` puts the same frames on a real scope/sound card that `owb sim`
 //! replays through the virtual one.
+//!
+//! When the device offers no 2-channel configuration at the WAV's rate the
+//! sink picks the device's rate and resamples the stream (stereo-linked,
+//! producer side) and the command says so; `--no-resample` restores the hard
+//! error. `--buffer` requests a fixed device buffer, `--ring-ms` sizes the
+//! SPSC ring, and the summary reports the rate actually played, the buffer and
+//! the ring latency.
 //!
 //! Exit codes: `0` success, `2` bad command line, `1` I/O, device open/stream
 //! error or a failed write.
@@ -32,7 +39,8 @@ const DEFAULT_FPS: f64 = 60.0;
 
 fn usage() -> &'static str {
     "usage: owb play <file.wav> [--fps <hz>] [--device <id|name>] [--trim-db <db>]\n\
-     \x20               [--dc <hz>] [--loops <n>]\n\
+     \x20               [--dc <hz>] [--loops <n>] [--buffer <frames>] [--ring-ms <ms>]\n\
+     \x20               [--no-resample]\n\
      \x20      owb play --list-devices\n\n\
      Streams a 24/16-bit stereo WAV (left = X, right = Y) to an audio output device\n\
      (ALSA on Linux) through the owb-audio output chain, paced to real time.\n\n\
@@ -42,6 +50,9 @@ fn usage() -> &'static str {
      --trim-db <db>    output trim gain in dB, default 0\n  \
      --dc <hz>         enable the DC blocker at this corner (e.g. 15.9), default off\n  \
      --loops <n>       repeat the WAV n times, default 1\n  \
+     --buffer <frames> request a fixed device buffer (BufferSize::Fixed), default device default\n  \
+     --ring-ms <ms>    SPSC ring capacity in milliseconds, default: half a second at the device rate\n  \
+     --no-resample     refuse a WAV rate the device does not offer (default: pick the device rate and resample)\n  \
      --list-devices    print the host's output devices and exit"
 }
 
@@ -54,6 +65,9 @@ struct Args {
     dc: Option<f64>,
     loops: usize,
     list_devices: bool,
+    buffer: Option<u32>,
+    ring_ms: Option<f64>,
+    no_resample: bool,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, Fail> {
@@ -64,12 +78,19 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
     let mut dc = None;
     let mut loops = 1usize;
     let mut list_devices = false;
+    let mut buffer: Option<u32> = None;
+    let mut ring_ms: Option<f64> = None;
+    let mut no_resample = false;
     let mut i = 0usize;
     while i < args.len() {
         let raw = &args[i];
         i += 1;
         if raw == "--list-devices" {
             list_devices = true;
+            continue;
+        }
+        if raw == "--no-resample" {
+            no_resample = true;
             continue;
         }
         let (flag, inline) = match raw.split_once('=') {
@@ -110,6 +131,25 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
                     return Err(Fail::usage("--loops must be at least 1"));
                 }
             }
+            "--buffer" => {
+                let v = option_value(args, &mut i, inline, "--buffer")?;
+                let frames: usize = parse_whole(&v, "--buffer")?;
+                if frames == 0 || frames > u32::MAX as usize {
+                    return Err(Fail::usage(format!(
+                        "--buffer must be 1..={} frames, got {frames}",
+                        u32::MAX
+                    )));
+                }
+                buffer = Some(frames as u32);
+            }
+            "--ring-ms" => {
+                let v = option_value(args, &mut i, inline, "--ring-ms")?;
+                let ms = parse_finite(&v, "--ring-ms")?;
+                if ms <= 0.0 {
+                    return Err(Fail::usage(format!("--ring-ms must be positive, got {ms}")));
+                }
+                ring_ms = Some(ms);
+            }
             other if other.starts_with("--") => {
                 return Err(Fail::usage(format!("unknown option {other:?}")));
             }
@@ -137,6 +177,9 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
         dc,
         loops,
         list_devices,
+        buffer,
+        ring_ms,
+        no_resample,
     })
 }
 
@@ -241,23 +284,70 @@ fn play(args: &Args) -> Result<(), Fail> {
     if let Some(d) = &args.device {
         sink = sink.with_device(d.clone());
     }
+    if let Some(frames) = args.buffer {
+        sink = sink.with_buffer_frames(frames);
+    }
+    if let Some(ms) = args.ring_ms {
+        sink = sink.with_ring_ms(ms);
+    }
+    if args.no_resample {
+        sink = sink.with_strict_rate(true);
+    }
     sink.open(fs, 2)
         .map_err(|e| Fail::failed(format!("owb play: {e}")))?;
+    let device_rate = sink.sample_rate();
+    if sink.resampled() {
+        println!(
+            "owb play: {} does not offer {} Hz stereo; resampling {} -> {} Hz on the producer side \
+             (stereo-linked, {} taps)",
+            sink.device_name(),
+            sink.requested_rate(),
+            sink.requested_rate(),
+            device_rate,
+            sink.resampler_taps().unwrap_or(0)
+        );
+    }
+    if args.buffer.is_some() || args.ring_ms.is_some() {
+        let buf_note = match sink.buffer_frames() {
+            Some(frames) => format!(
+                "{frames} frames ({:.1} ms)",
+                frames as f64 * 1000.0 / f64::from(device_rate)
+            ),
+            None => "device default".to_string(),
+        };
+        let ring_ms = sink.ring_capacity_samples() as f64 * 1000.0 / (2.0 * f64::from(device_rate));
+        println!(
+            "owb play: device buffer {buf_note}, ring {} samples ({ring_ms:.1} ms at {device_rate} Hz)",
+            sink.ring_capacity_samples()
+        );
+    }
 
     let mut chain = OutputChain::new(fs);
     chain.trim_db = args.trim_db;
     chain.dc_corner_hz = args.dc;
 
-    let period = 1.0 / args.fps;
-    let start = Instant::now();
-    let mut sent_frames: u64 = 0;
     let total_frames = frames.len() as u64 * args.loops as u64;
-    let expected_samples = total_frames * n as u64 * 2;
+    // Device samples the whole stream becomes: the same count without a
+    // resampler, the converted count with one (what `samples_played` should hit).
+    let expected_samples = sink.device_samples(total_frames * n as u64);
 
     'outer: for _pass in 0..args.loops {
         for frame in &frames {
-            // Wait for ring room instead of failing when the producer runs ahead.
-            let need = frame.xy.len();
+            // The ring paces the stream: wait for room and write, never sleep on a
+            // wall-clock grid. A pre-rendered WAV has no beat to keep, and keeping
+            // the ring full is what keeps the device fed through a hiccup — a
+            // per-frame sleep would leave it one frame deep and turn any delay
+            // into silence.
+            // With a rate fallback the converted frame needs `slots_for`, not
+            // the frame's own sample count.
+            let need = sink.slots_for(n as usize);
+            if need > sink.ring_capacity_samples() {
+                return Err(Fail::failed(format!(
+                    "owb play: one frame needs {need} ring slots but the ring holds {} \
+                     (raise --ring-ms)",
+                    sink.ring_capacity_samples()
+                )));
+            }
             let mut spins = 0u32;
             while sink.queued_samples() + need > sink.ring_capacity_samples() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -275,20 +365,38 @@ fn play(args: &Args) -> Result<(), Fail> {
             chain.process(&mut processed);
             sink.write(&processed)
                 .map_err(|e| Fail::failed(format!("owb play: {e}")))?;
-            sent_frames += 1;
-            let target = start + Duration::from_secs_f64(period * sent_frames as f64);
-            let now = Instant::now();
-            if target > now {
-                std::thread::sleep(target - now);
-            }
             if sink.stream_errors() > 0 {
                 break 'outer;
             }
         }
     }
 
-    // Let the device finish consuming what is queued (plus a small guard).
-    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    // Emit the converter's tail (a no-op without a rate fallback): wait for
+    // room first, like a write.
+    let tail = sink.flush_slots();
+    if tail > 0 {
+        let mut spins = 0u32;
+        while sink.queued_samples() + tail > sink.ring_capacity_samples() {
+            std::thread::sleep(Duration::from_millis(1));
+            spins += 1;
+            if spins > 5_000 {
+                return Err(Fail::failed(format!(
+                    "owb play: device stopped draining before the tail (queued {} of {} samples); last error: {:?}",
+                    sink.queued_samples(),
+                    sink.ring_capacity_samples(),
+                    sink.last_error()
+                )));
+            }
+        }
+    }
+    sink.flush()
+        .map_err(|e| Fail::failed(format!("owb play: {e}")))?;
+
+    // Let the device finish consuming what is queued (plus a small guard). The
+    // ring is kept full now (ring-paced), so the wait is sized from what is
+    // still queued — a fixed 500 ms would cut a half-second buffer short.
+    let queued_secs = sink.queued_samples() as f64 / (2.0 * f64::from(sink.sample_rate()));
+    let drain_deadline = Instant::now() + Duration::from_secs_f64(queued_secs + 1.0);
     while sink.queued_samples() > 0 && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -302,14 +410,21 @@ fn play(args: &Args) -> Result<(), Fail> {
     let name = sink.device_name().to_string();
     let id = sink.device_id().to_string();
     let format = format!("{:?}", sink.sample_format());
+    let requested = sink.requested_rate();
+    let resampled = sink.resampled();
     sink.close();
 
     let secs = total_frames as f64 * n as f64 / fs;
     // `1 frames` / `1 pass(es)` read as a bug; the counts are pluralised (issue #83).
     let frames_noun = if total_frames == 1 { "frame" } else { "frames" };
     let passes_noun = if args.loops == 1 { "pass" } else { "passes" };
+    let rate_note = if resampled {
+        format!(" (resampled from {requested} Hz)")
+    } else {
+        String::new()
+    };
     println!(
-        "owb play: {name} ({id}) @ {rate} Hz stereo {format}, {total_frames} {frames_noun} x {n} samples x {} {passes_noun}, {secs:.3} s, played {played}/{expected_samples} samples in {callbacks} callbacks, silence {underruns} samples (incl. startup/drain)",
+        "owb play: {name} ({id}) @ {device_rate} Hz stereo {format}{rate_note}, {total_frames} {frames_noun} x {n} samples x {} {passes_noun}, {secs:.3} s, played {played}/{expected_samples} samples in {callbacks} callbacks, silence {underruns} samples (incl. startup/drain)",
         args.loops
     );
     if errors > 0 {
@@ -375,5 +490,37 @@ mod tests {
         let a = parse_args(&args(&["--list-devices"])).expect("list devices only");
         assert!(a.list_devices);
         assert!(a.wav.is_none());
+    }
+
+    #[test]
+    fn play_device_controls_parse() {
+        let a = parse_args(&args(&[
+            "x.wav",
+            "--buffer",
+            "256",
+            "--ring-ms=80",
+            "--no-resample",
+        ]))
+        .expect("valid args");
+        assert_eq!(a.buffer, Some(256));
+        assert_eq!(a.ring_ms, Some(80.0));
+        assert!(a.no_resample);
+        assert_eq!(
+            parse_args(&args(&["x.wav", "--buffer", "0"]))
+                .unwrap_err()
+                .code,
+            2
+        );
+        assert_eq!(
+            parse_args(&args(&["x.wav", "--ring-ms", "0"]))
+                .unwrap_err()
+                .code,
+            2
+        );
+        // Defaults keep the old behaviour: no fixed buffer, no ring override.
+        let d = parse_args(&args(&["x.wav"])).expect("defaults");
+        assert_eq!(d.buffer, None);
+        assert_eq!(d.ring_ms, None);
+        assert!(!d.no_resample);
     }
 }

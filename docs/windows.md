@@ -103,9 +103,13 @@ target\release\owb.exe play hello.wav --device "Speakers (Realtek(R) Audio)" --t
   output chain (gain, DC blocker, limiter), `--loops <n>` repeats the WAV (default 1, `0` is a
   usage error — the CLI has no "forever").
 - **Sample rate**: the WAV from `render` is 96 kHz. WASAPI *shared* mode (what cpal opens)
-  requires the endpoint to accept it — either set the device's advanced default format to
-  96 kHz (Sound settings → device → Advanced) or render at the device's rate
-  (`render --fs 48000 …`).
+  requires the endpoint to accept a rate; when it does not offer the rate the sink now falls
+  back to the device's default rate (or the nearest supported one) and resamples the stream
+  stereo-linked on the producer side, printing
+  `owb play: … does not offer 96000 Hz stereo; resampling 96000 -> 48000 Hz …`. Use
+  `--no-resample` to get the hard error instead, `--buffer <frames>` for a fixed device buffer
+  (`BufferSize::Fixed`, validated against what the device reports) and `--ring-ms <ms>` to size
+  the SPSC ring (default: half a second at the device rate).
 - **Shared mode resamples and can skew L/R** through the Windows mixer APO chain. The
   architecture calls for WASAPI-exclusive/ASIO for a phase-exact trace (`docs/architecture.md`
   §15/§17); the cpal sink has no exclusive-mode switch yet, so for measurement work compare
@@ -224,7 +228,7 @@ cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
 | `error: couldn't create a file … (os error 3)` / path length errors | `MAX_PATH` (260 chars). Enable long paths (`reg add HKLM\SYSTEM\CurrentControlSet\Control\FileSystem /v LongPathsEnabled /t REG_DWORD /d 1`) or clone into a short root such as `C:\owb`. The Rust target dir is deep: `target\release\build\<crate>-<hash>\out`. |
 | release build takes 5–10 min, CPU pegged | expected: `lto = "thin"`, `codegen-units = 1` for the CRT/beam loops. Leave it; incremental rebuilds are seconds. Defender scanning `target\` makes it worse — exclude the repo folder. |
 | `cannot start ffmpeg for … (is ffmpeg installed?)` | only `--video` needs it; install ffmpeg and put `ffmpeg.exe` on `PATH`, or export PNG+WAV instead. |
-| `CpalSink: device … has no 2-channel configuration at 96000 Hz` | WASAPI shared mode is locked to the endpoint's format — set the device's advanced default to 96 kHz (24-bit) or render with `--fs 48000`/`--fs 44100`. |
+| `CpalSink: device … has no 2-channel configuration at 96000 Hz` | WASAPI shared mode is locked to the endpoint's format — the sink normally falls back to the device rate and resamples (a notice is printed); the error only appears with `--no-resample`, or when the device has no 2-channel configuration at any rate. Set the device's advanced default to 96 kHz (24-bit) for a native 96 kHz path, or render with `--fs 48000`/`--fs 44100`. |
 | `CpalSink: no default output device (host reports none)` | no audio endpoint (RDP session, disabled device, or a laptop in a dock with the interface removed). `owb play --list-devices` shows what WASAPI actually offers; use the sim for visual work. |
 | clicks/underruns on playback | close exclusive-mode apps (DAWs), raise the buffer by rendering at 48 kHz, drop `--trim-db`; the CLI prints its underrun/stream-error counters on exit. |
 | `cargo: command not found` right after installing rustup | the installer only updates new shells' `PATH` — open a new terminal (`$env:Path` refresh) or log out/in. |

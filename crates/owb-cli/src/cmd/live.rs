@@ -83,7 +83,9 @@ use owb_core::frame::Frame;
 use owb_graph::Registry;
 use owb_project::{parse_project, prepare_project, ClockSource, Quantise, Session};
 
-use super::args::{option_value, parse_bpm, parse_frames_between, parse_seconds, Fail};
+use super::args::{
+    option_value, parse_bpm, parse_finite, parse_frames_between, parse_seconds, Fail,
+};
 
 /// Stream rate of the frames (the `ideal-dc` preset's rate, as in `owb project render`).
 const DEFAULT_FS: f64 = 96_000.0;
@@ -100,11 +102,20 @@ const BEAT_GRID_EPS: f64 = 1e-9;
 /// section of the set).
 const MAX_CLOCK_STEP: f64 = 0.25;
 
+/// Default lead of the live feeder (`--lead-ms`): frames are produced this far
+/// ahead of the device so a scheduling or render hiccup cannot drain the ring
+/// (an empty ring is silence on the DAC). `--lead-ms 0` restores the old
+/// edge-riding pace (one frame queued, no headroom).
+const DEFAULT_LEAD_MS: f64 = 100.0;
+/// Upper bound for `--lead-ms`.
+const MAX_LEAD_MS: f64 = 5_000.0;
+
 /// Usage text for `--help` and for argument errors.
 fn usage() -> &'static str {
     "usage: owb project play <file.owb> [--clock <internal|midi>] [--midi-port <name>]\n\
      \x20                     [--device <id>] [--seconds <S> | --frames <N>]\n\
      \x20                     [--bpm <tempo>] [--quantise <now|beat|bar>]\n\
+     \x20                     [--lead-ms <ms>]\n\
      \x20      owb project play --list-devices | --list-ports\n\n\
      Plays a .owb project live: a beat source (the internal clock, or an incoming MIDI\n\
      clock) drives the project's Session and every frame (n samples at 96000 Hz) goes to\n\
@@ -118,6 +129,8 @@ fn usage() -> &'static str {
      --seconds <S>       stop after S seconds of frames (default: until interrupted)\n  \
      --frames <N>        stop after N frames (mutually exclusive with --seconds)\n  \
      --bpm <tempo>       internal clock tempo override, 20..=300\n  \
+     --lead-ms <ms>      produce frames this far ahead of the device (internal clock only;\n\
+     \x20                    default 100, 0 = no lead: one frame queued, no headroom)\n  \
      --quantise <when>   when cue triggers apply: now, beat (default) or bar\n  \
      --list-devices      print the host's output devices and exit\n  \
      --list-ports        print the host's MIDI input ports and exit\n  \
@@ -222,6 +235,9 @@ struct Args {
     bound: Bound,
     /// `--bpm`: internal clock tempo override.
     bpm: Option<f64>,
+    /// `--lead-ms`: production lead in milliseconds (internal clock only;
+    /// `None` = [`DEFAULT_LEAD_MS`]).
+    lead_ms: Option<f64>,
     quantise: When,
     list_devices: bool,
     list_ports: bool,
@@ -236,6 +252,7 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
     let mut frames: Option<u64> = None;
     let mut seconds: Option<f64> = None;
     let mut bpm: Option<f64> = None;
+    let mut lead_ms: Option<f64> = None;
     let mut quantise = When::Beat;
     let mut list_devices = false;
     let mut list_ports = false;
@@ -294,6 +311,16 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
                 let v = option_value(args, &mut i, inline, "--bpm")?;
                 bpm = Some(parse_bpm(&v)?);
             }
+            "--lead-ms" => {
+                let v = option_value(args, &mut i, inline, "--lead-ms")?;
+                let ms = parse_finite(&v, "--lead-ms")?;
+                if !(0.0..=MAX_LEAD_MS).contains(&ms) {
+                    return Err(Fail::usage(format!(
+                        "--lead-ms must be 0..={MAX_LEAD_MS} ms, got {ms}"
+                    )));
+                }
+                lead_ms = Some(ms);
+            }
             "--quantise" => {
                 let v = option_value(args, &mut i, inline, "--quantise")?;
                 quantise = When::parse(&v)?;
@@ -328,6 +355,11 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
             "--bpm overrides the internal clock's tempo; a MIDI clock has its own (use --clock internal)",
         ));
     }
+    if lead_ms.is_some() && clock == Clock::Midi {
+        return Err(Fail::usage(
+            "--lead-ms leads the internal clock's feed; a MIDI clock is the beat itself (use --clock internal)",
+        ));
+    }
     if midi_port.is_some() && clock != Clock::Midi {
         return Err(Fail::usage(
             "--midi-port names the input to follow; it needs --clock midi",
@@ -351,6 +383,7 @@ fn parse_args(args: &[String]) -> Result<Args, Fail> {
         device,
         bound,
         bpm,
+        lead_ms,
         quantise,
         list_devices,
         list_ports,
@@ -509,6 +542,37 @@ impl<'a> Reporter<'a> {
                 self.cue_start(cue)
             );
         }
+    }
+}
+
+/// Prefill frames for a lead in milliseconds at a frame period `dt`:
+/// `round(lead / 1000 / dt)`. A lead of 0 (or a non-finite value) is 0.
+fn lead_frames_for(lead_ms: f64, dt: f64) -> u64 {
+    if !(lead_ms.is_finite() && lead_ms > 0.0) || !(dt.is_finite() && dt > 0.0) {
+        return 0;
+    }
+    (lead_ms / 1000.0 / dt).round() as u64
+}
+
+/// Frame `k` is due on the wall clock at `max(0, k - lead_frames) * dt` after
+/// the loop starts: the first `lead_frames` frames are the prefill, written
+/// back to back with no sleep.
+fn due_frames(k: u64, lead_frames: u64) -> u64 {
+    k.saturating_sub(lead_frames)
+}
+
+/// How far the internal clock advances for frame `k`: nothing for frame 0,
+/// one grid beat (`dt`) for each prefilled frame — so the prefill is beats
+/// 0, dt, 2·dt … rather than `lead` copies of beat 0 — and the measured
+/// wall-clock step (capped at `max_step`) after the prefill. The result is
+/// that frame k keeps its grid beat `k·dt` whether it was prefilled or paced.
+fn internal_step(k: u64, lead_frames: u64, measured: f64, dt: f64, max_step: f64) -> f64 {
+    if k == 0 {
+        0.0
+    } else if k <= lead_frames {
+        dt
+    } else {
+        measured.min(max_step)
     }
 }
 
@@ -694,7 +758,13 @@ fn list_ports() {
 /// Queue one frame on the device, waiting for ring room instead of failing when the producer
 /// runs ahead of the callback (the `owb play` rule).
 fn push_frame(sink: &mut CpalSink, frame: &Frame) -> Result<(), Fail> {
-    let need = frame.xy.len();
+    let need = sink.slots_for(frame.n as usize);
+    if need > sink.ring_capacity_samples() {
+        return Err(Fail::failed(format!(
+            "one frame needs {need} ring slots but the ring holds {}",
+            sink.ring_capacity_samples()
+        )));
+    }
     let mut spins = 0u32;
     while sink.queued_samples() + need > sink.ring_capacity_samples() {
         std::thread::sleep(Duration::from_millis(1));
@@ -954,6 +1024,17 @@ fn live_run(
     let mut last = start;
     let mut k: u64 = 0;
     let mut failed = None;
+    // Lead (internal clock only): frames are produced this far ahead of the
+    // device, so the ring holds a cushion of audio instead of one frame riding
+    // the edge of the callback. Frame k is due on the wall clock at
+    // max(0, k - lead_frames) * dt; the first lead_frames frames are written
+    // back to back, each advancing the clock one grid beat (dt) so they are
+    // beats 0, dt, 2·dt ... and not `lead` copies of beat 0. A MIDI clock is
+    // the beat itself — there is nothing to lead, so the old pace is kept.
+    let lead_frames: u64 = match args.clock {
+        Clock::Internal => lead_frames_for(args.lead_ms.unwrap_or(DEFAULT_LEAD_MS), dt),
+        Clock::Midi => 0,
+    };
     session.transport_start(0.0);
     loop {
         if let Some(limit) = limit {
@@ -962,12 +1043,13 @@ fn live_run(
             }
         }
         // Every turn: the MIDI port first (non-blocking), so a clock tick or a trigger applies
-        // to the beat this turn is about to render. The internal clock follows the wall clock;
-        // a stalled turn is capped so the beat cannot leap a section.
+        // to the beat this turn is about to render. The internal clock follows the wall clock
+        // (after the prefill, where it steps one dt per frame); a stalled turn is capped so
+        // the beat cannot leap a section.
         if args.clock == Clock::Internal {
             let tick = Instant::now();
-            let step = tick.saturating_duration_since(last).as_secs_f64();
-            session.advance_internal(step.min(MAX_CLOCK_STEP));
+            let measured = tick.saturating_duration_since(last).as_secs_f64();
+            session.advance_internal(internal_step(k, lead_frames, measured, dt, MAX_CLOCK_STEP));
             last = tick;
         }
         let now = start.elapsed().as_secs_f64();
@@ -994,11 +1076,14 @@ fn live_run(
             reporter.observe(out, k, position.beat, position.cue_index);
         }
         k += 1;
-        // Pace to the frame grid: frame k is due at t0 + k . dt.
-        let target = start + Duration::from_secs_f64(dt * k as f64);
-        let now = Instant::now();
-        if target > now {
-            std::thread::sleep(target - now);
+        // Pace to the frame grid: frame k is due at t0 + max(0, k - lead) . dt.
+        let due = due_frames(k, lead_frames) as f64 * dt;
+        if due > 0.0 {
+            let target = start + Duration::from_secs_f64(due);
+            let now = Instant::now();
+            if target > now {
+                std::thread::sleep(target - now);
+            }
         }
         if sink.stream_errors() > 0 {
             break;
@@ -1006,7 +1091,10 @@ fn live_run(
     }
 
     // Let the device finish what is queued, then report (the `owb play` teardown).
-    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    // The queue may hold the lead (or the whole ring with a large `--lead-ms`),
+    // so the wait is sized from what is still queued.
+    let queued_secs = sink.queued_samples() as f64 / (2.0 * f64::from(sink.sample_rate()));
+    let drain_deadline = Instant::now() + Duration::from_secs_f64(queued_secs + 0.5);
     while sink.queued_samples() > 0 && Instant::now() < drain_deadline {
         std::thread::sleep(Duration::from_millis(2));
     }
@@ -1790,6 +1878,7 @@ mod tests {
             "--seconds",
             "--frames",
             "--bpm",
+            "--lead-ms",
             "--quantise",
             "--list-devices",
             "--list-ports",
@@ -1799,5 +1888,69 @@ mod tests {
         }
         assert_exit(run(&["--help".to_string()]), 0);
         assert_exit(run(&["-h".to_string()]), 0);
+    }
+
+    #[test]
+    fn live_lead_keeps_the_frame_grid() {
+        // 100 ms default at 60 fps = 6 frames of lead.
+        let dt = 1.0 / 60.0;
+        let lead = lead_frames_for(100.0, dt);
+        assert_eq!(lead, 6);
+        assert_eq!(lead_frames_for(0.0, dt), 0);
+        assert_eq!(lead_frames_for(f64::NAN, dt), 0);
+        // first `lead` frames due at t0, then one per dt
+        for k in 0..12u64 {
+            assert_eq!(due_frames(k, lead), k.saturating_sub(lead), "k = {k}");
+        }
+        // With the nominal measured step (= dt), every frame keeps its grid
+        // beat k*dt — prefilled frames included: the lead changes when a frame
+        // is produced, never its beat.
+        let mut clock = 0.0;
+        for k in 0..120u64 {
+            clock += internal_step(k, lead, dt, dt, MAX_CLOCK_STEP);
+            assert!(
+                (clock - k as f64 * dt).abs() < 1.0e-12,
+                "frame {k}: clock {clock} != {}",
+                k as f64 * dt
+            );
+        }
+        // Without a lead the clock is the measured wall time from frame 0 on.
+        assert_eq!(internal_step(0, 0, 0.02, dt, MAX_CLOCK_STEP), 0.0);
+        assert_eq!(internal_step(1, 0, 0.02, dt, MAX_CLOCK_STEP), 0.02);
+        // A stalled turn is capped, as before.
+        assert_eq!(
+            internal_step(lead + 1, lead, 0.5, dt, MAX_CLOCK_STEP),
+            MAX_CLOCK_STEP
+        );
+    }
+
+    #[test]
+    fn live_lead_ms_parses_and_is_refused_under_a_midi_clock() {
+        let a = parse_args(&args(&["x.owb", "--lead-ms", "50"])).expect("lead 50");
+        assert_eq!(a.lead_ms, Some(50.0));
+        let d = parse_args(&args(&["x.owb"])).expect("default: no explicit lead");
+        assert_eq!(d.lead_ms, None);
+        assert_eq!(
+            parse_args(&args(&["x.owb", "--lead-ms", "0"]))
+                .expect("0 turns the lead off")
+                .lead_ms,
+            Some(0.0)
+        );
+        for bad in ["-1", "6000", "not-a-number"] {
+            assert_eq!(
+                parse_args(&args(&["x.owb", "--lead-ms", bad]))
+                    .unwrap_err()
+                    .code,
+                2,
+                "--lead-ms {bad} is a usage error"
+            );
+        }
+        // A MIDI clock is the beat itself: there is nothing to lead.
+        assert_eq!(
+            parse_args(&args(&["x.owb", "--clock", "midi", "--lead-ms", "50"]))
+                .unwrap_err()
+                .code,
+            2
+        );
     }
 }

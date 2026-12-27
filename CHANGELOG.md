@@ -4,7 +4,31 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ## [Unreleased]
 
-_No changes since v0.2.0-beta.1._
+### Added
+
+- **Rate fallback, buffer and ring control on the audio device path** (`owb-dsp`, `owb-audio`,
+  `owb play`, `owb project play`, GUI live):
+  - `owb_dsp::resample::StereoResampler` — a streaming windowed-sinc sample-rate converter with
+    one kernel and one phase for both channels (the L/R relation is preserved; an L/R sample
+    skew survives the conversion) and exact DC gain. `CpalSink::open` now falls back when the
+    device reports no 2-channel configuration at the requested rate: it picks the device
+    default rate when a 2-channel range covers it, else the nearest range endpoint, and
+    converts on the producer side. `resampled()` / `requested_rate()` / `sample_rate()` /
+    `resampler_taps()` report it; `with_strict_rate(true)` (`owb play --no-resample`)
+    restores the hard error. `slots_for` / `flush` / `device_samples` size the converted
+    frame's ring need, emit the converter tail, and predict `samples_played`.
+  - `CpalSink::with_buffer_frames(n)` requests `BufferSize::Fixed(n)`, validated against the
+    buffer range the device reports for the chosen configuration (the error names the range);
+    `with_ring_ms(ms)` sizes the SPSC ring from a duration. `owb play` gains `--buffer`,
+    `--ring-ms` and `--no-resample`, prints a notice when it resamples, and reports the rate
+    actually played, the buffer and the ring latency.
+- **Live feed lead** (`owb project play --lead-ms`, GUI live): the live loop paced exactly at
+  the device rate with a single frame queued, so any scheduling hiccup or render spike drained
+  the ring to silence. It now prefills 100 ms of frames (internal clock; `--lead-ms` sets it,
+  `0` = old behaviour, refused under `--clock midi` — a MIDI clock is the beat itself) and
+  keeps the beat grid: prefilled frames advance the internal clock one `dt` each, so frame k is
+  beat k·dt whether prefilled or paced. `owb play` is ring-paced — it never sleeps on a
+  wall-clock grid, so the ring stays full instead of one frame deep.
 
 ## [v0.2.0-beta.1] - 2026-12-26
 

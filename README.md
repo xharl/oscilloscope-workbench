@@ -137,7 +137,12 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
 - **Audio** (`owb-audio`): frame ring, output chain (trim/DC blocker/limiter), crossfade,
   `AudioSink` trait + `NullSink`, and the real `CpalSink` device binding (ALSA on Linux, WASAPI
   on Windows: wait-free SPSC sample ring feeding the output callback, automatic f32/i16/…
-  format choice, underrun/stream-error counters, device listing).
+  format choice, underrun/stream-error counters, device listing). Rate negotiation: a device
+  that offers no 2-channel configuration at the requested rate gets the device default (or
+  nearest) rate and a producer-side, stereo-linked `StereoResampler` (`owb-dsp`) converts the
+  stream — the L/R relation is never touched; `with_strict_rate` restores the error. Fixed
+  device buffer (`with_buffer_frames`) and ring size (`with_ring_ms`) are settable, and the
+  `owb play` summary reports the rate played, buffer and ring latency.
 - **Project layer** (`owb-project`): `.osc`/`.owb` documents, `ProjectEngine` (cues in beats,
   cut/blend/morph transitions, beat-driven motion), `Session` (trigger map, quantise,
   hold/resume, `/owb/session/*` OSC verbs), `MidiClockFollower`, `ShowRuntime` (scenes,

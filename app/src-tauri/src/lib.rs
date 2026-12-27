@@ -2538,6 +2538,12 @@ impl Engine {
 /// `owb project render` and `owb project play`).
 const LIVE_FS: f64 = 96_000.0;
 
+/// Production lead of the live feeder for the internal clock: frames are
+/// produced this far ahead of the device, so the ring holds a cushion and a
+/// slow preview render or a UI stall cannot drain it to silence. The same
+/// rule (and the same default) as `owb project play --lead-ms`.
+const LIVE_LEAD_S: f64 = 0.1;
+
 /// Largest wall-clock step one turn may add to the internal clock: a stalled turn
 /// must not jump the beat over a whole section (the `owb project play` rule).
 const LIVE_MAX_CLOCK_STEP: f64 = 0.25;
@@ -3040,7 +3046,13 @@ enum PushError {
 /// the producer runs ahead of the callback (the `owb project play` rule), and
 /// giving up when the run is being stopped or the device has stopped draining.
 fn push_live_frame(sink: &mut CpalSink, frame: &Frame, stop: &AtomicBool) -> Result<(), PushError> {
-    let need = frame.xy.len();
+    let need = sink.slots_for(frame.n as usize);
+    if need > sink.ring_capacity_samples() {
+        return Err(PushError::Failed(format!(
+            "live: one frame needs {need} ring slots but the ring holds {}",
+            sink.ring_capacity_samples()
+        )));
+    }
     let deadline = Instant::now() + LIVE_RING_WAIT;
     while sink.queued_samples() + need > sink.ring_capacity_samples() {
         if stop.load(Ordering::Relaxed) {
@@ -3165,6 +3177,16 @@ fn live_thread(
 
     let dt = runner.dt;
     let dry = runner.dry;
+    // Lead of the internal-clock feeder (0 in dry mode and under a MIDI clock:
+    // the dry run steps a deterministic grid, and a MIDI clock is the beat
+    // itself). Frame k is due at max(0, k - lead) . dt; the first `lead` frames
+    // are written back to back, each advancing the clock one dt, so they are
+    // the grid beats 0, dt, 2.dt ... and not `lead` copies of beat 0.
+    let lead_frames: u64 = if dry || runner.clock != ClockKind::Internal {
+        0
+    } else {
+        (LIVE_LEAD_S / dt).round().max(0.0) as u64
+    };
     let start = Instant::now();
     let mut last_wall = start;
     let mut k: u64 = 0;
@@ -3179,13 +3201,21 @@ fn live_thread(
             start.elapsed().as_secs_f64()
         };
         if !dry && runner.clock == ClockKind::Internal {
-            let tick = Instant::now();
-            let step = tick
-                .saturating_duration_since(last_wall)
-                .as_secs_f64()
-                .min(LIVE_MAX_CLOCK_STEP);
-            last_wall = tick;
-            runner.advance(step);
+            if k == 0 {
+                last_wall = Instant::now();
+            } else if k <= lead_frames {
+                // Prefill: the next grid beat, one dt per frame.
+                runner.advance(dt);
+                last_wall = Instant::now();
+            } else {
+                let tick = Instant::now();
+                let step = tick
+                    .saturating_duration_since(last_wall)
+                    .as_secs_f64()
+                    .min(LIVE_MAX_CLOCK_STEP);
+                last_wall = tick;
+                runner.advance(step);
+            }
         }
         let frame = match runner.turn(now) {
             Ok(frame) => frame,
@@ -3225,13 +3255,17 @@ fn live_thread(
             // The deterministic clock: frame k is produced at beat k . dt . bpm / 60.
             runner.advance(dt);
         }
-        // Pace to the frame rate. The ring alone paces the CLI, which lets it queue the
-        // first half-second as one repeated beat; pacing here keeps the frame the device
-        // is playing and the frame `live_status` reports the same number.
-        let target = start + Duration::from_secs_f64(k as f64 * dt);
-        let now_i = Instant::now();
-        if target > now_i {
-            std::thread::sleep(target - now_i);
+        // Pace to the frame rate: frame k is due at t0 + max(0, k - lead) . dt.
+        // The ring alone would pace the run, but the lead keeps the frame the
+        // device is playing and the frame `live_status` reports close together,
+        // without letting the ring go dry on a hiccup.
+        let due = k as f64 - lead_frames as f64;
+        if due > 0.0 {
+            let target = start + Duration::from_secs_f64(due * dt);
+            let now_i = Instant::now();
+            if target > now_i {
+                std::thread::sleep(target - now_i);
+            }
         }
     }
     if let Some(mut sink) = sink {

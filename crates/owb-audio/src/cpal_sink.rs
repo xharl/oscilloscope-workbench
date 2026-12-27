@@ -13,6 +13,20 @@
 //! (`NullSink` remains the headless default). [`NullSink`] is still what
 //! [`default_sink`] returns so headless tests and containers without ALSA do not
 //! touch hardware; [`CpalSink`] / [`cpal_sink`] is the device-backed sink.
+//!
+//! # Rate negotiation, buffer and latency
+//!
+//! A device is asked for the exact rate the caller passed to `open`. When the
+//! device offers no 2-channel configuration at that rate, the sink picks the
+//! device default rate if 2-channel ranges cover it, else the nearest range
+//! endpoint, and converts the stream on the **producer** side with a
+//! stereo-linked [`StereoResampler`] (one kernel/phase for both channels: the
+//! L/R sample relation is never touched). `with_strict_rate(true)` restores a
+//! hard error instead; `resampled()` / `requested_rate()` / `sample_rate()`
+//! report what happened. `with_buffer_frames` requests a fixed device buffer
+//! (`BufferSize::Fixed`, validated against the device's reported range) and
+//! `with_ring_ms` sizes the SPSC ring; the audio callback is unchanged (pop or
+//! silence, no allocation, no filtering).
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,8 +35,10 @@ use std::sync::{Arc, Mutex};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
     BufferSize, Device, DeviceId, FromSample, Host, SampleFormat, SizedSample, StreamConfig,
+    SupportedBufferSize,
 };
 use owb_core::frame::Frame;
+use owb_dsp::resample::StereoResampler;
 
 use crate::device::AudioSink;
 
@@ -74,6 +90,21 @@ pub struct CpalSink {
     channels: u16,
     sample_format: SampleFormat,
     ring_capacity_samples: usize,
+    /// Rate passed to `open`; `sample_rate` is the rate the stream runs at
+    /// (the two differ after a rate fallback).
+    requested_rate: u32,
+    /// Producer-side converter when the device took a fallback rate.
+    resampler: Option<StereoResampler>,
+    /// Scratch: one resampled frame, interleaved stereo.
+    scratch: Vec<f32>,
+    /// Scratch: one frame's sanitised input for the converter.
+    in_scratch: Vec<f32>,
+    /// Requested `BufferSize::Fixed` in frames, `None` = the device default.
+    buffer_frames: Option<u32>,
+    /// Refuse a rate the device does not offer instead of resampling.
+    strict_rate: bool,
+    /// Ring capacity request in milliseconds (used when `ring_samples` is 0).
+    ring_ms: Option<f64>,
     stats: Arc<StreamStats>,
     last_error: Arc<Mutex<Option<String>>>,
 }
@@ -89,6 +120,9 @@ impl fmt::Debug for CpalSink {
             .field("sample_format", &self.sample_format)
             .field("written", &self.written)
             .field("ring_capacity_samples", &self.ring_capacity_samples)
+            .field("requested_rate", &self.requested_rate)
+            .field("resampled", &self.resampler.is_some())
+            .field("buffer_frames", &self.buffer_frames)
             .finish()
     }
 }
@@ -115,6 +149,13 @@ impl CpalSink {
             channels: 0,
             sample_format: SampleFormat::F32,
             ring_capacity_samples: 0,
+            requested_rate: 0,
+            resampler: None,
+            scratch: Vec::new(),
+            in_scratch: Vec::new(),
+            buffer_frames: None,
+            strict_rate: false,
+            ring_ms: None,
             stats: Arc::new(StreamStats::default()),
             last_error: Arc::new(Mutex::new(None)),
         }
@@ -131,6 +172,31 @@ impl CpalSink {
     /// is two ring slots). `0` restores the default (half a second at `fs`).
     pub fn with_ring_samples(mut self, samples: usize) -> Self {
         self.ring_samples = samples;
+        self
+    }
+
+    /// Size the SPSC ring from a duration in milliseconds at the device rate
+    /// (`slots = round(ms / 1000 * rate * 2)`). Ignored when
+    /// [`with_ring_samples`](Self::with_ring_samples) set an explicit count;
+    /// a non-finite or non-positive value is an `open` error.
+    pub fn with_ring_ms(mut self, ms: f64) -> Self {
+        self.ring_ms = Some(ms);
+        self
+    }
+
+    /// Request a fixed device buffer of `frames` frames (`BufferSize::Fixed`).
+    /// Checked at `open` against the range the device reports for the chosen
+    /// configuration; a request outside it is an error naming the range.
+    pub fn with_buffer_frames(mut self, frames: u32) -> Self {
+        self.buffer_frames = Some(frames);
+        self
+    }
+
+    /// Refuse to open when the device offers no 2-channel configuration at the
+    /// requested rate. Default `false`: the sink picks the device's rate and
+    /// resamples, stereo-linked, on the producer side.
+    pub fn with_strict_rate(mut self, strict: bool) -> Self {
+        self.strict_rate = strict;
         self
     }
 
@@ -203,6 +269,96 @@ impl CpalSink {
     /// Most recent stream error text, if any.
     pub fn last_error(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// The rate `open` was asked for (Hz); `0` before the first open. Compare
+    /// with [`sample_rate`](Self::sample_rate): they differ after a rate
+    /// fallback.
+    pub fn requested_rate(&self) -> u32 {
+        self.requested_rate
+    }
+
+    /// True when the open stream runs at a fallback rate and the sink is
+    /// resampling the producer's frames to it.
+    pub fn resampled(&self) -> bool {
+        self.resampler.is_some()
+    }
+
+    /// Kernel taps of the active converter, `None` when not resampling.
+    pub fn resampler_taps(&self) -> Option<usize> {
+        self.resampler.as_ref().map(StereoResampler::taps)
+    }
+
+    /// The `BufferSize::Fixed` request of this sink, `None` = device default.
+    pub fn buffer_frames(&self) -> Option<u32> {
+        self.buffer_frames
+    }
+
+    /// Ring slots (interleaved samples) a `write` of `n_samples` frame sample
+    /// pairs needs. Equals `2 * n_samples` unless a rate fallback is active,
+    /// where it is an upper bound over the converted frame: the caller waits
+    /// for this much room instead of a frame's worth.
+    pub fn slots_for(&self, n_samples: usize) -> usize {
+        match &self.resampler {
+            Some(rs) => 2 * rs.max_out_len(n_samples),
+            None => 2 * n_samples,
+        }
+    }
+
+    /// Ring slots [`flush`](Self::flush) may still push (0 without a fallback).
+    pub fn flush_slots(&self) -> usize {
+        match &self.resampler {
+            Some(rs) => 2 * (rs.half() + 1),
+            None => 0,
+        }
+    }
+
+    /// Device samples (interleaved) a stream of `input_pairs` input sample
+    /// pairs becomes after the converter — the expected `samples_played`
+    /// when the whole stream is written and flushed.
+    pub fn device_samples(&self, input_pairs: u64) -> u64 {
+        match &self.resampler {
+            Some(rs) => 2 * rs.out_len(input_pairs),
+            None => 2 * input_pairs,
+        }
+    }
+
+    /// Emit the converter's remaining output tail at the end of a stream
+    /// (`owb play` calls it after the last `write`). A no-op without a rate
+    /// fallback.
+    ///
+    /// All-or-nothing: when the ring lacks room for the tail the call returns
+    /// `"ring full"` and keeps the tail pending for the next call — the
+    /// caller waits for [`flush_slots`](Self::flush_slots) of room and retries.
+    pub fn flush(&mut self) -> Result<(), String> {
+        let Some(rs) = self.resampler.as_mut() else {
+            return Ok(());
+        };
+        if !self.open {
+            return Err("CpalSink: flush before open".to_string());
+        }
+        if self.scratch.is_empty() {
+            rs.flush(&mut self.scratch);
+        }
+        let need = self.scratch.len();
+        let Some(producer) = self.producer.as_mut() else {
+            return Err("CpalSink: flush before open".to_string());
+        };
+        if producer.slots() < need {
+            self.stats.rejected_full.fetch_add(1, Ordering::Relaxed);
+            return Err(format!(
+                "CpalSink: device ring full: need {need} samples, {} free of {}",
+                producer.slots(),
+                self.ring_capacity_samples
+            ));
+        }
+        for &v in &self.scratch {
+            if producer.push(v).is_err() {
+                return Err("CpalSink: ring push failed unexpectedly".to_string());
+            }
+        }
+        self.scratch.clear();
+        Ok(())
     }
 
     /// Pick the device: the one named by `device_id`, else the host default.
@@ -332,36 +488,66 @@ impl AudioSink for CpalSink {
             .map(|i| i.to_string())
             .unwrap_or_else(|_| String::new());
 
-        // Find a 2-channel supported range that covers `rate`, preferring f32.
-        let ranges: Vec<_> = device
+        // Every 2-channel range the device reports. The requested rate is used
+        // exactly when a range covers it; otherwise a fallback rate is chosen
+        // and the stream is converted on the producer side (unless strict).
+        let all: Vec<cpal::SupportedStreamConfigRange> = device
             .supported_output_configs()
             .map_err(|e| format!("CpalSink: cannot query supported configs of {name:?}: {e}"))?
-            .filter(|r| {
-                r.channels() == 2 && r.min_sample_rate() <= rate && rate <= r.max_sample_rate()
-            })
+            .filter(|r| r.channels() == 2)
             .collect();
-        if ranges.is_empty() {
-            let avail: String = device
-                .supported_output_configs()
-                .map(|it| {
-                    it.take(8)
-                        .map(|r| {
-                            format!(
-                                "{}ch {}..{}Hz {:?}",
-                                r.channels(),
-                                r.min_sample_rate(),
-                                r.max_sample_rate(),
-                                r.sample_format()
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ")
+        let covers = |r: &cpal::SupportedStreamConfigRange, hz: u32| {
+            r.min_sample_rate() <= hz && hz <= r.max_sample_rate()
+        };
+        let exact: Vec<_> = all.iter().filter(|r| covers(r, rate)).cloned().collect();
+        let (device_rate, ranges) = if !exact.is_empty() {
+            (rate, exact)
+        } else {
+            let avail: String = all
+                .iter()
+                .take(8)
+                .map(|r| {
+                    format!(
+                        "{}ch {}..{}Hz {:?}",
+                        r.channels(),
+                        r.min_sample_rate(),
+                        r.max_sample_rate(),
+                        r.sample_format()
+                    )
                 })
-                .unwrap_or_default();
-            return Err(format!(
-                "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz; supported: [{avail}]"
-            ));
-        }
+                .collect::<Vec<_>>()
+                .join("; ");
+            if self.strict_rate {
+                return Err(format!(
+                    "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz; supported: [{avail}]"
+                ));
+            }
+            let default_rate = device
+                .default_output_config()
+                .ok()
+                .filter(|c| c.channels() == 2)
+                .map(|c| c.sample_rate());
+            let bounds: Vec<(u32, u32)> = all
+                .iter()
+                .map(|r| (r.min_sample_rate(), r.max_sample_rate()))
+                .collect();
+            match pick_device_rate(rate, default_rate, &bounds) {
+                Some(fallback) => {
+                    let rs: Vec<_> = all.iter().filter(|r| covers(r, fallback)).cloned().collect();
+                    if rs.is_empty() {
+                        return Err(format!(
+                            "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz and the fallback {fallback} Hz is not covered; supported: [{avail}]"
+                        ));
+                    }
+                    (fallback, rs)
+                }
+                None => {
+                    return Err(format!(
+                        "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz, and no fallback rate exists; supported: [{avail}]"
+                    ))
+                }
+            }
+        };
         let preference = [
             SampleFormat::F32,
             SampleFormat::I16,
@@ -380,17 +566,31 @@ impl AudioSink for CpalSink {
             .copied()
             .unwrap_or_else(|| ranges[0].sample_format());
 
+        let mut buffer_size = BufferSize::Default;
+        if let Some(frames) = self.buffer_frames {
+            check_buffer_frames(frames, &ranges, format, device_rate)?;
+            buffer_size = BufferSize::Fixed(frames);
+        }
         let config = StreamConfig {
             channels: 2,
-            sample_rate: rate,
-            buffer_size: BufferSize::Default,
+            sample_rate: device_rate,
+            buffer_size,
         };
 
-        // Ring: default = half a second of stereo samples (fs * 2 channels * 0.5 s).
+        // Ring: explicit samples > milliseconds at the device rate > the default
+        // (half a second of stereo samples: rate * 2 channels * 0.5 s).
         let cap = if self.ring_samples > 0 {
             self.ring_samples
+        } else if let Some(ms) = self.ring_ms {
+            if !ms.is_finite() || ms <= 0.0 {
+                return Err(format!(
+                    "CpalSink: ring_ms must be finite and positive, got {ms}"
+                ));
+            }
+            let slots = (f64::from(device_rate) * ms / 1000.0 * 2.0).round();
+            (slots as usize).max(2)
         } else {
-            (rate as usize).max(1024).next_power_of_two()
+            (device_rate as usize).max(1024).next_power_of_two()
         };
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
 
@@ -409,7 +609,7 @@ impl AudioSink for CpalSink {
             SampleFormat::U64 => self.build_for_format::<u64>(&device, config, consumer),
             other => {
                 return Err(format!(
-                    "CpalSink: device {name:?} only offered unsupported sample format {other:?} at {rate} Hz"
+                    "CpalSink: device {name:?} only offered unsupported sample format {other:?} at {device_rate} Hz"
                 ))
             }
         }?;
@@ -421,10 +621,15 @@ impl AudioSink for CpalSink {
         self.producer = Some(producer);
         self.device_name = name;
         self.device_id_active = id;
-        self.sample_rate = rate;
+        self.sample_rate = device_rate;
         self.channels = 2;
         self.sample_format = format;
         self.ring_capacity_samples = cap;
+        self.requested_rate = rate;
+        // Same rate -> None -> the bit-exact bypass path (no conversion).
+        self.resampler = StereoResampler::new(rate, device_rate);
+        self.scratch.clear();
+        self.in_scratch.clear();
         self.open = true;
         Ok(())
     }
@@ -433,6 +638,10 @@ impl AudioSink for CpalSink {
     /// ignored). All-or-nothing: if the ring lacks room for the whole frame the
     /// frame is refused with `Err` and nothing is queued — the caller paces to
     /// the device clock or checks [`queued_samples`](CpalSink::queued_samples).
+    ///
+    /// With a rate fallback active the frame is converted first (producer
+    /// side, stereo-linked) and the room check uses [`slots_for`], the
+    /// converted frame's upper bound.
     fn write(&mut self, frame: &Frame) -> Result<(), String> {
         if !self.open {
             return Err("CpalSink: write before open".to_string());
@@ -449,17 +658,42 @@ impl AudioSink for CpalSink {
             self.written += 1;
             return Ok(());
         }
-        let Some(producer) = self.producer.as_mut() else {
-            return Err("CpalSink: write before open".to_string());
-        };
-        if producer.slots() < expected {
+        let need = self.slots_for(frame.n as usize);
+        let free = self.producer.as_ref().map(|p| p.slots()).unwrap_or(0);
+        if free < need {
             self.stats.rejected_full.fetch_add(1, Ordering::Relaxed);
             return Err(format!(
-                "CpalSink: device ring full: need {expected} samples, {} free of {}",
-                producer.slots(),
+                "CpalSink: device ring full: need {need} samples, {free} free of {}",
                 self.ring_capacity_samples
             ));
         }
+        if let Some(rs) = self.resampler.as_mut() {
+            // Sanitise before the converter: one NaN would poison its history.
+            self.in_scratch.clear();
+            self.in_scratch.extend(frame.xy[..expected].iter().map(|v| {
+                if v.is_finite() {
+                    *v
+                } else {
+                    0.0
+                }
+            }));
+            self.scratch.clear();
+            rs.process(&self.in_scratch, &mut self.scratch);
+            let Some(producer) = self.producer.as_mut() else {
+                return Err("CpalSink: write before open".to_string());
+            };
+            for &v in &self.scratch {
+                if producer.push(v).is_err() {
+                    // Unreachable after the `slots_for` check; keep the path total.
+                    return Err("CpalSink: ring push failed unexpectedly".to_string());
+                }
+            }
+            self.written += 1;
+            return Ok(());
+        }
+        let Some(producer) = self.producer.as_mut() else {
+            return Err("CpalSink: write before open".to_string());
+        };
         for &v in &frame.xy[..expected] {
             let v = if v.is_finite() { v } else { 0.0 };
             if producer.push(v).is_err() {
@@ -476,6 +710,9 @@ impl AudioSink for CpalSink {
     fn close(&mut self) {
         self.stream = None;
         self.producer = None;
+        self.resampler = None;
+        self.scratch.clear();
+        self.in_scratch.clear();
         self.open = false;
     }
 }
@@ -519,6 +756,90 @@ pub fn output_devices() -> Result<Vec<DeviceInfo>, String> {
         });
     }
     Ok(out)
+}
+
+/// Pick the device rate for a `requested` rate the device does not offer:
+/// the device default rate when any 2-channel range covers it, else the
+/// nearest 2-channel range endpoint (log distance, ties to the lower rate).
+/// `ranges` are the `(min, max)` sample-rate bounds of the 2-channel
+/// configurations the device reports. `None` when there are no ranges.
+fn pick_device_rate(
+    requested: u32,
+    default_rate: Option<u32>,
+    ranges: &[(u32, u32)],
+) -> Option<u32> {
+    if ranges
+        .iter()
+        .any(|&(lo, hi)| lo <= requested && requested <= hi)
+    {
+        return Some(requested);
+    }
+    if let Some(d) = default_rate {
+        if ranges.iter().any(|&(lo, hi)| lo <= d && d <= hi) {
+            return Some(d);
+        }
+    }
+    let mut best: Option<(f64, u32)> = None;
+    for &(lo, hi) in ranges {
+        for cand in [lo, hi] {
+            if cand == 0 {
+                continue;
+            }
+            let dist = (f64::from(cand) / f64::from(requested))
+                .max(f64::from(requested) / f64::from(cand));
+            let better = match best {
+                None => true,
+                Some((bd, br)) => dist < bd || (dist == bd && cand < br),
+            };
+            if better {
+                best = Some((dist, cand));
+            }
+        }
+    }
+    best.map(|(_, r)| r)
+}
+
+/// Validate a `BufferSize::Fixed(frames)` request against the buffer-size
+/// ranges the device reports for the 2-channel configs at the chosen format.
+/// `Unknown` (the platform cannot say) accepts the request; a range that does
+/// not contain `frames` is an error naming what the device accepts.
+fn check_buffer_frames(
+    frames: u32,
+    ranges: &[cpal::SupportedStreamConfigRange],
+    format: SampleFormat,
+    device_rate: u32,
+) -> Result<(), String> {
+    if frames == 0 {
+        return Err("CpalSink: buffer frames must be at least 1".to_string());
+    }
+    let sizes: Vec<SupportedBufferSize> = ranges
+        .iter()
+        .filter(|r| r.sample_format() == format)
+        .map(|r| *r.buffer_size())
+        .collect();
+    if sizes.is_empty()
+        || sizes
+            .iter()
+            .any(|s| matches!(s, SupportedBufferSize::Unknown))
+    {
+        return Ok(());
+    }
+    if sizes.iter().any(|s| {
+        matches!(s, SupportedBufferSize::Range { min, max } if *min <= frames && frames <= *max)
+    }) {
+        return Ok(());
+    }
+    let desc = sizes
+        .iter()
+        .map(|s| match s {
+            SupportedBufferSize::Range { min, max } => format!("{min}..{max}"),
+            SupportedBufferSize::Unknown => "unknown".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(format!(
+        "CpalSink: buffer {frames} frames is outside the device's supported range ({desc} frames) at {device_rate} Hz"
+    ))
 }
 
 #[cfg(test)]
@@ -696,7 +1017,9 @@ mod tests {
         // 1 Hz is below ALSA's practical range for this card only if the device
         // rejects it; the mock-free check is that either it opens or errors
         // cleanly (never panics). Use an absurd rate that no device supports.
-        let mut sink = CpalSink::new();
+        // Strict mode keeps the pre-fallback contract: an unsupported rate is
+        // an error that lists what the device does offer.
+        let mut sink = CpalSink::new().with_strict_rate(true);
         match sink.open(1_000_000_000.0, 2) {
             Ok(()) => {
                 // A driver claiming 1 GHz is fine; just close it again.
@@ -710,6 +1033,86 @@ mod tests {
                 assert!(!sink.open);
             }
         }
+    }
+
+    #[test]
+    fn cpal_unsupported_rate_falls_back_and_reports_it() {
+        let _device_guard = device_guard();
+        if !device_available() {
+            eprintln!("skipping cpal_unsupported_rate_falls_back_and_reports_it: no device");
+            return;
+        }
+        // No device offers 1 GHz: the default policy picks the device's own
+        // rate and resamples, and says so through the accessors.
+        let mut sink = CpalSink::new();
+        match sink.open(1_000_000_000.0, 2) {
+            Ok(()) => {
+                assert_eq!(sink.requested_rate(), 1_000_000_000);
+                assert_ne!(sink.sample_rate(), 1_000_000_000);
+                assert_eq!(sink.channels(), 2);
+                assert!(sink.resampled());
+                assert!(sink.resampler_taps().unwrap() >= 32);
+                assert!(sink.slots_for(8) >= 16, "ring reservation covers the frame");
+                assert_eq!(
+                    sink.device_samples(1600),
+                    2 * sink.sample_rate() as u64 * 1600 / 1_000_000_000
+                );
+                sink.close();
+                assert!(!sink.resampled(), "closing drops the converter");
+            }
+            Err(e) => panic!("a supported fallback rate exists on this device: {e}"),
+        }
+    }
+
+    #[test]
+    fn cpal_pick_device_rate_prefers_exact_then_default_then_nearest() {
+        // Covered by a range -> the requested rate itself.
+        assert_eq!(
+            pick_device_rate(96_000, Some(48_000), &[(44_100, 48_000), (96_000, 96_000)]),
+            Some(96_000)
+        );
+        // Not covered -> the device default when a range covers it.
+        assert_eq!(
+            pick_device_rate(96_000, Some(48_000), &[(44_100, 48_000)]),
+            Some(48_000)
+        );
+        // No default rate -> the nearest endpoint (log distance).
+        assert_eq!(
+            pick_device_rate(96_000, None, &[(44_100, 48_000)]),
+            Some(48_000)
+        );
+        assert_eq!(
+            pick_device_rate(44_100, Some(48_000), &[(88_200, 96_000)]),
+            Some(88_200)
+        );
+        // A default the device does not cover is skipped, nearest wins.
+        assert_eq!(
+            pick_device_rate(48_000, Some(192_000), &[(44_100, 48_000)]),
+            Some(48_000)
+        );
+        // No 2-channel range at all -> no fallback.
+        assert_eq!(pick_device_rate(96_000, Some(48_000), &[]), None);
+    }
+
+    #[test]
+    fn cpal_check_buffer_frames_validates_the_device_range() {
+        let range = |buf: SupportedBufferSize| {
+            cpal::SupportedStreamConfigRange::new(2, 48_000, 48_000, buf, SampleFormat::F32)
+        };
+        let r = vec![range(SupportedBufferSize::Range {
+            min: 256,
+            max: 4096,
+        })];
+        assert!(check_buffer_frames(256, &r, SampleFormat::F32, 48_000).is_ok());
+        assert!(check_buffer_frames(4096, &r, SampleFormat::F32, 48_000).is_ok());
+        let e = check_buffer_frames(64, &r, SampleFormat::F32, 48_000).unwrap_err();
+        assert!(e.contains("256..4096"), "{e}");
+        assert!(check_buffer_frames(0, &r, SampleFormat::F32, 48_000).is_err());
+        // Unknown: the platform cannot report a range -> accept the request.
+        let u = vec![range(SupportedBufferSize::Unknown)];
+        assert!(check_buffer_frames(64, &u, SampleFormat::F32, 48_000).is_ok());
+        // No range for the chosen format -> nothing to validate against.
+        assert!(check_buffer_frames(64, &r, SampleFormat::I16, 48_000).is_ok());
     }
 
     #[test]
