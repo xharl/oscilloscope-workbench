@@ -1,0 +1,47 @@
+[package]
+name = "owb-perf"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+# Its own workspace (like app/src-tauri): the perf harness pulls criterion/dhat
+# and must not change the main workspace's lockfile or CI gate.
+[workspace]
+
+[dependencies]
+owb-core = { path = "../crates/owb-core" }
+owb-geom = { path = "../crates/owb-geom" }
+owb-import = { path = "../crates/owb-import" }
+owb-scan = { path = "../crates/owb-scan" }
+owb-sim = { path = "../crates/owb-sim" }
+owb-dsp = { path = "../crates/owb-dsp" }
+owb-graph = { path = "../crates/owb-graph" }
+owb-control = { path = "../crates/owb-control" }
+owb-audio = { path = "../crates/owb-audio" }
+owb-project = { path = "../crates/owb-project" }
+dhat = "0.3"
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "features"
+harness = false
+
+[[bench]]
+name = "sim"
+harness = false
+
+[[bench]]
+name = "project"
+harness = false
+
+[[bench]]
+name = "motion"
+harness = false
+
+[profile.bench]
+debug = true
+
+[profile.release]
+debug = true

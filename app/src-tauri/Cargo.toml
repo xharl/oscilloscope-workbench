@@ -1,0 +1,55 @@
+[package]
+name = "owb-gui"
+version = "0.2.0-beta.1"
+edition = "2021"
+description = "Oscilloscope Workbench desktop GUI (Tauri v2)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/xharl/oscilloscope-workbench"
+homepage = "https://github.com/xharl/oscilloscope-workbench#readme"
+publish = false
+
+[lib]
+name = "owb_gui_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "owb-gui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+png = "0.17"
+owb-core = { path = "../../crates/owb-core" }
+owb-geom = { path = "../../crates/owb-geom" }
+owb-graph = { path = "../../crates/owb-graph" }
+owb-sim = { path = "../../crates/owb-sim" }
+# Timeline layer (issue #30): `.owb` documents + `ProjectEngine::frame_at`.
+owb-project = { path = "../../crates/owb-project" }
+# Live playback (issue #31): the same cpal ring sink `owb project play` writes to
+# (ALSA on Linux, WASAPI on Windows) and the MIDI clock source `--clock midi` follows.
+# Both are workspace path crates, so the Windows-gnu `cargo check --tests` links the
+# backends CI already builds for `owb-cli`; the OSC surface is std-only.
+owb-audio = { path = "../../crates/owb-audio" }
+owb-control = { path = "../../crates/owb-control" }
+# Parameter registry: the GUI's parameter table, ranges and defaults come from
+# `owb-params` — one source of truth shared with the graph, host and show surfaces.
+owb-params = { path = "../../crates/owb-params" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Sampling profile of the Tauri app: release codegen, symbols kept.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

@@ -1,0 +1,230 @@
+# Changelog
+
+All notable changes to Oscilloscope Workbench. Dates are UTC.
+
+## [Unreleased]
+
+_No changes since v0.2.0-beta.1._
+
+## [v0.2.0-beta.1] - 2026-12-26
+
+First public beta release: `owb` CLI, `owb-gui` desktop app, `owb-instrument` and
+`owb-show-plug` CLAP plugins, and the pre-release app fixes from the audit below.
+
+### Fixed (desktop app, pre-release audit)
+
+- **Show trigger map preserved on save**: the trigger table keeps each row's original JSON
+  and only overlays the fields it can edit; rows it cannot edit (`scene`/`param` actions,
+  `osc`/`audio` sources, `cc` thresholds, `quantise`) are shown read-only and saved
+  verbatim instead of being rewritten to `note 0 -> next`.
+- **Custom graphs without an `xform` node render**: the Rack animation no longer requires
+  a node literally named `xform`; a graph with any other transform name (or none) renders
+  and `xform.*` edits on it are harmless.
+- **Open dialogs follow the format**: the Rack's Open offers graph JSON (`.json`,
+  `.owbproj`), the Show's Open offers `.owb`; picking an `.owb` from the Rack opens it as a
+  Show document instead of failing as graph JSON.
+- **Atomic saves**: `.owb`, graph JSON and PNG exports write to a sibling temp file and
+  rename over the target, so a failed or interrupted write never truncates an existing
+  file.
+- **Rack preview state**: the Rack graph memo key includes the source text (no more
+  preview one edit behind), and a `rack_graph` error stays visible instead of being
+  hidden by the previous frame.
+- **Panic recovery keeps your work**: a render-worker panic resets only the render caches;
+  the open project and the parameter values survive.
+- **Rack Reset with a custom graph**: manual transform edits made after a Reset are no
+  longer discarded on the next compile.
+- **Export PNG on Show/Stage** writes the visible project frame (the project frame is
+  recorded as the last rendered image alongside the Rack frame).
+- **Live transport state**: a timed-out or dead live start publishes a stopped status (no
+  stuck LIVE pill), distinguishes the timeout from an exited thread, and Go live saves
+  pending Show edits first.
+- **Render error recovery**: an error during replay/evaluation clears the replay key so
+  the next successful render does not double-expose frames.
+- **Parameter and settings robustness**: `set_param` is atomic on failure, a corrupt
+  `settings.json` is kept as `settings.json.bak` instead of being overwritten, the project
+  document reports its clamped render resolution, `save_project` validates import nodes,
+  the preview downsampler no longer double-counts boundary rows for non-integer ratios,
+  `ProfileInfo` uses `phosphorTauMs`, and save dialogs append the requested extension.
+- **Scene Look edits** target the cue being rendered (the playhead's cue while playing),
+  not the row selected in the cue list.
+- **Unsaved Show edits**: the context label marks unsaved changes (`•`), replacing the
+  document asks for confirmation, and space on a focused button activates the button.
+- **Error surface**: the error banner is visible over Rack, Show and Stage; Show, live and
+  parameter failures report there instead of only in the status line.
+- **Registry and settings as one source of truth**: `look.kind`, `profile.kind`,
+  `render.raster` and `render.preview_fps` are registry parameters that the static
+  selectors and the Settings dialog read and write, the legacy Warp controls are synced
+  from them, and Settings raster/fps reach Show and Stage.
+- **Show/Stage UI**: Stage entered from the Rack shows the Rack frame (or a hint when
+  there is nothing to draw), cue lengths are editable and saved, the Height slider uses
+  the registry bounds, `1`/`2` switch surfaces and `G` toggles Go live in the Show, BPM is
+  clamped to 20..300, and the cue morph marker / dead styling hooks are cleaned up.
+- **Tests**: the GUI crate's suite grew from 55 to 76 tests covering the items above
+  (`project_trigger`, `resolve_trigger`, `load_project`/`save_project`, trigger-row
+  round-trips, atomic writes, panic recovery, Rack Reset, Show export and more).
+
+### Added
+
+
+- **Parameter registry (`owb-params`)**: one table and one resolver for every
+  numeric parameter of the stack. New leaf crate `owb-params` holds a 58-entry table (43
+  `signal`, 9 `screen`, 6 `verb` ids) with `ParamClass` (a signal param feeds the XY audio, a
+  screen param only the simulated display, `verb` the `owb-show` host actions `show.scene` /
+  `show.next` / `prev` / `go` / `hold` / `resume`), derived `ParamKind`
+  continuous/stepped, validation (id grammar, unique ids, ranges, 0-based stepped
+  index lists, no automatable screen entry) and the shared clamp/default `resolve`. Layered
+  precedence lives in `ParamStore` (`Layer::{Base, Track, Automation, Trigger, Manual}`, dense
+  per-layer rows, highest present layer wins, `release` resumes the one below, `snapshot` for
+  scenes). CC-learn (`CcBinding` / `CcLearn` / `apply_cc`) maps a 7-bit CC onto a registry
+  param and writes `Layer::Automation`. `owb-control` parses `/owb/param/<group>/<name>`
+  (`to_param`, clamped through the spec, routed as the existing `EventKind::Param`).
+  `owb-graph` module `ParamSpec`s now carry a class and map to registry ids
+  (`owb_graph::modules::PARAM_REGISTRY_IDS`, pinned by a parity test). The Tauri app exposes
+  `param_registry()` (all 58 serialized specs), `get_params()` and a clamping
+  `set_param(id, value)`, and the Rack builds its SIGNAL (Shape / Motion / Morph / Scan) and
+  SCREEN (Look) controls from that registry instead of hard-coded ranges; rows whose consumer
+  has not landed yet (3D transform, camera, motion presets, morph) render disabled.
+- **Show model (`owb-project`, `owb-control`): scenes, triggers and the
+  headless show runtime. `.owb` gains optional `scenes` (name, oscillation, registry-id
+  `params`, look, motion), cue `scene` references (a cue may name a scene, an oscillation
+  or both) and the extended trigger table: sources `note`, `cc`, `cc`+`value` threshold,
+  `osc` address and `audio { kind, band, threshold }`; actions `next`/`prev`/`goto`/
+  `hold`/`resume` plus `scene` and `param` (set / momentary `range` / toggle, optional
+  `curve`); per-row `quantise` (`now`/`next_beat`/`next_bar`) with table defaults
+  (`scene` → `next_bar`, `param` → `now`). All additions are `#[serde(default)]` and
+  backwards compatible: old `.owb` files parse and round-trip unchanged. `SceneState` /
+  `SceneRuntime` resolve a scene (params clamped through `owb_params::resolve`) and
+  switch scenes with a sample-domain crossfade (generation counter, per-scene local
+  beat); `TriggerEngine` compiles the table once, dispatches first-match rows to one
+  `Fire` per event (params write through `Layer::Trigger`), hands `scene` rows to a
+  `SceneHook` and keeps the deterministic `ControlEvent` log; `ShowRuntime` wraps
+  `Session` + scene state with `ShowClock::{Internal, Midi, Host}`, quantised scene
+  launches, `frame_now`/`position` and JSONL control-log output. CLI `owb show <file.owb>
+  --dry --clock internal|midi` renders a headless show to WAV/PNG/JSONL (scripted MIDI
+  note events via `--events`, deterministic synthetic MIDI clock, exit codes 0/2/1).
+  `owb-control`'s OSC decoder parses `/owb/session/next|prev|hold|resume` and
+  `/owb/session/scene/<name>` and `Session::on_osc` routes them to the same trigger
+  engine, rejecting an unknown scene with a structured error.
+- **`owb-control` `link` feature (issue #40)**: `LinkPeer` — a peer in an Ableton Link session
+  (join/leave, session tempo and beat, start/stop, peer count), implementing `SharedClock`, over
+  `ablink` 0.1.0, an unofficial pure-Rust implementation of the Link protocol (MIT licence, two
+  small dependencies: `if-addrs`, `socket2`). Optional dependency: the default build is
+  unchanged; the CLI and GUI transports do not switch to a Link clock yet.
+- **3D `transform` node**: `transform` params extended to `[tx, ty, rot_deg, sx, sy, tz, rx, ry, sz, sh_xy, sh_xz, sh_yz]` with registry ids `xform.*`, matrix `T · Rz · Ry · Rx · Sh · S`, signed −8…8 scales (negative scale mirrors) and a new `owb_geom::transform::shear`; the five legacy params render bit-identically.
+- **`project` (camera) node**: new `project` graph module (Geo → Geo) with params `mode` (ortho/persp), `ortho_h`, `fov`, `yaw`, `pitch`, `dist`, `target_x/y/z`, `use_raw`, `eye_x/y/z`, `up_x/y/z` (`cam.*` registry ids), orbit-to-eye helper and raw-vector override; the identity camera (`ortho`, `ortho_h = 1`) matches no node bit-for-bit.
+- **Oscillation default camera**: optional `Oscillation.camera` (`OscCamera { mode, ortho_h, fov, yaw, pitch, dist, target_x/y/z }`); the engine injects a `project` node before the scan when the graph has no `project` node of its own and the camera is non-identity, while a graph's own camera wins.
+- **`ParamTarget` registry map**: `owb_project::targets` maps registry ids (`xform.*`, `warp.*`, `cam.*`, `fit.*`, `scan.*`, `morph.t`, `motion.*`) to node/param slots (`target_for`, `write`, `read`) with `owb_params::resolve` clamping and deterministic node selection.
+- **3D Procrustes**: `owb_geom::morph` now solves a 3D similarity with Horn's unit-quaternion method (proper rotation only, deterministic Jacobi eigensolve) while keeping the planar 2D fast path bit-identical for coplanar inputs.
+- **Oscillation-local morph**: `Oscillation.morph` morphs one oscillation's pre-camera geometry toward `target` `{ kind: "variant", fit/xform/warp/cam map overrides }` or `{ kind: "oscillation", name }`, with `mode` (`pair`/`auto`/`single`), static `t`, optional `sweep { from, to, ease }` and per-frame camera interpolation for the `cam` group; `t = 0` is the source frame, `t = 1` equals the target exactly, and the local correspondence plan is cached.
+- **`morph.t` precedence**: `morph.t` registry entry (signal, continuous, 0…1) with runtime-only non-serialised `t_override` clamped through the registry; effective `t` is override > sweep (evaluated at local beat / cue span, the built-in track) > static `t`.
+- **Motion presets and tracks**: `MotionSpec { preset, period_beats, amp, phase, loop, tracks }` with the preset table (`off`, `sway`, `spin_x`, `spin_y`, `spin_z`, `tumble`, `orbit`, `bob`, `pulse`, `roll`, `flip_x`, `flip_y`, `wobble`, `custom`) expanded to `MotionTrack` rows over `owb_control::modulate` (`Lfo`, `Keyframes`, `Envelope`; `Add`/`Set`); legacy `OscMotion` modes `sway`/`spin`/`pulse`/`off` remain valid and are bit-identical via `MotionSpec::from_legacy`.
+- **Engine motion integration**: `CompiledOsc.motion` is a `MotionSpec`, and `apply_motion_to_plan` writes evaluated track values through `ParamTarget` (clamped, batched per node, skipped when unchanged), including all 12 `xform.*` transform rows; `motion.*` ids stay scene-state fields; a motion bench compares static and swaying scenes.
+- **CLI `--param id=value`**: repeatable override on `render`, `project render`, `osc render` and `show` for `xform.*`, `warp.*`, `cam.*`, `fit.*`, `scan.*`, `morph.t`, `motion.*` (direct-pipeline ids on `render`), clamped through the registry, echoed in the run summary as `param id=value`, unknown ids and bad values exit 2; `show` logs each override as a `param` control line.
+- **Docs**: new `docs/live.md` reference for the morph, motion, camera and `--param` behaviour.
+- **Audio tap crate**: new `owb-react` crate for the visual-thread audio analysis — `Tap` / `TapSettings` → `TapFrame` (`level`, `peak`, `low`/`mid`/`high`, `flux`, `onset`, `tempo_bpm`, `phase_01`) at `round(fs / frame_rate)` samples per frame, plus a minimal WAV reader (`read_wav`: PCM 16/24/32 and float 32, mono/stereo) and `replay_wav`; two one-pole low-passes split the bands, onsets use a running-mean-flux ratio with an `ONSET_FLOOR` and a 2-frame refractory, tempo is the median onset interval.
+- **Deterministic tap stream**: the tap is a pure function of the sample stream (no threads, clock or RNG) — the same WAV or chunked `push_samples` calls give bit-identical frames, mono/stereo of the same signal match, non-finite samples sanitise to zero, and the module docs state the onset (±1 frame) and tempo (±4 bpm) tolerance.
+- **Audio trigger bridge**: `owb_react::AudioBridge` (`BridgeSettings::hysteresis`) maps each `TapFrame` to five `AudioEvent`s in fixed order — `Onset` full-band (clamped flux) then `Level` for full/low/mid/high with a per-channel hysteresis dead-band — feeding `TriggerEngine::on_audio` for `TriggerOn::Audio` rows; band-scoped onset rows stay inert because the tap's flux is full-band (documented contract note), and the latency is one visual frame.
+- **Tap modulators**: `owb_project::tap_mod` (`TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`) with `ShowRuntime::{set_tap_modulators, latch_tap}` writing `Layer::Track` values through `Session::set_track_param` / `clear_track_params`, so a tap frame drives registry params clamped to their spec range (yielding to automation/trigger/manual layers) and the latch is locked at frame boundaries.
+- **CLI `owb show --dry --tap <wav>`**: replays a WAV through the tap in lockstep with the show — each tap frame's `AudioBridge` events are delivered to `ShowRuntime::on_audio`, every delivered frame adds a `{"source":"tap",…}` line to the `--control` JSONL log, the summary gains `, tap N frames`, and a missing/malformed WAV exits 2 with no output written.
+- **Plugin ring consumer and tap docs**: `owb_show_plug::TapConsumer` (`new`, `drain`, `events`, `tap`) and `OwbShowPlug::tap_consumer(settings)` drain the audio ring through the same `Tap::push_samples` and `AudioBridge` as the replay (lone odd sample cleared, drops never panic), and `docs/live.md` gains the `## tap` section.
+- **Audio tap acceptance checklist**: `docs/live.md` gains the `## Audio tap acceptance` checklist (ok / not wired / hardware run, with the band-scoped-onset and live-loop gaps and the real-device run called out) and the real-time acceptance paragraph; the tap lines are recorded here.
+- **CLAP instrument shell**: new `owb-instrument` crate exposing the 41 `class == Signal && automatable` registry entries (34 continuous + 7 stepped selectors) as host parameters in registry order, with screen, verb and non-automatable ids excluded (D14).
+- **MIDI to rate and gate**: `MidiState` turns notes, velocity, pitch bend and CC (CC1 trim, CC64 sustain, CC120/123) into the scan-loop rate (`440·2^((n−69)/12)`, 20…2000 Hz), gate and deflection gain, with free-rate default (D1), mono legato (D3), note-off/choke silence (D2) and exponential glide.
+- **Voice engine**: `Voice` resamples a compiled closed loop into 17 log-spaced loop-length banks with an 8-tap Blackman-windowed sinc, snaps the rate to `k·fps` in frame-locked mode, guards the geometry stroke count and renders left = X / right = Y with gate silence.
+- **`inst.*` host parameters**: `inst.gain` (linear 0…1), `inst.glide` (ms), `inst.keytrack`, `inst.deflection` (0…2) and the `inst.pitch_mode` (`free` / `frame_locked`) selector are wired from the registry into `MidiState` and the output trim.
+- **Instrument state (D4)**: `InstrumentState` carries the embedded `.owb` document text plus options (preset name, frame-locked mirror) under the `"instrument"` state field; presets are saved states and malformed payloads are rejected with the previous state kept.
+- **Plugin CC-learn**: arm/cancel/query learn API binds the next CC to one of the 41 host parameters, persists bindings in state options, suppresses unchanged CCs and lets a host automation write take the parameter back on the next block.
+- **Real-time contract**: `process` is allocation-, lock- and log-free; block-size invariance at 64/128/512 and block-quantised parameter switches (`SAMPLE_ACCURATE_AUTOMATION = false`) are pinned by counting-allocator tests.
+- **Standalone live preview**: `owb scope <file.owb> [--fps] [--res] [--port] [--bind] [--seconds] [--look]` serves the show runtime's deterministic internal-clock frames as HTTP MJPEG (`/`, `/stream.mjpg`, `/frame.jpg`).
+- **Transport options**: `TransportMode` persists free-run (default) vs follow-host, which freezes the voice loop phase while the host transport is stopped in frame-locked pitch mode.
+- **Instrument acceptance checklist**: this CHANGELOG records the instrument lines and `docs/instrument.md` documents the crate, the 41 host parameters, MIDI, CC-learn, voice, state, transport, real-time rules, `owb scope`, CI coverage and the instrument acceptance and hardware-only checklists.
+- **CLAP show plugin shell**: new `owb-show-plug` crate (`com.owb.owb-show`) is a stereo CLAP effect with bitwise identical pass-through and a lock-free SPSC sample ring (`Ring::{push_interleaved, push_slice, pop_into, drops}`) that the audio thread only copies into, dropping the newest whole stereo pairs when the visual side is behind.
+- **Host transport → show clock**: `ShowClock::{from_transport, from_transport_continuing, free_run, beat_at, advance}` and `TransportView` turn the host's playing flag, tempo, `pos_beats` and time signature into a sample-accurate beat, published lock-free through `SharedClock`; absent position free-runs from the running beat and a stopped transport holds it.
+- **Show runtime in the plugin**: `ShowHost` loads the `.owb` from plugin state (the raw document text under the `owb` field, malformed state rejected), runs the host-clock `ShowRuntime`, is fed the block-start clock from `process` and launches scenes quantised to the next bar; `OwbShowPlug::process_with_transport` drives it host-free.
+- **Show host parameters**: `ShowParams` installs exactly the six registry `show.*` ids — the stepped `show.scene` selector and the momentary `show.next`/`show.prev`/`show.go`/`show.hold`/`show.resume` — as `IntParam`s (`HOST_PARAM_COUNT = 6`), with a test asserting the id set equals `registry().host_params_show()`.
+- **Plugin MIDI and OSC**: `MIDI_INPUT = MidiConfig::MidiCCs`; `process` drains `context.next_event()` (NoteOn/NoteOff/MidiCC → channel-0 `MidiMsg`) into `ShowHost::handle_midi` under the same non-blocking `try_lock` as the transport feed, and `ShowHost::handle_osc` gives host-less runs the same trigger table and session verbs.
+- **Editor preview core**: `owb_show_plug::preview` adds `PreviewSettings` (`raster`/`fps`, persisted in state under `preview`), `ScopePreview` (deterministic RGB rasterizer) and `ShowPreview` (drains the ring through `TapConsumer`, draws the scope and feeds the show clock); the embedded Stage editor window stays deferred (D7/D9, `Plugin::editor()` returns `None`) and `owb scope` remains the standalone preview.
+- **Show plugin state**: plugin state carries the `.owb` text, the six `show.*` parameter snapshots, `TapState` (tap settings under `tap`, with defaults and validation) and the preview settings, pinned by a golden JSON and a deterministic round trip; any malformed field rejects the whole state.
+- **Show plugin real-time acceptance**: `rt_loopback_audio_callback_independent_of_show` drives 4000 blocks of 512 stereo frames through `process_block` with no show and with the showcase `.owb` loaded while a visual thread drains the ring and drives `ShowHost`, asserting bitwise pass-through, counted ring drops and no blocked callback; the measured block times are recorded in `perf/RESULTS.md`.
+- **Show plugin acceptance checklist**: `docs/live.md` gains the `## Show plugin acceptance` checklist (ok / not wired / gate run / hardware run, including the deferred embedded editor window and the real-host run) and this CHANGELOG records the show plugin lines.
+- **Rack graph builder (`owb-project::rack`)**: `rack_graph(RackRequest)` builds the Rack's single-oscillation graph in the workspace from the registry values — `source → reflect → fit → xform → warp → project → scan`, the twelve-param 3D transform stack, the `warp-*` kind from `warp.kind`, the camera node and motion presets expanded to tracks and evaluated at the frame's beat (`beat = frame · (n / fs) · (bpm / 60)`) — with `owb_project::targets::write` filling every slot (clamped through the registry), ids without a target (`look.*`, `motion.*`, `inst.*`, `morph.*`, hatch/resample/select) ignored, and all-default values reproducing the old 2D path bit for bit.
+- **App commands and settings (`owb-gui`)**: Tauri commands `rack_graph` (graph JSON for a Rack request), `reset_params` (every registry id back to its default, live transform to identity) and `get_settings`/`save_settings` for the app settings JSON (`audioOutputDevice`, `previewRes` 128…1024, `previewFps` 1…60), written atomically to `<app config dir>/settings.json` with a missing, malformed or unknown-field file loading as the normalized defaults.
+- **App Rack wiring (`owb-gui`)**: the Rack builds its graph per request from the registry values through `rack_graph`, with the `▸ 3D transform` disclosure and the motion rows enabled, a Rack `Reset` button, a `⚙ Settings` dialog with the audio output device selector (filled from `live_devices`), preview raster (256/512/1024) and playback fps (1–30), and `RenderRequest.seed_params` sent `true` only for a loaded document so a motion-animated Rack graph never overwrites the parameter store.
+
+### Changed
+
+- **GUI shell**: 40 px top bar (`Rack │ Show` mode switch, one context label, `Open`/`Save`/`Export ▾` menu, status pill), 26 px status bar (`#footMsg`, context value, version), `?` keyboard overlay, `D` developer drawer skeleton and designed boot/loading/running/live/error states.
+- **GUI Rack**: registry-driven SIGNAL (Source · Shape + `▸ 3D transform` · Motion · Morph · Scan) / SCREEN preview-only (Look) rail with `▸ Advanced` (legacy Warp/Animation, profile, raster, preview fps, look type, tube reset), one 44 px transport, one scope with OSD + status line; caption chips, pane labels and stage toolbar removed.
+- **GUI Show**: cue list with edit/`◇` morph affordances, preview + beat readout line, `SCENE` panel built from the same registry row builder (Look rows preview-only), `▸ Edit scene` / `▸ Triggers` / `▸ Advanced`, one `Go live` / `Stop` control with a status line.
+- **GUI Stage**: full-bleed canvas with a 12 px auto-fading HUD, Stage-only keys (`Esc F G H Space ←/→ 1–9 D ?`), error corner badge that keeps the last good frame.
+- **Developer drawer**: 12 collapsible `devSec*` sections (timings, budget, client strip, metrics, pipeline, profile card, session log, reading guide, debug trace, graph JSON, raw camera, Show facts); nothing developer-only is visible while `D` is closed.
+- **UI cleanup and docs**: dead ids and orphan CSS removed (`btnProjectViewLabel`, `rackGroupSource`, `paneScope`, `screenEmpty`; 29 orphan selectors, 7 unused custom properties), `?` overlay Show `G` row corrected, `docs/gui.md` rewritten for the three-surface UI and the UI CHANGELOG lines added.
+- **Rack Offset-Y (`owb-gui`)**: the app no longer hand-builds a legacy transform array — the graph comes from `owb_project::rack`, so `xform.ty` translates the shape without changing its extents (pinned by `xform_ty_translates_without_changing_the_shape` and the `owb-graph` `xform_ty_params_is_a_pure_translation` test).
+
+### Fixed
+
+- **Instrument audible on load (issue #112)**: the CLAP instrument compiles its embedded `.owb` document into a `LoopSource` (`loop_source_from_document` in `crates/owb-instrument/src/loop_build.rs`: beat-0 `frame_at(0.0)`, `stroke_count = frame.n`, rejects malformed/empty/non-finite frames) and installs it via `OwbInstrument::rebuild_voice` from `Plugin::initialize` at the host sample rate; the pinned CLAP wrapper calls `initialize` again after every state load (`set_state_inner`) and on sample-rate changes, so a loaded project is audible instead of silent (host-free tests at the `Voice` seam and through a real `Plugin::initialize`, plus a raw-ABI CLAP host run: peak 0.405 with a loaded document and 0.000 without one).
+- **Scene launch keeps sibling oscillations (issue #115)**: `build_scene_engine` (`crates/owb-project/src/show.rs`) now compiles the scene sub-project with the project's full oscillation table (only the scene's oscillation is params-applied, siblings stay untouched) while playing the scene's single cue, so a scene's local morph whose target is another oscillation of the project resolves; an unknown target still errors and morph-less scenes render byte-identically (`scene_launch_with_cross_oscillation_morph_target_renders`, `scene_engine_keeps_siblings_only_its_own_cue_and_applies_scene_state`, `scene_with_unknown_morph_target_still_errors`, `scene_without_morph_is_byte_identical_to_single_oscillation_sub_project`).
+- **CLAP state robustness and resync (`nih_plug` pin)**: both CLAP plugins are now pinned to the `xharl/nih-plug` fork at `41d4866f` (upstream `de421011` + two wrapper fixes): `ext_state_load` reads the state in 64 KiB chunks instead of preallocating the untrusted 8-byte length prefix (clap-validator `state-invalid-random` aborted the host with a capacity overflow), and `set_state_inner` schedules `rescan(CLAP_PARAM_RESCAN_VALUES)` so hosts re-read the parameter values a state load changed (`state-reproducibility-{basic,binary,buffered}`). Re-validated with `clap-validator 0.4.1`: `libowb_instrument.so` 36 success / 8 skipped / 0 failed / 0 crashed, `libowb_show_plug.so` 36 / 7 / 0 / 0 (one `process-audio-denormals` warning).
+- **Mirrored file imports in the Rack (`owb-project::rack`)**: every `owb-import` source hands **y-up** geometry while the frame is screen-space **y-down**, so `rack_graph` now inserts the `reflect` node (`y → -y`) for `import-*` sources too — before, only text sources had it — and an imported PNG/SVG/DXF/G-code/mesh/CSV renders upright instead of vertically mirrored (`file_source_is_reflected_upright`).
+
+## [v0.1.0-beta.1] - 2026-12-25
+
+First beta release: Linux and Windows binaries (`owb` CLI + `owb-gui` desktop app).
+
+### Added
+
+- **CLI `owb`**: `render`, `sim`, `run`, `bench`, `view` (live browser preview),
+  `play` (audio device), `convert` (SVG/DXF/G-code/mesh/raster/CSV/parametric/text),
+  `osc render`, `project render`, `project play` (internal or MIDI clock, `--dry`),
+  `selftest`.
+- **Desktop GUI `owb-gui`** (Tauri v2, static web UI over a Rust engine): photoreal CRT scope
+  and oracle views, canvas debug trace, signal-rack controls, five tube profiles, deterministic
+  transport, PNG export, live telemetry, and the **project workbench** screen (`.owb` cue list,
+  beat scrub, internal-clock playback, cue inspector, trigger-map editor).
+- **Simulator** (`owb-sim`): analog chain (quantization, ZOH/sinc, AC coupling, skew, gain,
+  amp bandwidth, noise), beam/phosphor energy model, P31 photoreal CRT look (bloom, halation,
+  graticule, vignette, curvature), 9-case self-calibration suite, five profiles.
+- **Graph layer** (`owb-graph`): typed DAG of modules (text, fit, scan, transform, resample,
+  merge, morph, reflect, import-*, warp-*, hatch, select-group) with memoised evaluation.
+- **Project layer** (`owb-project`): `.osc`/`.owb` documents, `ProjectEngine` (cut/blend/morph
+  transitions, beat-driven motion), `Session` (trigger map, quantise, hold/resume,
+  `/owb/session/*` OSC verbs), `MidiClockFollower`.
+- **Control & audio**: tempo map, internal clock, MIDI parser/ControlMap, OSC codec, SMF
+  import/export, modulators; frame ring + cpal output sink (ALSA / WASAPI).
+- **CLAP instrument crate** (`owb-plug`) built around the same renderer.
+- Release workflow (`.github/workflows/release.yml`): tagged pushes build Linux and Windows
+  binaries and attach them to a GitHub release.
+
+### Performance (this cycle)
+
+- GUI preview transport: binary RGB IPC (`render_raw`), one `ImageData` per size, lean preview
+  responses (no base64, no stats/debug payload), paused-only debug canvas, change-only DOM
+  writes, cached debug canvas rect; look-only changes (exposure/bloom/halo) no longer rebuild
+  the simulator; graph edits while paused reuse simulator allocations and an opt-in stale-tail
+  seek (`fastSeek`).
+- Simulator: cached CRT tables (`CrtTables`/`render_with_into`), shared tone-map LUT, reused
+  scratch planes (`CrtScratch`), one cross-stage worker scope per module
+  (`ScopeSim::render_rgb`: 261 → 22 allocations per frame at 512² since the audit), shared
+  `ScanPlan`/morph-plan caches (`eval` trig hoisted).
+- CLI: single `VideoPipe`/arg-parser implementation, one `ScanPlan` per frame loop.
+
+### Tests
+
+- `cargo test --workspace`: 891 tests; GUI crate: 21 tests in CI (`windows-latest`).
+- `owb selftest`: 9/9; CRT accuracy gate: 1 LSB @ 512², 2 LSB @ 1024².
+
+### Known limits (beta)
+
+- GUI live wiring for audio-device playback, MIDI clock input and OSC session control is not
+  implemented yet (use `owb play` / `owb project play` from the CLI).
+- The Linux `owb-gui` binary needs WebKitGTK 4.1 / GTK 3 at runtime (`libwebkit2gtk-4.1-0`,
+  `libgtk-3-0` etc.); the Windows `owb-gui.exe` needs the WebView2 runtime (present on
+  Windows 10/11 by default).
+- Windows binaries are unsigned; Linux archive is unsigned tarball + sha256.
+- No installers yet (plain binaries); no Ableton Link backend; real-scope calibration needs
+  hardware.
+
+## Unreleased
+
+See [ROADMAP.md](ROADMAP.md).

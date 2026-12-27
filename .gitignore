@@ -1,0 +1,16 @@
+/target
+**/*.rs.bk
+.DS_Store
+/out
+*.tmp
+
+# Tauri app build outputs and generated capability schemas
+/app/src-tauri/target/
+/app/src-tauri/gen/schemas/
+
+# release workflow output
+/dist
+
+# Python bytecode (scripts/ui-testrig)
+__pycache__/
+*.pyc

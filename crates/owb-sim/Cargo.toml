@@ -1,0 +1,12 @@
+[package]
+name = "owb-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+owb-core = { workspace = true }
+png = "0.17"
+serde_json = "1"

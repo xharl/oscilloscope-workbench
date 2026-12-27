@@ -1,0 +1,385 @@
+# Oscillation, project, and the project workbench
+
+Design note for the timeline layer (2026-12-25). Vocabulary (user-fixed):
+
+| word | file | what it is |
+|---|---|---|
+| **oscillation** | `.osc` | One animation, self-contained: graph + tube look + motion + scanner. Opened in the **oscillation editor** (today's screen). |
+| **project** | `.owb` | A setlist: project settings, **all** its oscillations, their order, lengths (bars/beats) and transitions, the MIDI trigger map. A project is one portable file. |
+| **project workbench** | — | New app screen: timeline of cues, transitions, transport, triggers. Does not exist yet. |
+
+Transition kinds in v1: **`blend`** and **`morph`** (plus the implicit `cut` when a cue has no
+transition). Sync: internal tempo now, **MIDI clock** next; Ableton Link later.
+
+CLI entry points (crate `owb-cli`): `owb osc render <file.osc>` (one oscillation, honouring the
+file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a beat / mp4) and
+`owb project play <file.owb>` (live: internal or MIDI clock, `--dry` device-free, `--quantise`).
+
+- Render surface (`owb project render`): every frame plays through the **look of the cue that
+  owns its beat** (`Project::locate` — the incoming cue during a transition), the same look
+  `owb osc render` plays a one-oscillation file with. The tube *profile* stays the first cue's
+  for the whole render (`owb project render` has no `--profile`). In `--video` one simulator
+  runs while the look is unchanged, so the phosphor carries over; a cue whose look differs
+  starts a fresh tube (tables rebuilt, phosphor and analog state reset) at its first frame.
+  `--out` builds a fresh simulator for the cue at `--beat`.
+
+## 1. `.osc` — one oscillation
+
+```json
+{
+  "format": "owb.osc/1",
+  "name": "intro",
+  "profile": "ideal-dc",
+  "graph": { "...": "owb-graph Graph JSON (source → fit → transform → scan)" },
+  "motion": { "mode": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0 },
+  "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06, "slow_frac": 0.04, "slow_tau_ms": 50.0 },
+  "notes": "optional text"
+}
+```
+
+- `graph` is the existing graph JSON (same as the editor's Project tab). The scan node owns
+  `n` (samples per frame) and its order/budget/blanking.
+- `motion` replaces the editor's frame-index sway/spin/pulse: the same transform modulation, but
+  **phase is a function of the beat** (`phase = local_beat / period_beats + phase0`) instead of the
+  frame index, so a project's animation is beat-synchronised. `mode: "off"` is allowed; the field is
+  optional (absent = off).
+- `look` is the tube (the editor's "Tube" inspector); absent = `CrtLook::default()`.
+- `profile` names a `ScopeProfile` (`ideal-dc`, `ac-soundcard-15.9hz`, `tek-2205-like`,
+  `vectrex-like`, `dso-xy-like`); absent = `ideal-dc`.
+- Everything needed to recreate the oscillation is inside the file: no external references.
+
+## 2. `.owb` — one project
+
+```json
+{
+  "format": "owb.project/1",
+  "name": "set-1",
+  "bpm": 120.0,
+  "meter": [4, 4],
+  "clock": "internal",
+  "loop": true,
+  "settings": { "resolution": 512, "preview_resolution": 256 },
+  "oscillations": [ { "...": "Oscillation, inline (same object as the .osc body without format)" } ],
+  "scenes": [
+    { "name": "intro", "oscillation": "intro", "params": { "look.exposure": 0.6 },
+      "look": { "exposure": 2.4 }, "motion": { "mode": "sway" } }
+  ],
+  "cues": [
+    { "oscillation": "intro", "length_beats": 16.0, "transition": { "kind": "cut" } },
+    { "scene": "intro", "length_beats": 32.0,
+      "transition": { "kind": "morph", "beats": 4.0, "ease": "in_out" } },
+    { "oscillation": "intro", "scene": "intro", "length_beats": 16.0,
+      "transition": { "kind": "blend", "beats": 2.0, "ease": "linear" } }
+  ],
+  "triggers": [
+    { "on": { "note": 60 }, "action": "next" },
+    { "on": { "cc": 21 }, "action": "goto", "cue": 0 },
+    { "on": { "cc": 22, "value": 0.5 }, "action": "scene", "scene": "intro",
+      "quantise": "next_bar" },
+    { "on": { "osc": "/owb/session/next" }, "action": "param", "id": "warp.amount",
+      "range": [0.0, 1.0], "curve": "linear" },
+    { "on": { "audio": { "kind": "onset", "band": "low", "threshold": 0.6 } },
+      "action": "next" }
+  ]
+}
+```
+
+- **oscillations are embedded** (array, referenced by `name`); importing an `.osc` copies it in.
+  Names are unique; every cue's `oscillation` must resolve; the project is self-contained.
+- **timing**: cues are contiguous, `length_beats` in beats, in the meter the UI displays as
+  bars/beats (`meter: [4,4]` → 4 beats per bar). Cue *i* starts at `Σ_{j<i} length_beats`.
+  `loop: true` wraps from the end of the last cue back to cue 0 (its transition applies); `false`
+  holds the last cue at its final beat.
+- **transition** belongs to the incoming cue and happens over its first `beats` beats
+  (`cut` → `beats = 0`). `ease`: `linear | in | out | in_out`. `beats ≤ length_beats` (validated).
+- **triggers**: see §6.3 for the full source/action table; every trigger field except `on`
+  and `action` is optional, and the old `note`/`cc` rows still parse exactly as before.
+- **scenes**: optional (see §6.1); a project with no `scenes` writes no `scenes` key, a cue
+  without `scene` writes no `scene` key, and a trigger without `quantise` writes no
+  `quantise` key — an old `.owb` round-trips byte-for-byte in structure.
+- **validation errors** name the offending cue/oscillation/scene/trigger (load must fail
+  cleanly, never panic).
+
+## 3. Engine semantics (`ProjectEngine`, crate `owb-project`)
+
+A **pure function of beat** (no wall clock, no RNG): `frame_at(beat) -> Result<Frame, String>`
+(and the matching audio path: the same frames scanned already contain XY). Given beat `b`:
+
+1. locate the cue: `i` with `start_i ≤ b < start_i + length_i` (wrap with `loop`).
+2. each side of a transition is evaluated at its own **local beat**:
+   - incoming: `b − start_i`;
+   - outgoing (when `b < start_i + transition.beats`): `b − start_{i−1}` (it keeps animating
+     past its nominal length; beat-driven motion wraps by `period_beats`).
+3. amount `a = ease(progress)` where `progress = (b − start_i) / transition.beats`.
+4. compose:
+   - **cut** (or `a = 0`): the incoming frame.
+   - **blend**: both sides scanned to frames of the same `n` (validated: all oscillations in a
+     project must yield the same samples per frame, else load error). Weighted sample
+     **selection** (Bresenham accumulator over `a`): each output sample comes from A or B with
+     proportion `1−a : a`. Both shapes keep their full amplitude; their *brightness* cross-fades
+     (fewer samples drawn per frame on the fading side). Same arithmetic for any beat.
+   - **morph**: both sides evaluated to **Geo** (the graph's pre-scan geometry node), each side
+     read with **its own motion at its own local beat** (`in_local` for the incoming cue,
+     `out_local` for the outgoing one — same rule as step 2, so both keep animating for the whole
+     window), a `MorphPlan` built between them (`owb_geom::morph::MorphMode` default), `eval(a)` →
+     the morphed Geo → scanned with the incoming scan params. The read is the geometry node's
+     ancestor closure only (the scan does not run again). Rebuilt per evaluated beat
+     (deterministic); correspondence is computed from the current pair, so both sides keep
+     moving. At the endpoints (`a ≤ 0` / `a ≥ 1`) no correspondence is built: that side's own
+     Geo, motion included, is scanned, so `a = 0` is the outgoing side's frame at `out_local` and
+     `a = 1` the incoming side's at `in_local` (only the frame index stays the incoming cue's).
+5. `ctx.frame` for the scan = `floor(local_beat_s · fs / n)` per side (so `scan`'s own frame-based
+   behaviour follows the beat too).
+
+Caching: compiled graph plans per oscillation are kept across calls; a `ProjectEngine` is
+sequential-friendly (called once per frame in increasing beat order by a live loop, or at
+arbitrary beats by a seek — both must give the same frame for the same beat; any state that
+cannot be re-derived from the beat must be rebuilt on a backwards seek).
+
+Out of scope for v1 (explicitly): Ableton Link, recording/replay inside a project, per-cue OSC
+triggers beyond existing `/owb/` mapping, audio output.
+
+**Cost note — dense geometry in morphs.** A cross-cue `morph` transition or a local
+`Oscillation.morph` resamples and aligns both sides per evaluated beat, so the cost scales
+with the stroke point count. In a cue with a cross-cue morph transition plus a local variant
+morph, an `import-parametric` curve at `n = 2048` with a `resample` node at `max_step = 0.002`
+measured 55–63 ms/frame in `frame_at`; retuning the curve to `n = 1024` and the `resample`
+step to `0.02` brought it to 5.4 ms/frame. Prefer coarser parametric density in morph-heavy
+cues.
+
+## 4. MIDI clock follower (`owb-control`, module `clock`)
+
+`MidiMsg::{Clock, Start, Continue, Stop}` already parse (`midi.rs`). A follower turns the 24-ppqn
+tick stream + timestamps into a transport estimate:
+
+- `Start` → beat = 0, playing = true; `Stop` → playing = false (beat frozen); `Continue` → playing
+  = true (beat kept); `Clock` → one tick (beat += 1/24), refine the tick period.
+- tempo estimate: implemented as a 64-tick least-squares slope with a phase anchor after the
+  start tick (`owb-control/src/clock.rs`; the design sketch was an EMA / 1-pole PLL); outlier
+  rejection on the tick interval; clamped to 20–300 bpm; `valid` only after ≥ 24 ticks.
+- `estimate(now)` returns `{ bpm, beat, playing, valid }`, extrapolating the beat from the last
+  tick by `now − last_tick` at the estimated tempo (so frames between ticks get a smooth beat).
+- Jitter target: ±5 ms tick jitter → tempo error < 0.5 %, beat error < 0.01 beat (< 1 frame at
+  60 fps / 120 bpm).
+
+## 5. Project workbench (screen) — UI contract
+
+The screen builds on this contract; the engine side provides everything in §2–§4.
+
+- **Timeline strip**: one block per cue, width ∝ `length_beats`, labelled with the oscillation
+  name and bars/beats; transition markers on the first `beats` of each block (kind + ease,
+  editable); a beat playhead driven by the transport; loop marker at the end when `loop`.
+- **Transport row**: play/pause/stop, seek by clicking the timeline (beat = clicked beat,
+  quantised to the beat), BPM field, clock source (`internal` | `midi`), hold/resume.
+- **Cue inspector**: oscillation picker (from the project's embedded list), length in bars/beats,
+  transition kind `cut|blend|morph`, transition length in beats, ease.
+- **Trigger map** inspector: row per trigger (`note 60 → next`, `cc 21 → goto 0`), add/remove.
+- **Oscillation editor link**: double-click a block → opens that oscillation in the existing
+  editor (edit its graph/tube/motion), saving writes it back into the project.
+- **Live buttons**: next / prev / goto (each with `now | next beat | next bar` quantisation).
+- **Files**: Open/Save `.owb`; Import `.osc` into the project; export the oscillation to a
+  standalone `.osc`; render the project to WAV/PNG/mp4 via the CLI (`owb project render`).
+
+## 6. Scenes and the trigger table
+
+### 6.1 Scenes and cue scene references
+
+A **scene** is a named state in the `.owb` file:
+
+```json
+"scenes": [
+  { "name": "intro", "oscillation": "logo",
+    "params": { "look.exposure": 0.6, "warp.amount": 0.3 },
+    "look": { "exposure": 2.4 },
+    "motion": { "mode": "sway" } }
+]
+```
+
+- `name` is non-empty and unique among the project's scenes.
+- `oscillation` is optional and names an embedded oscillation. When absent, the scene is a
+  parameter / look / motion state that only a cue's own oscillation can complete.
+- `params` maps **registry ids** (`owb_params`, e.g. `look.exposure`, `warp.amount`) to
+  values. Every id must exist in the registry, must not be a `verb` id (a host action), and
+  its value must be finite; unknown ids, verbs and non-finite values are load errors naming
+  the scene and the id. Values are clamped through `owb_params::resolve` when the scene is
+  resolved (an out-of-range finite value clamps into the spec range).
+- `look` and `motion` are optional `OscLook` / `OscMotion` overrides; absent = the
+  oscillation's own.
+- Validation errors name the scene (`scene i ("name"): …`) and the offending id, as for
+  cues and oscillations.
+
+A cue gains an optional `scene` reference (`"scene": "intro"`). A cue may name its own
+oscillation, a scene, or both:
+
+- cue names only `oscillation`: behaves exactly as before;
+- cue names only `scene`: the scene supplies the oscillation (the scene must name one);
+- cue names both: the cue's oscillation is used, the scene supplies `params` / `look` /
+  `motion` on top;
+- a cue must resolve to an oscillation either way (unknown scene / unknown oscillation /
+  neither named is a validation error).
+
+`Project::cue_oscillation` and `SceneState::for_cue` implement this resolution;
+`SceneState::for_name` / `SceneState::for_scene` resolve a scene directly (a scene named
+directly must name an oscillation).
+
+### 6.2 Trigger sources and actions
+
+`Trigger.on` is a flat object with exactly one source key (CC may also carry `value`):
+
+| `on` | fires when | releases when |
+|---|---|---|
+| `{ "note": 60 }` | note-on (velocity > 0) | note-off or velocity-0 note-on |
+| `{ "cc": 21 }` | CC movement (value > 0) | CC value 0 |
+| `{ "cc": 21, "value": 0.5 }` | CC crosses the threshold upwards (`v/127 ≥ value`) | falls back below |
+| `{ "osc": "/owb/session/next" }` | an OSC message on that exact address | never (impulse) |
+| `{ "audio": { "kind": "onset", "band": "low", "threshold": 0.6 } }` | onset at/above threshold, or level crossing it | level falls back below |
+
+`action` is one of:
+
+- `next`, `prev`, `hold`, `resume` — the same session playhead verbs as before;
+- `goto` with `cue` (0-based index or oscillation name);
+- `scene` with `scene` (a scene name; unknown scene is a validation error);
+- `param` with `id` (a registry id) and optional `value` (absolute set), `range`
+  (`[min, max]`, momentary sweep while the source is held) and `curve` (`linear` today).
+  `id` must be a registry value parameter (not a verb); `value` must be finite; `range`
+  must be finite with `min ≤ max`. The row shape picks the mode: `range` → momentary,
+  `value` (without `range`) → set, neither → toggle between the spec's min and max.
+
+Any row may carry `quantise`: `now | next_beat | next_bar`. Absent, the trigger engine
+applies the table default: `next`/`prev`/`goto`/`hold`/`resume` keep the session's desk
+default (unchanged); `scene` defaults to `next_bar`; `param` defaults to `now`. A row's own
+`quantise` always wins. Trigger validation rejects note/CC numbers > 127, non-finite or
+out-of-`0..=1` CC/audio thresholds, OSC paths not starting with `/`, unknown cue/scene/param
+ids, and malformed value/range; errors name the row and the offending value.
+
+The old rows (`{"on":{"note":60},"action":"next"}`, etc.) parse and serialise exactly as
+before: no `quantise`, no `scenes`, no `scene` keys are written unless present.
+
+## 7. Scene runtime (`owb-project`, module `scene`)
+
+`SceneState` is a `Scene` resolved into plain render data: `name`, `oscillation`, clamped
+`params` (`BTreeMap`), `look`, `motion`. Resolution is deterministic and reads no clock.
+`SceneState::apply` writes the state back into a copy of the project — look and motion on
+the oscillation, `params` into graph nodes through `owb_graph::modules::registry_id` (a
+parameter with no node in that graph is left alone) — so compiling the project with
+`ProjectEngine` renders the scene. The copy keeps every other oscillation unchanged (only
+the scene's own entry is rewritten), so a scene's oscillation can locally morph toward
+another oscillation of the project.
+
+`SceneSwitch` / `SceneRuntime` implement the scene switch as a **sample-domain crossfade**
+over `N` samples (`N` is the caller's; `0` reads as a one-sample cut), using
+`owb_audio::output::crossfade` per sample. The window weight walks `1/N … 1`, so the first
+sample is almost entirely the outgoing side and the last is exactly the incoming sample;
+samples after the window are the incoming frame byte-for-byte. Frames of different lengths
+cannot be blended (error). A second switch during a window takes the window's incoming side
+as its outgoing side (no snap back). `SceneRuntime` tracks a monotonic `generation` (0 for
+the starting scene, +1 per switch) and the launch beat; `local_beat(timeline_beat) =
+beat − start_beat` gives each scene its own local beat for motion and beat-driven
+parameters. No wall clock, no device, no cache.
+
+## 8. Trigger engine (`owb-project`, module `trigger`)
+
+The project's `triggers` table is compiled once into a `TriggerEngine`. The first matching
+row in document order wins (a source is claimed by its first row). Every accepted event —
+MIDI note/CC, OSC message, audio reading — matches against the table and produces at most
+one `Fire { row, action, quantise, source }`. The session queues that action on the same
+playhead rail as `next`/`prev`/`goto`/`hold`/`resume`, so a trigger row and a transport
+button are one code path.
+
+- `param` actions write through `owb_params`' shared `ParamStore` at `Layer::Trigger`
+  (higher layers still win; release hands back to the layer underneath). A momentary sweep
+  logs only its press and release.
+- `scene` actions resolve the scene name against `Project::scenes` and hand the `Scene` to
+  the installed `SceneHook`; the engine records `requested_scene`.
+- `ControlEvent` is the deterministic control log: one line per accepted firing and per
+  momentary release, in arrival order, with no time stamp, serialisable as JSONL. Fields:
+  `row`, `source`, `address`, `value`, `action`, `quantise`, `target`, `released`.
+- The engine is total: unknown ids/scenes are inert, nothing panics; allocation happens
+  only on the control path.
+
+`Session::on_midi`, `on_osc` and `on_audio` feed the engine, and the session still owns
+the clock, quantisation, hold/resume and the playhead offset.
+
+## 9. Show runtime (`owb-project`, module `show`)
+
+`ShowRuntime` wraps a `Session` (engine + trigger table) and the scene runtime.
+
+- `ShowClock::{Internal, Midi, Host}`: internal runs the session's `LocalTransport`;
+  MIDI follows the 24-ppqn `MidiClockFollower`; host is driven explicitly via
+  `set_host_transport(playing, pos_beats, bpm)` (no wall clock) and advances the internal
+  rail to the host position so quantisation uses host beats.
+- A `scene` trigger resolves through `SceneState`, compiles the scene once, and launches
+  it through `SceneRuntime` at the quantised beat; the scene's local beat starts at 0 at
+  the launch (`scene_start_beat`). Scene switches use a sample-domain crossfade of
+  `scene_fade_samples` (0 = cut; `with_scene_fade_samples`, `set_scene_fade_samples`
+  before the first launch). A bare scene borrows the oscillation of the timeline cue at
+  the launch beat. The compiled scene sub-project (`build_scene_engine`) keeps the
+  project's whole oscillation table — sibling oscillations stay as they are and only the
+  scene's own entry is params-applied — while playing only the scene's own single cue
+  (scenes, triggers and other cues are cleared), so a scene's local morph whose target is
+  another oscillation of the project resolves; a morph target naming no oscillation in the
+  project still fails the compile. Tests (`show.rs`):
+  `scene_launch_with_cross_oscillation_morph_target_renders`,
+  `scene_engine_keeps_siblings_only_its_own_cue_and_applies_scene_state`,
+  `scene_with_unknown_morph_target_still_errors`,
+  `scene_without_morph_is_byte_identical_to_single_oscillation_sub_project`.
+- `frame_now(now)` returns the current scene's frame at its local beat (blended through a
+  running crossfade), or the timeline frame before the first scene launch; `position(now)`
+  returns `PositionInfo`; `beat_now(now)` advances the clock and applies due actions.
+- `current_scene`, `current_scene_state`, `is_fading`, `scene_generation`,
+  `scene_start_beat`, `param_value`, `requested_scene` expose the show state.
+- `control_log()` / `control_log_jsonl()` return the trigger engine's deterministic control
+  log; the same event stream and clock steps always give the same beats, frames and log
+  bytes (live == replay). No wall clock, no RNG, no I/O.
+
+## 10. `owb show` CLI (headless dry run)
+
+```
+owb show <file.owb> --dry [--clock internal|midi] [--bpm <tempo>] [--length <bars>]
+         [--wav <file.wav>] [--out <file.png>] [--control <file.jsonl>]
+         [--events <file>] [--fs <hz>] [--res <px>] [--look <scope|oracle>]
+```
+
+- `--dry` is required: the command renders to files and never opens an audio device.
+- `--clock internal` (default) steps the session transport by one frame period per frame
+  at `--bpm` (or the project tempo); `--clock midi` synthesizes a deterministic 24 ppqn
+  clock (`Start` at t = 0, a `Clock` every `60 / (bpm · 24)` s), so the follower locks
+  after 24 ticks without hardware; frames before lock are silence.
+- `--events <file>` replays a text note script: one `<beat> <note> [velocity]` line per
+  note-on (`#` comment, velocity defaults to 100; beats non-decreasing, notes `0..=127`,
+  velocity `1..=127`). The notes go through `ShowRuntime::on_midi`, so trigger rows fire
+  and scene/param actions land on their quantise points.
+- `--length <bars>` bounds the render in bars of `meter[0]` beats (default: enough bars to
+  cover one pass of the timeline); the frame grid is `n = samples_per_frame()` at `--fs`
+  Hz (default 96000).
+- Outputs default beside the input as `<stem>.show.wav`, `<stem>.show.png`,
+  `<stem>.show.jsonl`; `--wav` is 24-bit stereo (left = X, right = Y), `--out` is one PNG
+  of the last frame (`--look scope` RGB default, `--look oracle` grayscale, `--res`
+  default 1024, max 4096), `--control` is the JSONL control log (one `ControlEvent` per
+  line; empty when no trigger fired).
+- Exit codes: `0` success (one summary line on stdout), `2` bad command line (missing
+  file, missing `--dry`, unknown flag, dangling option, bad option value, output
+  overwriting the input, `--length` past the frame/memory ceiling), `1` runtime failure
+  (unreadable/invalid project, malformed event script, render/write failure). Nothing
+  panics on user input.
+
+## 11. OSC `/owb/session/…` paths
+
+`owb_control::osc::to_session` parses the live-session verbs:
+
+| address | effect |
+|---|---|
+| `/owb/session/next` | `Session::next(quantise)` — the `next` action |
+| `/owb/session/prev` | `Session::prev(quantise)` |
+| `/owb/session/hold` | `Session::hold(quantise)` |
+| `/owb/session/resume` | `Session::resume(quantise)` |
+| `/owb/session/scene/<name>` | `Session::scene(name, quantise)` — the `scene` trigger action; unknown scene returns `SessionRouteError::UnknownScene { name }`, missing name `SessionRouteError::MissingSceneName` |
+
+`Session::on_osc` dispatches these (and the existing `/owb/session/goto`, `/transport`,
+`/tempo` addresses) onto the same session methods and trigger engine as MIDI, so the MIDI
+and OSC surfaces cannot drift apart; the `bool` form returns `false` for a rejected
+message and `try_on_osc` returns the structured error. A project trigger row may itself
+bind an OSC address (`{"on":{"osc":"/owb/session/next"}}`), in which case the row wins and
+the verb is not dispatched twice. The legacy `/owb/scene/<name>`, `/owb/cue/<name>`,
+`/owb/transport` and `/owb/param/<group>/<name>` mappings of `to_event` / `to_param`
+remain unchanged.

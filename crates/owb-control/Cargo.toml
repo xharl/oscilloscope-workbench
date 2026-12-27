@@ -1,0 +1,28 @@
+[package]
+name = "owb-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Optional Ableton Link session backend (issue #40).
+#
+# Backed by `ablink` 0.1.0 — an unofficial, independent, pure-Rust implementation of the
+# Ableton Link protocol: MIT licensed (compatible with this workspace's MIT OR
+# Apache-2.0), two small dependencies (if-addrs, socket2), no C++ SDK and no bindgen, so
+# it builds on every target the workspace supports. The earlier candidates stay out:
+# ableton-link-rs is GPL-3.0 and drags an unconditional ALSA stack, rusty_link is
+# GPL-2.0-or-later and needs libclang. Optional dependency, so the default build is
+# unchanged and still dependency-light.
+link = ["dep:ablink"]
+
+[dependencies]
+ablink = { version = "0.1.0", optional = true }
+midly = "0.5.3"
+midir = "0.11.2"
+owb-params = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"

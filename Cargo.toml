@@ -1,0 +1,57 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/owb-core",
+    "crates/owb-params",
+    "crates/owb-geom",
+    "crates/owb-import",
+    "crates/owb-scan",
+    "crates/owb-dsp",
+    "crates/owb-sim",
+    "crates/owb-graph",
+    "crates/owb-control",
+    "crates/owb-audio",
+    "crates/owb-plug",
+    "crates/owb-instrument",
+    "crates/owb-show-plug",
+    "crates/owb-react",
+    "crates/owb-project",
+    "crates/owb-cli",
+]
+exclude = ["app"]
+
+[workspace.package]
+version = "0.2.0-beta.1"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/xharl/oscilloscope-workbench"
+
+[workspace.dependencies]
+owb-core = { path = "crates/owb-core" }
+owb-dsp = { path = "crates/owb-dsp" }
+owb-geom = { path = "crates/owb-geom" }
+owb-graph = { path = "crates/owb-graph" }
+owb-import = { path = "crates/owb-import" }
+owb-params = { path = "crates/owb-params" }
+owb-scan = { path = "crates/owb-scan" }
+owb-sim = { path = "crates/owb-sim" }
+owb-audio = { path = "crates/owb-audio" }
+owb-control = { path = "crates/owb-control" }
+owb-project = { path = "crates/owb-project" }
+# the CLI replays WAVs through the audio tap (`owb show --dry --tap`).
+owb-react = { path = "crates/owb-react" }
+
+# The CRT composite / beam are tight per-pixel loops over 1 M px planes: one codegen unit
+# and thin LTO let the compiler inline across `owb-sim` module boundaries (perf-profile.md
+# roadmap item 6). Debug builds keep rustc's defaults.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Performance work: same codegen as release (thin LTO, 1 CGU) plus debug info, so
+# sampling profilers (samply / WPA / ETW) resolve inlined stacks and source lines.
+# Build with `cargo build --profile profiling`.
+[profile.profiling]
+inherits = "release"
+debug = true

@@ -1,0 +1,7240 @@
+//! Oscilloscope Workbench desktop GUI backend.
+//!
+//! The rendering engine wraps the existing headless core (`owb-graph`, `owb-sim`):
+//! it compiles a project [`Graph`], evaluates frames, renders the photoreal CRT look
+//! (or the grayscale oracle raster) and returns PNG bytes + debug samples to the UI.
+//!
+//! Rendering is serialized on one dedicated worker thread: a compiled plan and the
+//! stateful `ScopeSim` live across frames so playback is continuous (phosphor decay,
+//! AC coupling, stateful filters). The worker keeps `Plan`/`ScopeSim` off Tauri's
+//! async pool regardless of whether those types are `Send`.
+//!
+//! The CRT composite's per-pixel tables (`owb_sim::CrtTables`) are frame-independent,
+//! so the engine keeps one cached slot of them and rebuilds only when the look
+//! geometry or the raster changes (`CrtTables::matches`); the live preview, the pause
+//! composite and the full-resolution export all render through `CrtLook::render_with`
+//! with those tables.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::UdpSocket;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use tauri::{Manager, State};
+
+use owb_audio::cpal_sink::{output_devices, CpalSink};
+use owb_audio::device::AudioSink;
+use owb_control::midi::MidiMsg;
+#[cfg(test)]
+use owb_control::midi_live::ByteSource;
+use owb_control::midi_live::MidirSource;
+use owb_control::osc;
+#[cfg(test)]
+use owb_control::osc::OscMessage;
+use owb_core::frame::Frame;
+use owb_core::geo::Geo;
+use owb_geom::transform::{apply, scale};
+use owb_graph::modules::{clamp_scan_samples, ImportModule, GUI_MAX_SAMPLES};
+use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Registry, Value};
+use owb_project::{
+    check_imports, parse_project, prepare_project, resolve_import_paths, to_project_json,
+    ClockSource, Ease, MotionMode, OscLook, Project, ProjectEngine, Quantise, Session,
+    TransitionKind, Trigger, TriggerAction,
+};
+use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
+
+pub mod params;
+pub mod settings;
+
+use settings::AppSettings;
+
+/// Soft ceiling on samples per frame accepted from the UI — the one number that bounds
+/// one frame's work, shared with the graph crate (`owb_graph::modules::GUI_MAX_SAMPLES`,
+/// documented in `docs/gui.md` as "samples (1..=8192)").
+///
+/// It is applied at three places, all of them the same bound: the `FrameCtx` budget
+/// [`Engine::render_frame`] builds, the simulator key [`Engine::sim_key`], and — issue #74
+/// — the graph itself: a `scan` node may pin `params[0]` up to the spec's 65 536, so
+/// [`clamp_scan_samples`] bounds every compiled graph's resolved `n` before the plan is
+/// built, and a project's own frame budget is bounded with it
+/// ([`bound_project_samples`]). One frame of the GUI can therefore never scan more than
+/// this, however the JSON was authored.
+const MAX_SAMPLES: u32 = GUI_MAX_SAMPLES;
+/// Ceiling on the frame index accepted from the UI (issue #68). A frame is a timeline
+/// position, and the replay to reach it is `0..frame` evaluations of the graph — the one
+/// input that used to be unbounded, so a single `frame: u64::MAX` request wedged the
+/// single render worker (and every command queued behind it) for the session.
+///
+/// 10 000 frames is 2 min 47 s at the GUI's 60 fps budget and more than 16 times the
+/// longest animation loop the UI can ask for (`MAX_LOOP`), so it cannot cut off a real
+/// edit; a full replay of the ceiling is a few seconds, not hours.
+const MAX_FRAME: u64 = 10_000;
+/// Raster limits for preview / export.
+const MIN_RES: u32 = 96;
+const MAX_RES: u32 = 1024;
+/// Longest animation cycle accepted.
+const MAX_LOOP: u64 = 600;
+
+/// Fast seek (issue #46): the decay factor a replayed history is allowed to lose. A frame
+/// dropped by the opt-in fast path has decayed to `1 / FAST_SEEK_DECAY` of the standing
+/// image by the time the current frame is drawn (`e^-c`, `c = ln 48 ≈ 3.87`), so the
+/// dropped history shows up as a faint residual instead of a missing figure.
+///
+/// Measured at the GUI's paused scene (512², sway, 60 fps, default persistence): the
+/// opt-in frame drifts from a full replay by at most **4 LSB** per channel on 1.0 % of the
+/// channels, and by ≤ 1 LSB from `c = ln 255` upwards. `issue_46_fast_seek_bound` pins it.
+const FAST_SEEK_DECAY: f64 = 48.0;
+/// Slow-fraction the [`FAST_SEEK_DECAY`] bound is stated for (the default `CrtLook`
+/// persistence, and the GUI's default slider). A heavier slow tail carries the dropped
+/// history proportionally further, so the window grows with `ln(slow_frac / this)`.
+const FAST_SEEK_REF_FRAC: f64 = 0.04;
+/// Longest replay window the fast path will ever keep, in frames: a 96-frame window is
+/// 1.6 s at 60 fps, longer than any phosphor tail that still shows.
+const MAX_SEEK_TAIL: u64 = 96;
+
+/// Y-axis reflection `(x, y, z) -> (x, -y, z)`: turns Y-up generators (Hershey
+/// text, CAD/G-code) into the frame's screen-down coordinates. The built-in
+/// `transform` module clamps `sy` to positive values, so a dedicated node is
+/// needed to flip geometry in a graph.
+struct ReflectModule;
+
+static REFLECT_PORTS: [PortSpec; 1] = [PortSpec::new("geo", PortType::Geo)];
+
+impl Module for ReflectModule {
+    fn name(&self) -> &str {
+        "reflect"
+    }
+
+    fn ports(&self) -> &[PortSpec] {
+        &REFLECT_PORTS
+    }
+
+    fn params(&self) -> &[ParamSpec] {
+        &[]
+    }
+
+    fn output_type(&self) -> PortType {
+        PortType::Geo
+    }
+
+    fn eval(&mut self, _ctx: &FrameCtx, inputs: &[Value], _params: &[f64]) -> Vec<Value> {
+        match inputs.first().and_then(Value::as_geo) {
+            Some(geo) => vec![Value::Geo(apply(geo, &scale([1.0, -1.0, 1.0])))],
+            None => vec![Value::Geo(Geo::new())],
+        }
+    }
+}
+
+fn catalog_registry() -> Registry {
+    let mut registry = Registry::builtin();
+    registry.register("reflect", |_node| Box::new(ReflectModule));
+    registry
+}
+
+/// One slot of cached [`CrtTables`]: the raster they were built for and the tables
+/// themselves, shared by `Arc` so a render keeps them alive while the slot is
+/// replaced (the preview and the pause composite can hold one build each).
+struct CachedTables {
+    /// Composite raster the tables were built for (`look.res`).
+    res: u32,
+    tables: Arc<CrtTables>,
+}
+
+#[derive(Default)]
+pub struct Engine {
+    /// Graph JSON the cached plan was compiled from.
+    graph_src: Option<String>,
+    plan: Option<Plan>,
+    /// Resolved static transform params from the compiled graph (animation base).
+    base_xform: Vec<f64>,
+    /// Slots of the compiled graph's `transform` node the user wrote with `set_param`
+    /// since the last reset: a manual override survives a recompile of the same graph
+    /// (the document's `seed_params` re-seed must not discard it). Cleared by
+    /// [`Engine::reset_params`] and when a different graph replaces the compiled one.
+    xform_overrides: HashSet<usize>,
+    /// The simulator instance and the key it was built for.
+    sim: Option<ScopeSim>,
+    sim_key: Option<SimKey>,
+    /// Last frame index processed by `sim`, if any.
+    last_frame: Option<u64>,
+    /// Last rendered raster (for PNG export without a re-render).
+    last_image: Vec<u8>,
+    last_image_is_rgb: bool,
+    last_res: u32,
+    /// Frame index the raster in `last_image` was rendered at (issue #72): the export job
+    /// carries the frame the client saw and refuses to write a newer one.
+    last_image_frame: Option<u64>,
+    /// True when the last render was a downsampled live preview: PNG export
+    /// recomposites the full-resolution energy buffer from the simulator state.
+    last_preview_downsampled: bool,
+    /// Animation mode/loop of the last render (mode changes rewind state;
+    /// per-frame sway/spin/pulse values do not).
+    last_anim: Option<(String, u64)>,
+    /// Single cache slot of per-pixel CRT tables (see [`Engine::tables_for`]).
+    tables: Option<CachedTables>,
+    /// `CrtTables` builds since the engine started (observability / tests).
+    tables_builds: u64,
+    /// The one raster buffer every composite writes into (`render_rgb_into` /
+    /// `render_with_into`), so a paused frame no longer allocates its 3 MB at 1024²
+    /// (issue #46, the #51 hook-up). `last_image` is refreshed from it.
+    rgb_buf: Vec<u8>,
+    /// Composite planes for the live-preview composite (`preview_res`, ≤ 256²). One scratch
+    /// per raster slot (issue #71): the preview and the pause composite used to share a
+    /// single `CrtScratch`, so every play/pause flip re-sized its ~2.3 MB of planes at 512².
+    crt_scratch_preview: CrtScratch,
+    /// Composite planes for the pause / full-raster composite (`res`), including the
+    /// `already_current` re-render and the defensive rebuild branch.
+    crt_scratch_pause: CrtScratch,
+    /// Times a simulator was rebuilt **in place** for a graph edit / tube change instead
+    /// of being dropped and re-allocated (observability, and the #46 tests' evidence).
+    sim_resets: u64,
+    /// Frames the last replay actually advanced (the #46 tests: a full replay from frame 0
+    /// vs the opt-in stale-tail window).
+    seek_frames: u64,
+    /// The open `.owb` document (project screen, #30); `None` until `project_open`.
+    project: Option<ProjectSession>,
+    /// Registry-backed values of every parameter (`get_params` / `set_param`):
+    /// one resolved value per `owb-params` id, defaults until written or seeded by a
+    /// compiled document's `xform` node (see [`Engine::set_param`]).
+    params: params::ParamValues,
+}
+
+/// What the simulator instance was built for. A change here rebuilds `sim` and rewinds
+/// history, so only fields the analog chain / beam actually read belong in it (#45).
+///
+/// `exposure`, `bloom` and `halo` are deliberately absent: they are pure CRT composite
+/// parameters (`CrtLook`), read by `render_with` after the beam state exists, so a slider
+/// drag must refresh `sim.look` in place (see `Engine::render`) instead of replaying frames.
+/// `persistence` stays: it feeds `Beam::set_slow_decay` through `with_look`, so the phosphor
+/// history depends on it.
+#[derive(Debug, Clone, PartialEq)]
+struct SimKey {
+    profile: String,
+    look: String,
+    res: u32,
+    fs_bits: u64,
+    /// Slow-tail fraction, clamped to the range the look builder accepts (#70): the beam
+    /// only ever sees `0.0..=0.5`, so `0.6` and `0.7` (or `-1.0` and `0.0`) build the same
+    /// tube and must not look like a physics change.
+    persistence: Option<u64>,
+    /// Sample budget handed to `FrameCtx` (#66). The scan node reads it as `n` when its
+    /// `params[0]` is 0 — the convention in every showcase graph — and `n` is the `n` of the
+    /// deposited frame, so a budget change rebuilds the tube and replays history instead of
+    /// compositing the new frame's `n` over the old budget's phosphor.
+    samples: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderRequest {
+    /// Project graph JSON (`Graph::to_json`).
+    pub graph: String,
+    /// Frame index (0-based, deterministic `f(graph, frame)`).
+    #[serde(default)]
+    pub frame: u64,
+    /// Profile name (`ideal-dc`, `ac-soundcard-15.9hz`, ...).
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    /// Raster edge in pixels.
+    #[serde(default = "default_res")]
+    pub resolution: u32,
+    /// `scope` (photoreal RGB, default) or `oracle` (grayscale raster).
+    #[serde(default = "default_look")]
+    pub look: String,
+    /// Sample rate of the frame stream, Hz.
+    #[serde(default = "default_fs")]
+    pub stream_fs: f64,
+    /// Samples per frame budget handed to `FrameCtx` (the scan node may override).
+    #[serde(default = "default_samples")]
+    pub samples: u32,
+    /// CRT exposure override (scope look).
+    pub exposure: Option<f64>,
+    /// CRT bloom fraction override (scope look).
+    pub bloom: Option<f64>,
+    /// CRT halation fraction override (scope look).
+    pub halo: Option<f64>,
+    /// Phosphor slow-tail fraction override (scope look).
+    pub persistence: Option<f64>,
+    /// Built-in animation: `off`, `sway`, `spin`, `pulse`.
+    #[serde(default = "default_animate")]
+    pub animate: String,
+    /// Frames per animation loop.
+    #[serde(default = "default_loop")]
+    pub loop_frames: u64,
+    /// Rebuild simulator state and start at frame 0.
+    #[serde(default)]
+    pub reset: bool,
+    /// Include the sample trace in the reply for the debug view.
+    #[serde(default = "default_true")]
+    pub debug: bool,
+    /// Live-preview request: return raw RGB8 instead of PNG so the frontend can
+    /// blit pixels straight into a canvas without the image decode pipeline;
+    /// PNG export still encodes losslessly from the stored raster on save.
+    #[serde(default)]
+    pub preview: bool,
+    /// Live preview composite raster (e.g. 256 while the chosen raster stays
+    /// 512). The simulator beam/state stays at `resolution`; only the CRT
+    /// composite is downsampled, so pausing never rewinds the simulation.
+    #[serde(default)]
+    pub preview_resolution: Option<u32>,
+    /// Opt-in fast seek (issue #46): when this request has to replay history — a graph
+    /// edit, a tube change, a rewind — replay only the last few phosphor time constants
+    /// instead of every frame from 0.
+    ///
+    /// The window is `ceil(ln(48) · τ · fps)` frames, where `τ` is the longest time
+    /// constant the tube carries (the slow tail when persistence is on, the fast phosphor
+    /// otherwise, the AC-coupling corner when high-pass). Frames older than that have
+    /// decayed below 1/48 of the standing image, so dropping them shifts the paused frame
+    /// by a fraction of one 8-bit step (measured `max |Δ| ≤ 2 LSB`,
+    /// `issue_46_fast_seek_bound`) instead of the ~39 frames of replay it saves.
+    ///
+    /// **Default `false`, and the default is byte-identical**: a full replay from frame 0
+    /// is what every other caller gets. The frontend sends `fastSeek: true` on live edits
+    /// only (a control drag while paused), never on playback, stepping or export.
+    #[serde(default)]
+    pub fast_seek: bool,
+    /// Seed the parameter store from the compiled graph's `transform` node.
+    ///
+    /// The app sends `seedParams: true` only when the graph is a loaded `.owb` document
+    /// or a custom graph. The Rack graph is rebuilt from the parameter store on every
+    /// frame (motion writes animated xform values into it), so seeding the store back
+    /// from it would overwrite the user's parameters with an animated frame.
+    #[serde(default)]
+    pub seed_params: bool,
+}
+
+fn default_profile() -> String {
+    "ideal-dc".into()
+}
+fn default_res() -> u32 {
+    512
+}
+fn default_look() -> String {
+    "scope".into()
+}
+fn default_fs() -> f64 {
+    96_000.0
+}
+fn default_samples() -> u32 {
+    1600
+}
+fn default_animate() -> String {
+    "off".into()
+}
+fn default_loop() -> u64 {
+    120
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Debug payload for the canvas debug view: the scanner's frame samples in
+/// frame coordinates (x, y in [-1, 1], y down), optional z blanking and the
+/// closing seam distance.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugData {
+    pub n: u32,
+    pub xy: Vec<f32>,
+    pub z: Option<Vec<f32>>,
+    pub seam_jump: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderResponse {
+    pub png_base64: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgb: bool,
+    pub frame_index: u64,
+    pub frame_n: u32,
+    pub stream_fs: f64,
+    pub scope_fps: f64,
+    /// Wall time for compile/seek/eval/render/encode, ms.
+    pub total_ms: f64,
+    /// Evaluate + render + encode portion, ms.
+    pub render_ms: f64,
+    /// Graph/scanner evaluation only (the builder-plane budget), ms.
+    pub eval_ms: f64,
+    /// CRT/oracle raster composite, ms.
+    pub crt_ms: f64,
+    /// PNG encode + debug payload, ms.
+    pub encode_ms: f64,
+    /// Time spent advancing the simulator through skipped frames, ms.
+    pub advance_ms: f64,
+    pub nodes: usize,
+    pub sink: String,
+    pub order: Vec<String>,
+    pub profile: String,
+    pub look: String,
+    /// **Composite** raster edge in pixels — the preview raster (`previewResolution`, e.g. 256)
+    /// when `preview` is on, the full simulator raster (`sim_resolution`) otherwise (issue #76;
+    /// the doc used to claim the raster edge, which is only true on the non-preview path).
+    pub resolution: u32,
+    /// Encoded image bytes (before base64).
+    pub image_bytes: usize,
+    /// True when this response returned raw RGB8 for live preview.
+    pub preview: bool,
+    /// Full simulator raster (beam/analog state) behind the composite.
+    pub sim_resolution: u32,
+    /// Params actually applied to the transform node after animation.
+    pub xform_params: Vec<f64>,
+    pub energy_sum: f64,
+    pub energy_peak: f64,
+    pub lit_fraction: f64,
+    pub debug: Option<DebugData>,
+    pub warnings: Vec<String>,
+}
+
+/// One rendered frame before the transport wraps it (issue #29). `Engine::render`
+/// base64-encodes `bytes` into `RenderResponse`; `Engine::render_raw_preview`
+/// prepends the [`RawMeta`] JSON header and ships `bytes` verbatim.
+struct FrameOut {
+    /// PNG (pause / oracle / export) or raw RGB8 (live preview) bytes.
+    bytes: Vec<u8>,
+    rgb: bool,
+    preview: bool,
+    width: u32,
+    height: u32,
+    frame_index: u64,
+    frame_n: u32,
+    stream_fs: f64,
+    scope_fps: f64,
+    render_ms: f64,
+    eval_ms: f64,
+    crt_ms: f64,
+    encode_ms: f64,
+    advance_ms: f64,
+    nodes: usize,
+    sink: String,
+    order: Vec<String>,
+    profile: String,
+    look: String,
+    sim_resolution: u32,
+    xform_params: Vec<f64>,
+    /// `(sum, peak, lit_fraction)` — `None` for a lean render (the live preview).
+    stats: Option<(f64, f64, f64)>,
+    debug: Option<DebugData>,
+}
+
+/// Header of the binary preview IPC (`render_raw`, issue #29): the
+/// [`RenderResponse`] fields the frontend uses per frame, minus `png_base64`.
+///
+/// Layout of the command's reply:
+/// `[u32 LE meta_len][meta JSON, UTF-8, meta_len bytes][frame bytes]`
+/// where the frame bytes are RGB8 (`width * height * 3`) for `mime ==
+/// "image/x-rgb"` and a lossless PNG otherwise. Preview requests carry no energy
+/// statistics and no debug payload (`None` → JSON `null`) — those are computed on
+/// pause, where the JSON command runs.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawMeta {
+    pub mime: String,
+    pub rgb: bool,
+    pub preview: bool,
+    pub width: u32,
+    pub height: u32,
+    pub resolution: u32,
+    pub sim_resolution: u32,
+    pub frame_index: u64,
+    pub frame_n: u32,
+    pub stream_fs: f64,
+    pub scope_fps: f64,
+    pub total_ms: f64,
+    pub render_ms: f64,
+    pub eval_ms: f64,
+    pub crt_ms: f64,
+    pub encode_ms: f64,
+    pub advance_ms: f64,
+    pub nodes: usize,
+    pub sink: String,
+    pub order: Vec<String>,
+    pub profile: String,
+    pub look: String,
+    /// Frame payload size (RGB8 or PNG), bytes.
+    pub image_bytes: usize,
+    pub xform_params: Vec<f64>,
+    /// Energy statistics — `None` on preview requests (skipped, not measured).
+    pub energy_sum: Option<f64>,
+    pub energy_peak: Option<f64>,
+    pub lit_fraction: Option<f64>,
+    /// Debug trace — `None` on preview requests; `Some` for a non-preview request.
+    pub debug: Option<DebugData>,
+}
+
+// ----------------------------------------------------------------------------
+// Project workbench (issue #30): `.owb` documents, the cue list, the beat
+// preview and the trigger map.
+//
+// A project frame is a `Frame` like any other — `owb_project::ProjectEngine::
+// frame_at(beat)` composes the cue/transition and returns the same type
+// `Plan::eval_frame` returns — so the preview reuses the editor's simulator and
+// CRT composite instead of a second one: one `ScopeSim` slot (the open cue's
+// tube) and the same `CrtTables` cache (`Engine::cached_tables`).
+
+/// One cue of the open project, as the workbench's cue table lists it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CueInfo {
+    pub index: usize,
+    /// The oscillation this cue plays (`Project::cues[i].oscillation`).
+    pub oscillation: String,
+    /// Beats before this cue (`Project::cue_start_beats`).
+    pub start_beat: f64,
+    pub length_beats: f64,
+    pub end_beat: f64,
+    /// `cut` | `blend` | `morph` — the transition on the incoming cue.
+    pub transition_kind: String,
+    /// The transition's stored window in beats (`cut` spans zero).
+    pub transition_beats: f64,
+    /// `linear` | `in` | `out` | `in_out`.
+    pub transition_ease: String,
+    /// The cue's tube profile.
+    pub profile: String,
+}
+
+/// One embedded oscillation, summarized for the cue inspector.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OscInfo {
+    pub name: String,
+    pub profile: String,
+    /// `off` | `sway` | `spin` | `pulse`.
+    pub motion: String,
+    pub motion_period_beats: f64,
+    pub motion_amp: f64,
+    pub motion_phase: f64,
+    pub exposure: f64,
+    pub bloom: f64,
+    pub halo: f64,
+    pub slow_frac: f64,
+    pub slow_tau_ms: f64,
+    /// The graph document, pretty-printed for the inspector's read-only pane.
+    pub graph_json: String,
+    pub nodes: usize,
+}
+
+/// The open document as one reply: everything the workbench's three tables and the
+/// inspector need, so opening a `.owb` is a single round trip.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDoc {
+    /// The file the document was read from (and would be written back to).
+    pub path: String,
+    pub name: String,
+    pub bpm: f64,
+    pub meter: [u32; 2],
+    pub clock: String,
+    pub looping: bool,
+    pub resolution: u32,
+    pub preview_resolution: u32,
+    /// Sum of every cue length (`Project::total_beats`).
+    pub total_beats: f64,
+    /// `Project::samples_per_frame` — the one frame budget every oscillation scans to.
+    pub samples_per_frame: u32,
+    pub cues: Vec<CueInfo>,
+    pub oscillations: Vec<OscInfo>,
+    /// The document's own trigger rows (`{"on":{"note":60},"action":"next"}`): the
+    /// frontend edits exactly the JSON the file holds and `project_save` parses it
+    /// back through `owb_project`'s validation, so no second trigger dialect exists.
+    pub triggers: Vec<Trigger>,
+}
+
+/// An edit of the open document (`project_save`). Absent fields are left alone.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProjectEdits {
+    pub bpm: Option<f64>,
+    pub looping: Option<bool>,
+    /// Replacement cue lengths in cue order; must name every cue.
+    pub cue_length_beats: Option<Vec<f64>>,
+    /// Replacement trigger map, in the document's own JSON shape.
+    pub triggers: Option<Vec<Trigger>>,
+}
+
+/// One beat of the timeline, rendered (`project_render`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRenderRequest {
+    /// Where in the timeline, in beats: `Project::locate` picks the cue (and wraps
+    /// when the project loops).
+    pub beat: f64,
+    /// Simulator raster: the beam/analog state runs here.
+    #[serde(default = "default_res")]
+    pub resolution: u32,
+    /// Composite raster for the live preview (the beam stays at `resolution`);
+    /// absent = composite at `resolution` (the single-exposure frame).
+    #[serde(default)]
+    pub preview_resolution: Option<u32>,
+    /// Tube-profile override. Absent = the project's render profile: the first cue's
+    /// oscillation profile, the rule `owb project render` follows (docs/project.md).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Rebuild the tube and deposit this one frame — the single-exposure parity frame
+    /// (`owb project render --out`). Playback sends `false` so the phosphor carries.
+    #[serde(default)]
+    pub reset: bool,
+    /// CRT composite overrides on top of the cue's own look (exposure/bloom/halo) and
+    /// its phosphor physics (`persistence` → `slow_frac`).
+    #[serde(default)]
+    pub exposure: Option<f64>,
+    #[serde(default)]
+    pub bloom: Option<f64>,
+    #[serde(default)]
+    pub halo: Option<f64>,
+    #[serde(default)]
+    pub persistence: Option<f64>,
+}
+
+/// The header of a `project_render` reply — the `render_raw` payload layout
+/// (`[u32 LE meta_len][this JSON][RGB8 pixels]`), so the workbench reuses the
+/// editor's binary preview path, plus the timeline fields the project screen shows.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFrameMeta {
+    pub mime: String,
+    pub rgb: bool,
+    pub preview: bool,
+    pub width: u32,
+    pub height: u32,
+    pub resolution: u32,
+    pub sim_resolution: u32,
+    pub image_bytes: usize,
+    pub total_ms: f64,
+    pub eval_ms: f64,
+    pub crt_ms: f64,
+    /// The scanner's frame index for this beat (the incoming side's, through
+    /// `ProjectEngine`), and the frame length in samples.
+    pub frame_index: u64,
+    pub frame_n: u32,
+    pub stream_fs: f64,
+    pub profile: String,
+    pub look: String,
+    pub beat: f64,
+    pub total_beats: f64,
+    pub bpm: f64,
+    pub looping: bool,
+    pub cue_index: usize,
+    pub cue_oscillation: String,
+    pub cue_start_beat: f64,
+    pub cue_length_beats: f64,
+    pub beat_in_cue: f64,
+    pub transition_kind: String,
+    pub transition_beats: f64,
+    pub transition_ease: String,
+    /// Raw progress through the transition window (`1` outside one).
+    pub transition_progress: f64,
+    /// `ease(transition_progress)`: the cross-fade amount actually used.
+    pub transition_amount: f64,
+    /// The cue being faded out during a transition window.
+    pub outgoing_cue: Option<usize>,
+}
+
+/// What a trigger does to the playhead (`project_trigger`, the #31 wiring point).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerOutcome {
+    /// `play` (jump the playhead), `hold` (freeze) or `resume` (continue).
+    pub kind: String,
+    /// The beat to jump to / freeze at.
+    pub beat: Option<f64>,
+    pub cue_index: Option<usize>,
+}
+
+impl TriggerOutcome {
+    fn play(beat: f64, cue: Option<usize>) -> Self {
+        Self {
+            kind: "play".to_string(),
+            beat: Some(beat),
+            cue_index: cue,
+        }
+    }
+
+    fn transport(kind: &str, beat: f64, cue: usize) -> Self {
+        Self {
+            kind: kind.to_string(),
+            beat: Some(beat),
+            cue_index: Some(cue),
+        }
+    }
+}
+
+fn transition_kind_name(kind: TransitionKind) -> &'static str {
+    match kind {
+        TransitionKind::Cut => "cut",
+        TransitionKind::Blend => "blend",
+        TransitionKind::Morph => "morph",
+    }
+}
+
+fn ease_name(ease: Ease) -> &'static str {
+    match ease {
+        Ease::Linear => "linear",
+        Ease::In => "in",
+        Ease::Out => "out",
+        Ease::InOut => "in_out",
+    }
+}
+
+fn motion_name(mode: MotionMode) -> &'static str {
+    match mode {
+        MotionMode::Sway => "sway",
+        MotionMode::Spin => "spin",
+        MotionMode::Pulse => "pulse",
+        MotionMode::Off => "off",
+    }
+}
+
+/// Where a trigger sends the playhead — the wiring point for issue #31's live session.
+///
+/// The rules are `owb_project::Session`'s button semantics applied to one beat: `next`
+/// jumps to the following cue's start (wrapping when `loop`, holding the end otherwise),
+/// `prev` restarts the current cue when it is more than one beat in and jumps to the
+/// previous cue's start otherwise (cue 0 wraps to the last cue when `loop`), `goto`
+/// resolves the cue reference, and `hold`/`resume` freeze/continue the transport at
+/// `beat`. Pure — no clock, no I/O — so a future MIDI/OSC listener can call it from its
+/// own thread against a cloned `Project`.
+pub fn resolve_trigger(
+    project: &Project,
+    beat: f64,
+    trigger: &Trigger,
+) -> Result<TriggerOutcome, String> {
+    let pos = project.locate(beat);
+    let start = |index: usize| project.cue_start_beats(index);
+    let count = project.cues.len();
+    Ok(match &trigger.action {
+        TriggerAction::Next => {
+            if pos.cue_index + 1 < count {
+                let next = pos.cue_index + 1;
+                TriggerOutcome::play(start(next), Some(next))
+            } else if project.looping && count > 0 {
+                TriggerOutcome::play(0.0, Some(0))
+            } else {
+                // No loop: the last cue stays at its final beat (Project::locate).
+                TriggerOutcome::play(project.total_beats(), Some(pos.cue_index))
+            }
+        }
+        TriggerAction::Prev => {
+            let target = if pos.beat_in_cue > 1.0 || count == 0 {
+                pos.cue_index
+            } else if pos.cue_index > 0 {
+                pos.cue_index - 1
+            } else if project.looping && count > 1 {
+                count - 1
+            } else {
+                0
+            };
+            TriggerOutcome::play(start(target), Some(target))
+        }
+        TriggerAction::Goto(target) => {
+            let index = project
+                .resolve_cue(target)
+                .ok_or_else(|| "goto names no cue of this project".to_string())?;
+            TriggerOutcome::play(start(index), Some(index))
+        }
+        TriggerAction::Hold => TriggerOutcome::transport("hold", beat, pos.cue_index),
+        TriggerAction::Resume => TriggerOutcome::transport("resume", beat, pos.cue_index),
+        // Scenes and parameters are the show runtime's rows, not playhead moves: the GUI's
+        // timeline transport has nothing to do with them, so say so instead of guessing.
+        TriggerAction::Scene(_) | TriggerAction::Param(_) => {
+            return Err(format!(
+                "action {:?} is not a playhead action",
+                trigger.action.name()
+            ))
+        }
+    })
+}
+
+/// Bound a project's per-frame work by the documented sample ceiling (issue #74).
+///
+/// A project names its frame length twice: `settings.resolution` is the `FrameCtx` budget
+/// every oscillation whose scan node has `n = 0` inherits, and a cue's scan node may pin
+/// its own `n` up to the spec's 65 536. Either could make one GUI frame scan up to eight
+/// times the ceiling the UI documents, and the replay loop multiplied that. Both are
+/// clamped here, on the **compiled copy** only: the parsed document is what
+/// `project_save` writes back, so an authored `n` survives an open/save round trip while
+/// the workbench never scans more than [`MAX_SAMPLES`] in a frame (and
+/// `project_doc`'s `samples_per_frame`, read from the engine, reports what is really
+/// rendered).
+fn bound_project_samples(project: &mut Project, max: u32) {
+    project.settings.resolution = project.settings.resolution.clamp(1, max.max(1));
+    for osc in &mut project.oscillations {
+        clamp_scan_samples(&mut osc.graph, max);
+    }
+}
+
+/// The open `.owb` document and its compiled engine.
+///
+/// `ProjectEngine` compiles every embedded oscillation once, so it stays on the render
+/// worker with the rest of the mutable render state (like `Plan`/`ScopeSim`). The tube
+/// is one slot: a cue (or a look) change rebuilds it, exactly as
+/// `owb project render --video` starts a fresh tube when a cue's look differs.
+struct ProjectSession {
+    path: String,
+    project: Project,
+    engine: ProjectEngine,
+    /// The first import failure of the document's asset paths, if any (issue #90).
+    ///
+    /// The document still opens — a moved `.owb` must be inspectable, and `project_save`
+    /// writes the paths the author typed — but rendering a frame refuses with this message
+    /// instead of showing a blank beat, which is what the workbench's message bar shows.
+    import_error: Option<String>,
+    /// The tube for the current cue/look/raster.
+    sim: Option<ScopeSim>,
+    key: Option<ProjectTubeKey>,
+    /// The beat whose frame is currently deposited in `sim` (a re-render of the same
+    /// beat composites the cached energy instead of exposing the frame twice).
+    deposited_beat: Option<f64>,
+}
+
+/// What a project tube was built for. The look's **physics** is in the key (the phosphor
+/// time constant and the slow tail feed `Beam::new`/`set_slow_decay`); `exposure`,
+/// `bloom` and `halo` are not — they are composite parameters refreshed in place, the
+/// same split the editor's `SimKey` makes (#45).
+#[derive(Debug, Clone, PartialEq)]
+struct ProjectTubeKey {
+    profile: String,
+    /// Index of the oscillation whose tube this is.
+    osc: usize,
+    res: u32,
+    fs_bits: u64,
+    slow_frac_bits: u64,
+    slow_tau_bits: u64,
+}
+
+impl ProjectSession {
+    fn open(path: &str) -> Result<Self, String> {
+        let text = fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+        Self::parse(path, &text)
+    }
+
+    fn parse(path: &str, text: &str) -> Result<Self, String> {
+        let project = parse_project(text)?;
+        // Import paths are the document's, not the process CWD's (issue #90): opened from
+        // the workbench, `assets/logo.svg` used to be read against whatever directory the
+        // app was launched from, so the badge cue compiled to empty geometry and the scope
+        // showed a blob with no error at all. Resolve a copy against the file's own
+        // directory — that is the project the engine compiles — and read every import once,
+        // keeping the first failure for the render path to refuse with. `project` stays as
+        // parsed, because `project_save` writes this one back and must not pin absolute
+        // paths into the document.
+        let mut resolved = project.clone();
+        let base = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        resolve_import_paths(&mut resolved, base);
+        let import_error = check_imports(&resolved).err();
+        // Issue #74: a cue's scan node may pin `n` (up to the spec's 65 536) and
+        // `settings.resolution` is the budget the rest inherit; both are bounded by the
+        // GUI's documented per-frame ceiling before the engine compiles them.
+        bound_project_samples(&mut resolved, MAX_SAMPLES);
+        // The built-in catalogue, i.e. the same registry `owb project render` uses
+        // (`ProjectEngine::new`), so a beat renders the same pixels here and in the CLI.
+        let engine = ProjectEngine::new(&resolved)?;
+        Ok(Self {
+            path: path.to_string(),
+            project,
+            engine,
+            import_error,
+            sim: None,
+            key: None,
+            deposited_beat: None,
+        })
+    }
+}
+
+/// The reply for an open document: cues, oscillations, trigger map and settings.
+fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
+    let project = &session.project;
+    let cues = project
+        .cues
+        .iter()
+        .enumerate()
+        .map(|(index, cue)| {
+            let start_beat = project.cue_start_beats(index);
+            let profile = project
+                .oscillation(&cue.oscillation)
+                .map(|osc| osc.profile.clone())
+                .unwrap_or_default();
+            CueInfo {
+                index,
+                oscillation: cue.oscillation.clone(),
+                start_beat,
+                length_beats: cue.length_beats,
+                end_beat: start_beat + cue.length_beats,
+                transition_kind: transition_kind_name(cue.transition.kind).to_string(),
+                transition_beats: cue.transition.span_beats(),
+                transition_ease: ease_name(cue.transition.ease).to_string(),
+                profile,
+            }
+        })
+        .collect();
+    let oscillations = project
+        .oscillations
+        .iter()
+        .map(|osc| {
+            let graph_json = osc
+                .graph
+                .to_json_pretty()
+                .unwrap_or_else(|err| format!("{{\"error\": \"{err}\"}}"));
+            OscInfo {
+                name: osc.name.clone(),
+                profile: osc.profile.clone(),
+                motion: motion_name(osc.motion.mode).to_string(),
+                motion_period_beats: osc.motion.period_beats,
+                motion_amp: osc.motion.amp,
+                motion_phase: osc.motion.phase,
+                exposure: osc.look.exposure,
+                bloom: osc.look.bloom,
+                halo: osc.look.halo,
+                slow_frac: osc.look.slow_frac,
+                slow_tau_ms: osc.look.slow_tau_ms,
+                graph_json,
+                nodes: osc.graph.nodes.len(),
+            }
+        })
+        .collect();
+    Ok(ProjectDoc {
+        path: session.path.clone(),
+        name: project.name.clone(),
+        bpm: project.bpm,
+        meter: project.meter,
+        clock: project.clock.clone(),
+        looping: project.looping,
+        // What the engine really renders, not the authored number: the compiled copy is
+        // clamped to the GUI's sample ceiling (`bound_project_samples`), and `resolution`
+        // (the frame budget) must agree with `samples_per_frame` rather than report a
+        // value the workbench never scans. `project` keeps the authored value for
+        // `project_save`'s write-back.
+        resolution: session.engine.project().settings.resolution,
+        preview_resolution: session.engine.project().settings.preview_resolution,
+        total_beats: project.total_beats(),
+        samples_per_frame: session.engine.samples_per_frame(),
+        cues,
+        oscillations,
+        triggers: project.triggers.clone(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileInfo {
+    pub name: String,
+    pub fs: f64,
+    pub phosphor_tau_ms: f64,
+    pub exposure: f64,
+    pub coupling: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleInfo {
+    pub kind: String,
+    pub output: String,
+    pub ports: Vec<String>,
+    pub params: Vec<ParamInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ParamInfo {
+    pub name: String,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootInfo {
+    pub version: String,
+    pub profiles: Vec<ProfileInfo>,
+    pub modules: Vec<ModuleInfo>,
+    pub profile_log: bool,
+}
+
+fn profile_description(name: &str) -> &'static str {
+    match name {
+        "ideal-dc" => "All defects off — the reference virtual scope",
+        "ac-soundcard-15.9hz" => "Consumer sound-card path: 15.9 Hz AC coupling + 20 kHz band",
+        "tek-2205-like" => "Tektronix 2205-like analog bandwidth",
+        "vectrex-like" => "Vector monitor class, 20 kHz deflection",
+        "dso-xy-like" => "Acquisition DSO in XY mode (no phosphor)",
+        _ => "",
+    }
+}
+
+fn coupling_name(c: &owb_sim::Coupling) -> String {
+    match c {
+        owb_sim::Coupling::Dc => "dc".into(),
+        owb_sim::Coupling::HighPass { corner_hz } => format!("high-pass {corner_hz} Hz"),
+    }
+}
+
+/// Boot-time catalogue: profiles and registry modules for the UI.
+pub fn boot_info() -> BootInfo {
+    let profiles = ScopeProfile::presets()
+        .into_iter()
+        .map(|p| ProfileInfo {
+            note: profile_description(&p.name).to_string(),
+            coupling: coupling_name(&p.coupling),
+            name: p.name,
+            fs: p.fs,
+            phosphor_tau_ms: p.phosphor_tau_ms,
+            exposure: p.exposure,
+        })
+        .collect();
+    let reg = catalog_registry();
+    let modules = reg
+        .kinds()
+        .into_iter()
+        .filter_map(|kind| reg.describe(kind))
+        .map(|d| ModuleInfo {
+            kind: d.kind,
+            output: d.output.name().to_string(),
+            ports: d
+                .ports
+                .iter()
+                .map(|p| format!("{}:{}", p.name, p.ty.name()))
+                .collect(),
+            params: d
+                .params
+                .iter()
+                .map(|p| ParamInfo {
+                    name: p.name.to_string(),
+                    min: p.min,
+                    max: p.max,
+                    default: p.default,
+                })
+                .collect(),
+        })
+        .collect();
+    BootInfo {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        profiles,
+        modules,
+        profile_log: std::env::var("OWB_GUI_PROFILE_LOG")
+            .map(|p| !p.is_empty())
+            .unwrap_or(false),
+    }
+}
+
+fn import_kind_static(kind: &str) -> Option<&'static str> {
+    match kind {
+        "import-svg" => Some("import-svg"),
+        "import-dxf" => Some("import-dxf"),
+        "import-gcode" => Some("import-gcode"),
+        "import-mesh" => Some("import-mesh"),
+        "import-raster" => Some("import-raster"),
+        "import-csv" => Some("import-csv"),
+        _ => None,
+    }
+}
+
+/// Instantiate every `import-*` node of `graph` once and report the first failure with
+/// the node's id: the validation `ensure_plan` and `save_project` share, so a graph the
+/// app writes is one it can also render.
+fn check_graph_imports(graph: &Graph) -> Result<(), String> {
+    for node in &graph.nodes {
+        if let Some(kind) = import_kind_static(&node.kind) {
+            let module = ImportModule::new(kind, node.text.clone());
+            if let Some(err) = module.last_error() {
+                return Err(format!("Import node {:?} failed: {err}", node.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The 12-slot identity transform the animation base starts from when a graph has no
+/// `transform` node (or after a reset).
+fn identity_xform() -> Vec<f64> {
+    vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+}
+
+/// Write `bytes` to `path` atomically (issue R4): the bytes go to a sibling temp file in
+/// the same directory, which is then renamed over the target, so a failed or interrupted
+/// write never truncates a document the user already had. The directory is created when
+/// needed, and the temp file is removed on any error.
+///
+/// The body is `settings::save`'s pattern; this is the one helper the `.owb`, graph-JSON
+/// and PNG writers share.
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    let tmp = format!("{path}.tmp");
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {tmp}: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace {path}: {e}"));
+    }
+    Ok(())
+}
+
+fn encode_png_rgb(res: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, res, res);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(rgb).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(buf)
+}
+
+fn encode_png_gray(res: u32, gray: &[u8]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut buf, res, res);
+        enc.set_color(png::ColorType::Grayscale);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(gray).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    Ok(buf)
+}
+
+/// Area-average a square energy buffer down to `dst_res` (used for the live
+/// preview composite; the beam/state stays at full `src_res`).
+///
+/// The band edges are **integer** boundaries of a tiling: band `d` covers source rows
+/// `[d·src/dst, (d+1)·src/dst)`, so the bands partition `0..src` exactly. (Rounding the
+/// edges independently with `floor`/`ceil` made a fractional ratio count a boundary row
+/// in two cells, which over-weighted that row and could push a cell past its source
+/// average.)
+fn downsample_energy(src: &[f64], src_res: usize, dst_res: usize) -> Vec<f64> {
+    if dst_res == 0 || src_res == 0 || src.len() != src_res * src_res {
+        return Vec::new();
+    }
+    if dst_res == src_res {
+        return src.to_vec();
+    }
+    let mut out = vec![0.0f64; dst_res * dst_res];
+    for dy in 0..dst_res {
+        let y0 = (dy * src_res) / dst_res;
+        let y1 = (((dy + 1) * src_res) / dst_res).max(y0 + 1).min(src_res);
+        for dx in 0..dst_res {
+            let x0 = (dx * src_res) / dst_res;
+            let x1 = (((dx + 1) * src_res) / dst_res).max(x0 + 1).min(src_res);
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for y in y0..y1 {
+                let row = y * src_res;
+                for x in x0..x1 {
+                    sum += src[row + x];
+                    cnt += 1;
+                }
+            }
+            out[dy * dst_res + dx] = if cnt > 0 { sum / cnt as f64 } else { 0.0 };
+        }
+    }
+    out
+}
+
+/// `Option<f64>` override → key bits, clamped to `lo..=hi` (#70). A non-finite value is
+/// "not set" (the look builder keeps its default), so it keys as `None`; everything else
+/// keys as the value the builder will actually use, so two out-of-range slider values that
+/// clamp to the same look produce the same key.
+fn clamp_option_bits(v: Option<f64>, lo: f64, hi: f64) -> Option<u64> {
+    v.filter(|x| x.is_finite())
+        .map(|x| x.clamp(lo, hi).to_bits())
+}
+
+impl Engine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Rebuild only the render caches after a panic caught by `guarded` (issue R5).
+    ///
+    /// An unwind can leave the compiled plan, the simulator's planes or the raster buffers
+    /// half-written, so those are dropped — but the open `.owb` document and every
+    /// `set_param` value are plain state that holds no partial arithmetic: they must
+    /// survive a bad job, so the Show keeps its cues and the Rack its controls and the
+    /// next request simply recompiles and replays from scratch. The project session's
+    /// tube (sim, key, deposited beat) is a render cache of its own and is dropped too;
+    /// the parsed document and its compiled engine stay.
+    pub fn reset_caches(&mut self) {
+        self.graph_src = None;
+        self.plan = None;
+        self.base_xform = identity_xform();
+        self.sim = None;
+        self.sim_key = None;
+        self.last_frame = None;
+        self.last_anim = None;
+        self.tables = None;
+        self.rgb_buf.clear();
+        self.crt_scratch_preview = CrtScratch::default();
+        self.crt_scratch_pause = CrtScratch::default();
+        self.last_image.clear();
+        self.last_image_is_rgb = false;
+        self.last_res = 0;
+        self.last_image_frame = None;
+        self.last_preview_downsampled = false;
+        if let Some(session) = self.project.as_mut() {
+            session.sim = None;
+            session.key = None;
+            session.deposited_beat = None;
+        }
+    }
+
+    /// Per-pixel CRT composite tables for `look` at `res`: the cached slot when it
+    /// still matches (`CrtTables::matches` — resolution, curvature, vignette, corner
+    /// radius, graticule), a fresh build otherwise.
+    ///
+    /// The tables depend only on the look's geometry, never on the frame, so the
+    /// live preview, the pause composite and the full-res export share one build.
+    /// One slot is deliberate: the GUI alternates between at most one preview raster
+    /// and one full raster, so the steady states the audit measured (N preview
+    /// frames, then a pause; N pause re-renders) each need exactly one build. A
+    /// slot per raster would only pay off for a UI that flips sizes every frame and
+    /// would hold every size's tables at once (2.6 MB at 256², 20 MB at 1024²).
+    fn tables_for(&mut self, look: &CrtLook, res: u32) -> Arc<CrtTables> {
+        Self::cached_tables(&mut self.tables, &mut self.tables_builds, look, res)
+    }
+
+    /// [`Engine::tables_for`] over split borrows, so a caller that already holds a
+    /// borrow of another `Engine` field (the simulator, for `sim.look`) can use it.
+    fn cached_tables(
+        cache: &mut Option<CachedTables>,
+        builds: &mut u64,
+        look: &CrtLook,
+        res: u32,
+    ) -> Arc<CrtTables> {
+        if let Some(cached) = cache {
+            if cached.res == res && cached.tables.matches(look) {
+                return Arc::clone(&cached.tables);
+            }
+        }
+        let tables = Arc::new(CrtTables::build(look));
+        *cache = Some(CachedTables {
+            res,
+            tables: Arc::clone(&tables),
+        });
+        *builds += 1;
+        tables
+    }
+
+    /// Number of `CrtTables` builds this engine has done (observability, and the
+    /// #28 tests' evidence that steady-state renders do not rebuild them).
+    /// Builds inside `ScopeSim::render_rgb` (a fresh simulator's first frame) are
+    /// the simulator's own and are not counted here.
+    pub fn tables_builds(&self) -> u64 {
+        self.tables_builds
+    }
+
+    /// `(preview, pause)` — the two composite scratch slots' [`CrtScratch::grows`]
+    /// counters (issue #71): how many times each slot has (re)sized its planes.
+    ///
+    /// The slots are per raster, so a steady-state play/pause alternation must leave both
+    /// counters alone after the first frame at each raster (1 and 1). One shared scratch
+    /// bumped one of them on every flip.
+    pub fn crt_scratch_grows(&self) -> (u64, u64) {
+        (
+            self.crt_scratch_preview.grows(),
+            self.crt_scratch_pause.grows(),
+        )
+    }
+
+    /// Compile the project graph if it changed. Importer failures are surfaced
+    /// here as errors instead of silently rendering an empty node.
+    ///
+    /// `seed_params` gates the store seeding: the Rack graph is rebuilt from the
+    /// parameter store on every frame (motion writes animated xform values into it), so
+    /// seeding the store back from it would overwrite the user's parameters with an
+    /// animated frame. Only a loaded `.owb` document / custom graph seeds the store.
+    fn ensure_plan(&mut self, graph_src: &str, seed_params: bool) -> Result<(), String> {
+        if self.graph_src.as_deref() == Some(graph_src) && self.plan.is_some() {
+            return Ok(());
+        }
+        // A different graph is a different document: a manual transform override made for
+        // the previous graph does not carry into it. A recompile of the same graph
+        // (`graph_src` cleared by `reset_params` / `reset_caches`) keeps the overrides.
+        if let Some(previous) = self.graph_src.as_deref() {
+            if previous != graph_src {
+                self.xform_overrides.clear();
+            }
+        }
+        let mut graph = Graph::from_json(graph_src).map_err(|e| format!("Project JSON: {e}"))?;
+        // Issue #74: a scan node's `n` is the frame's sample count whatever the graph
+        // pinned (the spec allows 65 536, eight times the ceiling this UI documents), so
+        // the graph is bounded — before it is compiled — by the one shared constant the
+        // frame budget below also uses. A graph with `n = 0` or an n already inside the
+        // ceiling is untouched, so its frames stay byte-identical.
+        clamp_scan_samples(&mut graph, MAX_SAMPLES);
+        let registry = catalog_registry();
+        let mut plan = graph
+            .compile(&registry)
+            .map_err(|e| format!("Graph compile: {e}"))?;
+        check_graph_imports(&graph)?;
+        let mut base_xform = plan
+            .params("xform")
+            .map(|p| p.to_vec())
+            .unwrap_or_else(identity_xform);
+        // Carry manual `set_param` overrides across the compile: a write the user made
+        // after a reset (or before the graph was compiled) is authoritative for its slot,
+        // so neither the graph's authored value nor the `seed_params` re-seed below may
+        // discard it.
+        if plan.params("xform").is_some() {
+            let mut overridden = false;
+            for (id, slot) in params::XFORM_SLOTS {
+                if !self.xform_overrides.contains(&slot) {
+                    continue;
+                }
+                if let Some(value) = self.params.get(id) {
+                    if let Some(cell) = base_xform.get_mut(slot) {
+                        *cell = value;
+                        overridden = true;
+                    }
+                }
+            }
+            if overridden {
+                plan.set_params("xform", &base_xform)
+                    .map_err(|e| format!("set transform: {e}"))?;
+            }
+        }
+        self.base_xform = base_xform;
+        // the compiled document seeds the GUI's parameter store, so `get_params`
+        // reports the transform the graph actually carries. The document is the base; a
+        // later manual `set_param` rides on top until a new graph replaces it.
+        //
+        // Only when the caller asks for it (`seed_params`): the Rack graph is rebuilt
+        // from the store on every frame (motion writes animated xform values into it), so
+        // seeding the store back from it would overwrite the user's parameters with an
+        // animated frame. `base_xform` still comes from the compiled graph either way.
+        // An id the user wrote by hand is skipped: the store already holds the override.
+        if seed_params {
+            for (id, slot) in params::XFORM_SLOTS {
+                if self.xform_overrides.contains(&slot) {
+                    continue;
+                }
+                if let Some(value) = self.base_xform.get(slot) {
+                    let _ = self.params.set(id, *value);
+                }
+            }
+        }
+        self.plan = Some(plan);
+        self.graph_src = Some(graph_src.to_string());
+        // A new plan invalidates simulator *history* (different geometry), not the tube:
+        // keep `self.sim` so `render_frame` can reset it in place instead of dropping its
+        // 9 MB of planes and paying the first-touch page faults inside the replay (#46).
+        self.sim_key = None;
+        self.last_frame = None;
+        self.last_anim = None;
+        Ok(())
+    }
+
+    /// Every registry id with its current resolved value (`get_params`): the
+    /// spec defaults until a compiled document or [`Engine::set_param`] writes one.
+    pub fn params(&self) -> HashMap<String, f64> {
+        self.params.snapshot()
+    }
+
+    /// Reset every parameter to its registry default and the live transform to the
+    /// identity defaults (`base_xform`), dropping the cached plan so the next render
+    /// recompiles from the request graph; returns the fresh snapshot (Rack reset).
+    pub fn reset_params(&mut self) -> HashMap<String, f64> {
+        self.params.reset();
+        self.base_xform = identity_xform();
+        self.xform_overrides.clear();
+        // Leave the plan's params alone: clearing the cache key makes the next render
+        // recompile from the request graph, which drops every `set_param` override.
+        self.graph_src = None;
+        self.plan = None;
+        self.params.snapshot()
+    }
+
+    /// Set one parameter by id (`set_param`).
+    ///
+    /// An unknown id is an `Err` and changes nothing; a finite value is clamped by its
+    /// registry spec and a non-finite one resolves to the default (`owb_params::resolve`).
+    /// The resolved value is stored, returned, and — for the ids that name a slot of the
+    /// compiled graph's `transform` node ([`params::XFORM_SLOTS`]) — written through to the
+    /// live document: the animation base [`Engine::base_xform`] and the plan's node, so
+    /// the next frame renders it.
+    ///
+    /// The write is all-or-nothing: the value is resolved against the spec and the plan
+    /// node written **before** the store and `base_xform` change, so an `Err` leaves the
+    /// engine exactly as it was. A slot written here is remembered in
+    /// [`Engine::xform_overrides`] and survives a recompile of the same graph.
+    ///
+    /// Every other registry id is stored in the registry-backed [`params::ParamValues`]
+    /// store, which the Rack's `rack_graph` builder and `get_params` read.
+    pub fn set_param(&mut self, id: &str, value: f64) -> Result<f64, String> {
+        let spec = params::spec(id).ok_or_else(|| format!("unknown parameter id {id:?}"))?;
+        let resolved = owb_params::resolve(spec, value);
+        let Some(slot) = params::xform_slot(id) else {
+            self.params.set(id, resolved)?;
+            return Ok(resolved);
+        };
+        // Build the candidate animation base first; the plan write is the only fallible
+        // step left, so it runs before anything is committed.
+        let mut candidate = self.base_xform.clone();
+        while candidate.len() < 5 {
+            candidate.push(match candidate.len() {
+                0 | 1 | 2 => 0.0,
+                _ => 1.0,
+            });
+        }
+        if let Some(cell) = candidate.get_mut(slot) {
+            *cell = resolved;
+        }
+        if let Some(plan) = self.plan.as_mut() {
+            if let Some(mut p) = plan.params("xform").map(|p| p.to_vec()) {
+                if let Some(cell) = p.get_mut(slot) {
+                    *cell = resolved;
+                    plan.set_params("xform", &p)
+                        .map_err(|e| format!("set transform: {e}"))?;
+                }
+            }
+        }
+        self.params.set(id, resolved)?;
+        self.base_xform = candidate;
+        self.xform_overrides.insert(slot);
+        Ok(resolved)
+    }
+
+    /// The simulator key for this request. Deliberately *not* keyed on `exposure`,
+    /// `bloom` or `halo` (#45): those never reach `Beam::new`/`AnalogChain::new`, so
+    /// keying on them only cost a sim rebuild plus a replay of frames 0..req.frame.
+    ///
+    /// `persistence` is keyed at the value the look builder clamps it to (#70) and the
+    /// sample budget is keyed (#66): the budget is the frame's `n`, which is what the
+    /// replay advances by and what the phosphor deposits are shaped by.
+    fn sim_key(req: &RenderRequest, profile: &str, res: u32, look: &str) -> SimKey {
+        SimKey {
+            profile: profile.to_string(),
+            look: look.to_string(),
+            res,
+            fs_bits: req.stream_fs.to_bits(),
+            persistence: clamp_option_bits(req.persistence, 0.0, 0.5),
+            samples: req.samples.clamp(1, MAX_SAMPLES),
+        }
+    }
+
+    fn make_look(req: &RenderRequest, res: u32) -> CrtLook {
+        let mut l = CrtLook {
+            res,
+            ..CrtLook::default()
+        };
+        if let Some(v) = req.exposure.filter(|v| v.is_finite()) {
+            l.exposure = v.clamp(0.1, 12.0);
+        }
+        if let Some(v) = req.bloom.filter(|v| v.is_finite()) {
+            l.bloom = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = req.halo.filter(|v| v.is_finite()) {
+            l.halo = v.clamp(0.0, 0.5);
+        }
+        if let Some(v) = req.persistence.filter(|v| v.is_finite()) {
+            l.slow_frac = v.clamp(0.0, 0.5);
+        }
+        l
+    }
+
+    fn build_sim(
+        req: &RenderRequest,
+        profile: &ScopeProfile,
+        res: u32,
+        look: &str,
+    ) -> Result<ScopeSim, String> {
+        let mut profile = profile.clone();
+        profile.fs = req.stream_fs;
+        profile.res = res;
+        if look == "oracle" {
+            return Ok(ScopeSim::new(&profile));
+        }
+        Ok(ScopeSim::with_look(&profile, Self::make_look(req, res)))
+    }
+
+    /// The opt-in fast-seek window for this request, in frames (issue #46).
+    ///
+    /// `ceil(τ · fps · ln(48 · slow_frac / 0.04))` frames, where `fps` is the frame rate the
+    /// scanner runs at (`stream_fs / n`) and `τ` the longest time constant the tube
+    /// carries: the slow phosphor tail when persistence is on, the fast phosphor decay
+    /// otherwise, and the AC-coupling corner (`1 / 2π fc`) when the profile is high-pass
+    /// coupled — that blocker's pole is carried state too, and a fast-only tube would
+    /// otherwise get a window of one frame and an unsettled DC blocker.
+    ///
+    /// Everything older than `τ · ln 48` has decayed to ≤ 1/48 of the standing image; that
+    /// residual is what the opt-in frame shows as a faint ghost of the dropped figure,
+    /// measured at ≤ 4 LSB per channel (≤ 1 LSB for a static figure and at `τ · ln 255`).
+    /// The window is clamped to `1..=MAX_SEEK_TAIL`, and a replay that was going to be
+    /// shorter stays shorter.
+    ///
+    /// This form sizes the window from the request's sample budget; the render path uses
+    /// [`Engine::seek_tail_n`] with the sample count the replayed frames really carry (#67).
+    /// Kept for the #46 anchor test, which states the window for a budget that the graph
+    /// agrees with.
+    #[cfg(test)]
+    fn seek_tail(req: &RenderRequest, profile: &ScopeProfile, look: &str, res: u32) -> u64 {
+        let n = f64::from(req.samples.clamp(1, MAX_SAMPLES));
+        Self::seek_tail_n(req, profile, look, res, n)
+    }
+
+    /// `seek_tail` with the frame rate taken from the sample count the replayed frames
+    /// really carry (`f.n`, issue #67), not from `req.samples`.
+    ///
+    /// The replay advances at `dt = f.n / stream_fs` per frame, where `f.n` is the scan
+    /// node's `n` — the request's budget only when `scan params[0] == 0`. A graph that pins
+    /// `n` (e.g. `n = 400` with `samples = 1600`) runs `n_graph / n_req` times faster than
+    /// the budget implies, so sizing the window from the budget replays `n_req / n_graph`
+    /// times too few frames and the residual stops being a faint ghost.
+    fn seek_tail_n(
+        req: &RenderRequest,
+        profile: &ScopeProfile,
+        look: &str,
+        res: u32,
+        n: f64,
+    ) -> u64 {
+        let (tau_s, slow_frac) = if look == "scope" {
+            let l = Self::make_look(req, res);
+            let slow = if l.slow_frac > 0.0 {
+                l.slow_tau_ms / 1000.0
+            } else {
+                0.0
+            };
+            ((l.phosphor_tau_ms / 1000.0).max(slow), l.slow_frac)
+        } else {
+            (profile.phosphor_tau_ms / 1000.0, 0.0)
+        };
+        let hp_tau = match profile.coupling {
+            Coupling::HighPass { corner_hz } if corner_hz.is_finite() && corner_hz > 0.0 => {
+                1.0 / (2.0 * std::f64::consts::PI * corner_hz)
+            }
+            _ => 0.0,
+        };
+        let tau = tau_s.max(hp_tau);
+        // A heavier slow tail carries the dropped history proportionally further, so the
+        // window grows with `ln(slow_frac / 0.04)`: the residual stays at the drift the
+        // default look was measured at.
+        let span = if slow_frac > 0.0 {
+            FAST_SEEK_DECAY.ln() + (slow_frac / FAST_SEEK_REF_FRAC).ln()
+        } else {
+            FAST_SEEK_DECAY.ln()
+        };
+        let fps = req.stream_fs / n.max(1.0);
+        let frames = (tau * fps * span.max(1.0)).ceil();
+        if !frames.is_finite() || frames <= 0.0 {
+            return 1;
+        }
+        (frames as u64).clamp(1, MAX_SEEK_TAIL)
+    }
+
+    /// The sample count the frames of a replay really carry (issue #67): `f.n` of the last
+    /// frame that replay will evaluate (`req.frame - 1`).
+    ///
+    /// Every frame of one request evaluates to the same `n` — it is either the request's
+    /// budget (`scan params[0] == 0`) or a frozen scan parameter — so probing the frame
+    /// before the target is enough, and the probe costs one evaluation only on the opt-in
+    /// path where a replay is already due. `plan`'s nodes are pure functions of the frame
+    /// context (`scan` is the only frame-dependent module), so the probe leaves no state
+    /// the loop behind it can observe. Falls back to the budget when the probe cannot be
+    /// evaluated — the loop itself will then return that error.
+    fn replayed_frame_n(plan: &mut Plan, req: &RenderRequest, samples: u32) -> f64 {
+        let probe = FrameCtx::new(req.frame.saturating_sub(1), samples, req.stream_fs);
+        match plan.eval_frame(&probe) {
+            Ok(f) if f.n > 0 => f64::from(f.n),
+            _ => f64::from(samples),
+        }
+    }
+
+    /// Times a simulator was rebuilt **in place** for a graph edit / tube change (issue
+    /// #46), instead of being dropped and re-allocated.
+    pub fn sim_resets(&self) -> u64 {
+        self.sim_resets
+    }
+
+    /// Frames the last render replayed before compositing (issue #46): the full history
+    /// from frame 0 on the default path, the opt-in stale-tail window with `fast_seek`.
+    pub fn seek_frames(&self) -> u64 {
+        self.seek_frames
+    }
+
+    /// Apply the built-in transform animation for this frame (`animate`: `off`, `sway`,
+    /// `spin`, `pulse`) to the graph's `transform` node. Always writes the base transform
+    /// back first, so switching animation off restores the graph.
+    ///
+    /// The write goes through only when the compiled plan actually has a node named
+    /// `xform`: a custom graph without one renders unchanged (the computed params are
+    /// still reported). The animation math works on the `transform` node's 2D parameter
+    /// set — `tx, ty, rot_deg, sx, sy` ([`params::XFORM_SLOTS`]) — padded to five slots
+    /// when the base is the identity fallback.
+    fn apply_animation(&mut self, req: &RenderRequest) -> Result<Vec<f64>, String> {
+        let plan = self.plan.as_mut().ok_or("no compiled plan")?;
+        let mut p = self.base_xform.clone();
+        while p.len() < 5 {
+            p.push(match p.len() {
+                0 | 1 | 2 => 0.0,
+                _ => 1.0,
+            });
+        }
+        let loop_n = req.loop_frames.clamp(1, MAX_LOOP) as f64;
+        let frame = req.frame as f64;
+        let phase = 2.0 * std::f64::consts::PI * (frame / loop_n);
+        match req.animate.as_str() {
+            "sway" => {
+                p[2] += 9.0 * phase.sin();
+                p[1] += 0.018 * (2.0 * phase).sin();
+                p[4] *= 1.0 + 0.04 * (phase + 0.7).sin();
+            }
+            "spin" => {
+                p[2] += 360.0 * (frame % loop_n) / loop_n;
+            }
+            "pulse" => {
+                let s = 0.86 + 0.14 * (0.5 + 0.5 * phase.cos());
+                p[3] *= s;
+                p[4] *= s;
+            }
+            _ => {}
+        }
+        // Only a graph with a `transform` node can take the write: `Plan::set_params` is
+        // an error for an unknown id, so an unguarded call failed every render of a graph
+        // that names its transform differently (or has none).
+        if let Some(cur) = plan.params("xform") {
+            let same =
+                cur.len() == p.len() && cur.iter().zip(&p).all(|(a, b)| (a - b).abs() < 1e-12);
+            if !same {
+                plan.set_params("xform", &p)
+                    .map_err(|e| format!("set transform: {e}"))?;
+            }
+        }
+        Ok(p)
+    }
+
+    /// Render one frame — advance, evaluate, composite, and wrap the image the way
+    /// the caller's transport wants — and return the frame plus its telemetry.
+    ///
+    /// Shared by the JSON command ([`Engine::render`], which base64-encodes the
+    /// frame into `png_base64`) and the binary preview command
+    /// ([`Engine::render_raw_preview`], which ships the RGB8 bytes as-is behind a
+    /// meta header). The frame bytes are identical either way.
+    ///
+    /// `lean` skips the work a live preview never shows (issue #29): the energy
+    /// statistics pass over the full-raster energy buffer (0.67–2.5 ms/frame) and
+    /// the debug sample payload (~12.8 KB/frame). `req.debug` is still honoured
+    /// when `lean` is false.
+    fn render_frame(&mut self, req: &RenderRequest, lean: bool) -> Result<FrameOut, String> {
+        let samples = req.samples.clamp(1, MAX_SAMPLES);
+        let res = req.resolution.clamp(MIN_RES, MAX_RES);
+        if !(req.stream_fs.is_finite() && req.stream_fs > 0.0) {
+            return Err("stream_fs must be finite and positive".into());
+        }
+        // Issue #68: `frame` is the one request input with no natural small range, and
+        // reaching it means evaluating every frame below it. Reject the request instead of
+        // queueing an hours-long replay on the single render worker.
+        if req.frame > MAX_FRAME {
+            return Err(format!(
+                "frame {} exceeds the ceiling of {MAX_FRAME} frames",
+                req.frame
+            ));
+        }
+        let look = match req.look.as_str() {
+            "oracle" => "oracle",
+            _ => "scope",
+        };
+        let preview_res = req.preview_resolution.unwrap_or(res).clamp(MIN_RES, res);
+        let profile_name = req.profile.clone();
+        let mut profile = ScopeProfile::by_name(&profile_name)
+            .ok_or_else(|| format!("unknown profile {profile_name:?}"))?;
+        profile.fs = req.stream_fs;
+        profile.res = res;
+
+        self.ensure_plan(&req.graph, req.seed_params)?;
+        let xform_params = self.apply_animation(req)?;
+        let anim_key = (req.animate.clone(), req.loop_frames);
+        if self
+            .last_anim
+            .as_ref()
+            .map(|k| k != &anim_key)
+            .unwrap_or(false)
+        {
+            // Animation mode/loop changed under the same graph: rewind state.
+            // Per-frame sway values are not a rewind trigger.
+            self.sim = None;
+            self.sim_key = None;
+            self.last_frame = None;
+        }
+        self.last_anim = Some(anim_key);
+
+        let key = Self::sim_key(req, &profile_name, res, look);
+        let key_changed = self.sim_key.as_ref() != Some(&key);
+        if key_changed
+            || req.reset
+            || self.last_frame.is_none()
+            || req.frame < self.last_frame.unwrap_or(0)
+        {
+            // Rebuild the tube **in place** (issue #46). A graph edit, a profile/raster
+            // change or a rewind all want zeroed phosphor and analog state, but the same
+            // planes: `ScopeSim::reset_for` is bit-for-bit `with_look`/`new` (owb-sim test
+            // `issue_46_reset_sim_matches_fresh_sim`) without the 9 MB allocation, and the
+            // replayed frames then write warm pages instead of faulting new ones in.
+            let sim_look = if look == "scope" {
+                Some(Self::make_look(req, res))
+            } else {
+                None
+            };
+            if self.sim.is_some() {
+                if let Some(sim) = self.sim.as_mut() {
+                    sim.reset_for(&profile, sim_look);
+                }
+                self.sim_resets += 1;
+            } else {
+                self.sim = Some(Self::build_sim(req, &profile, res, look)?);
+            }
+            self.sim_key = Some(key.clone());
+            self.last_frame = None;
+        }
+        let already_current = self.last_frame == Some(req.frame);
+
+        // Look-only changes (#45): `exposure`/`bloom`/`halo` are CRT composite parameters,
+        // not simulator state, so they are not in `sim_key` and must not rebuild the sim or
+        // replay frames. Refresh the look in place on every scope render instead. One
+        // refresh covers every consumer of `sim.look`: `ScopeSim::render_rgb` (this frame's
+        // composite), the `already_current` pause composite below, and `save_last_png`'s
+        // full-res re-composite of a downsampled preview. It is cheap because the look is
+        // built for the composite raster (`res`) and `CrtTables::matches` does not key on
+        // exposure/bloom/halo, so the cached tables still serve the new values.
+        // The oracle path (`ScopeSim::new`) keeps `look == None` untouched.
+        if look == "scope" {
+            let refreshed = Self::make_look(req, res);
+            if let Some(sim) = self.sim.as_mut() {
+                sim.look = Some(refreshed);
+            }
+        }
+
+        // CRT composite tables for this request (#28). They are frame-independent,
+        // so build them once per (look geometry, raster) and reuse: the preview path
+        // would otherwise rebuild the 256² tables on every frame and the pause path
+        // the 512²/1024² tables on every pause (perf-audit-round2 P0). Computed
+        // before the block below borrows `plan`/`sim` mutably, because filling the
+        // cache needs `&mut self`.
+        let preview_tables: Option<(CrtLook, Arc<CrtTables>)> =
+            if look == "scope" && req.preview && preview_res < res {
+                let preview_look = Self::make_look(req, preview_res);
+                let tables = self.tables_for(&preview_look, preview_res);
+                Some((preview_look, tables))
+            } else {
+                None
+            };
+        // Pause / full-res composite: only the `already_current` branch composites
+        // from the cached beam state, so only that branch needs full-res tables.
+        let pause_tables: Option<(CrtLook, Arc<CrtTables>)> =
+            if look == "scope" && preview_tables.is_none() && already_current {
+                let pause_look = self
+                    .sim
+                    .as_ref()
+                    .and_then(|s| s.look.clone())
+                    .unwrap_or_else(|| CrtLook {
+                        res,
+                        ..CrtLook::default()
+                    });
+                let tables = self.tables_for(&pause_look, res);
+                Some((pause_look, tables))
+            } else {
+                None
+            };
+        // Which scratch slot this frame's composite writes through (issue #71). One slot per
+        // raster: the live preview composites at `preview_res` and the pause composite at
+        // `res`, and `CrtScratch::prepare` is a no-op for a raster a scratch already holds, so
+        // each slot sizes its planes once instead of the pair re-sizing one shared scratch on
+        // every play/pause flip (~2.3 MB of `lum` + bloom + /8 planes at 512²).
+        let preview_composite = preview_tables.is_some();
+
+        // ---- replay the skipped frames and evaluate the target frame (issue R9) ----
+        // Transactional: an error here can leave the simulator holding frames the request
+        // deposited. On any `Err` the simulator key is dropped so the next request resets
+        // the tube and replays from 0 instead of double-exposing a partial history.
+        let start = self.last_frame.map(|k| k + 1).unwrap_or(0);
+        let replayed = {
+            let plan = self.plan.as_mut().ok_or("no compiled plan")?;
+            let sim = self.sim.as_mut().ok_or("no simulator")?;
+            Self::replay_and_eval(plan, sim, req, &profile, look, res, samples, start)
+        };
+        let (frame, seek_frames, advance_ms, eval_ms) = match replayed {
+            Ok(out) => out,
+            Err(err) => {
+                self.sim_key = None;
+                self.last_frame = None;
+                self.last_anim = None;
+                return Err(err);
+            }
+        };
+        self.seek_frames = seek_frames;
+
+        // ---- composite and encode ----
+        let composed = {
+            let plan = self.plan.as_mut().ok_or("no compiled plan")?;
+            let sim = self.sim.as_mut().ok_or("no simulator")?;
+            let t_crt = Instant::now();
+            let composite_res;
+            let is_rgb;
+            {
+                // Every composite writes into the engine's one raster buffer (issue #46 /
+                // #51): a frame now allocates no image at all (786 KB at 512², 3 MB at
+                // 1024²), and the CRT planes come from the preview / pause scratch slots
+                // (issue #71) or the sim's own.
+                let out = &mut self.rgb_buf;
+                // The composite's planes live in the slot for this raster (issue #71).
+                let scratch = if preview_composite {
+                    &mut self.crt_scratch_preview
+                } else {
+                    &mut self.crt_scratch_pause
+                };
+                if look == "oracle" {
+                    composite_res = res;
+                    is_rgb = false;
+                    if already_current {
+                        // Re-render of the same frame (e.g. UI tweak): reuse the
+                        // beam state instead of depositing the frame twice.
+                        out.clear();
+                        out.resize((res * res) as usize, 0);
+                        sim.beam.tonemap_into(out);
+                    } else {
+                        sim.render_into(&frame, out);
+                    }
+                } else if let Some((preview_look, tables)) = preview_tables.as_ref() {
+                    // Live preview: keep the beam/analog state at the full raster
+                    // and composite only the CRT look at `preview_res` from a
+                    // downsampled energy buffer. Pausing then needs no replay.
+                    if !already_current {
+                        let out = sim.chain.process(&frame);
+                        let dt = frame.n as f64 / sim.fs;
+                        sim.beam.process_gated(&out.xy, out.z.as_deref(), out.n, dt);
+                    }
+                    let energy = sim.beam.energy();
+                    let small = downsample_energy(energy, res as usize, preview_res as usize);
+                    composite_res = preview_res;
+                    is_rgb = true;
+                    preview_look.render_with_into(tables, &small, out, scratch);
+                } else {
+                    composite_res = res;
+                    is_rgb = true;
+                    if already_current {
+                        // Re-render of the same frame (e.g. UI tweak): composite the
+                        // cached beam state with the cached tables.
+                        match pause_tables.as_ref() {
+                            Some((look, tables)) => {
+                                look.render_with_into(tables, sim.beam.energy(), out, scratch)
+                            }
+                            None => {
+                                let look = sim.look.clone().unwrap_or_else(|| CrtLook {
+                                    res,
+                                    ..CrtLook::default()
+                                });
+                                let tables = CrtTables::build(&look);
+                                look.render_with_into(&tables, sim.beam.energy(), out, scratch);
+                            }
+                        }
+                    } else {
+                        sim.render_rgb_into(&frame, out);
+                    }
+                }
+            }
+            let image: &[u8] = &self.rgb_buf;
+            // Energy statistics feed the paused inspector only, so a lean (live
+            // preview) render skips the full-raster sum/peak/lit pass entirely
+            // (issue #29, perf-audit-round2 P3).
+            let stats = if lean {
+                None
+            } else {
+                let energy = sim.beam.energy();
+                let sum = energy.iter().sum::<f64>();
+                let peak = energy.iter().copied().fold(0.0f64, f64::max);
+                let lit = if energy.is_empty() {
+                    0.0
+                } else {
+                    energy.iter().filter(|&&e| e > 1e-6).count() as f64 / energy.len() as f64
+                };
+                Some((sum, peak, lit))
+            };
+            let crt_ms = t_crt.elapsed().as_secs_f64() * 1000.0;
+            let preview = req.preview && is_rgb;
+            let t_enc = Instant::now();
+            let encoded = if is_rgb {
+                if preview {
+                    // Raw RGB8 for live preview: WebKit's image decode path cost
+                    // ~75 ms/frame in software, dwarfing the CRT render.
+                    Ok(image.to_vec())
+                } else {
+                    encode_png_rgb(composite_res, image)
+                }
+            } else {
+                encode_png_gray(res, image)
+            };
+            let encode_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+            let order = plan
+                .order()
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<String>>();
+            let sink = plan.sink().to_string();
+            let nodes = plan.len();
+            (
+                composite_res,
+                is_rgb,
+                preview,
+                stats,
+                crt_ms,
+                encode_ms,
+                encoded,
+                order,
+                sink,
+                nodes,
+            )
+        };
+        let (composite_res, is_rgb, preview, stats, crt_ms, encode_ms, encoded, order, sink, nodes) =
+            composed;
+        let png_bytes = match encoded {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                // Same transactional rule as the replay: the frames of this request are
+                // already in the simulator, so force a reset on the next one.
+                self.sim_key = None;
+                self.last_frame = None;
+                self.last_anim = None;
+                return Err(err);
+            }
+        };
+        let render_ms = eval_ms + crt_ms + encode_ms;
+        self.last_frame = Some(req.frame);
+        // The raster buffer is reused next frame, so the export copy keeps its own
+        // allocation (written, not reallocated: `last_image` only ever grows).
+        self.last_image.clear();
+        self.last_image.extend_from_slice(&self.rgb_buf);
+        self.last_image_is_rgb = is_rgb;
+        self.last_res = composite_res;
+        // The export's identity (issue #72): the frame this raster belongs to, so a PNG job
+        // that reaches the head of the queue after a later frame rendered can be refused
+        // instead of writing a picture the user never saw.
+        self.last_image_frame = Some(req.frame);
+        self.last_preview_downsampled = preview && composite_res < res;
+
+        let debug = if req.debug && !lean {
+            Some(DebugData {
+                n: frame.n,
+                xy: frame.xy.clone(),
+                z: frame.z.clone(),
+                seam_jump: frame.seam_jump(),
+            })
+        } else {
+            None
+        };
+        Ok(FrameOut {
+            bytes: png_bytes,
+            rgb: is_rgb,
+            preview,
+            width: composite_res,
+            height: composite_res,
+            frame_index: req.frame,
+            frame_n: frame.n,
+            stream_fs: req.stream_fs,
+            scope_fps: req.stream_fs / f64::from(frame.n),
+            render_ms,
+            eval_ms,
+            crt_ms,
+            encode_ms,
+            advance_ms,
+            nodes,
+            sink,
+            order,
+            profile: profile_name,
+            look: look.to_string(),
+            sim_resolution: res,
+            xform_params,
+            stats,
+            debug,
+        })
+    }
+
+    /// Advance the simulator through the skipped frames and evaluate the target frame —
+    /// the replay half of [`Engine::render_frame`], separated so an evaluation error is
+    /// handled transactionally by the caller (the tube may hold a partial history).
+    ///
+    /// Returns the target `Frame`, the frames replayed, and the advance/eval timings, ms.
+    #[allow(clippy::too_many_arguments)]
+    fn replay_and_eval(
+        plan: &mut Plan,
+        sim: &mut ScopeSim,
+        req: &RenderRequest,
+        profile: &ScopeProfile,
+        look: &str,
+        res: u32,
+        samples: u32,
+        start: u64,
+    ) -> Result<(Frame, u64, f64, f64), String> {
+        // Issue #46, opt-in only: when a replay is needed anyway, begin it at the
+        // oldest frame whose phosphor trace is still visible instead of frame 0. The
+        // window is never longer than the replay that was already due (`max(start)`)
+        // and never shorter than nothing, so the default path (`fast_seek == false`)
+        // is exactly the full replay.
+        //
+        // #69: `reset` zeroes the tube *and* the history, so the replay it owes is
+        // frames 0..frame — a tail of a zeroed tube is not the same picture. #67: the
+        // window is sized from the sample count the replayed frames actually carry
+        // (`f.n`, which the graph may pin), not from `req.samples`.
+        let seek_start = if req.fast_seek && !req.reset && start < req.frame {
+            let frame_n = Self::replayed_frame_n(plan, req, samples);
+            start.max(
+                req.frame
+                    .saturating_sub(Self::seek_tail_n(req, profile, look, res, frame_n)),
+            )
+        } else {
+            start
+        };
+        let advance_start = Instant::now();
+        // Advance through skipped frames without compositing so seeking and
+        // loop restarts preserve the stateful analog chain + phosphor.
+        for k in seek_start..req.frame {
+            let ctx = FrameCtx::new(k, samples, req.stream_fs);
+            let f = plan
+                .eval_frame(&ctx)
+                .map_err(|e| format!("frame {k}: {e}"))?;
+            if f.n == 0 {
+                return Err(format!("frame {k} holds no samples"));
+            }
+            let out = sim.chain.process(&f);
+            let dt = f.n as f64 / sim.fs;
+            sim.beam.process_gated(&out.xy, out.z.as_deref(), out.n, dt);
+        }
+        let seek_frames = req.frame.saturating_sub(seek_start);
+        let advance_ms = advance_start.elapsed().as_secs_f64() * 1000.0;
+        let t_eval = Instant::now();
+        let ctx = FrameCtx::new(req.frame, samples, req.stream_fs);
+        let frame = plan
+            .eval_frame(&ctx)
+            .map_err(|e| format!("frame {}: {e}", req.frame))?;
+        if frame.n == 0 {
+            return Err(format!("frame {} holds no samples", req.frame));
+        }
+        let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+        Ok((frame, seek_frames, advance_ms, eval_ms))
+    }
+
+    /// The JSON command's render: every frame (preview or not) comes back as
+    /// `png_base64` in [`RenderResponse`], with the energy statistics and the debug
+    /// payload. Used for pause, export and the oracle view; the live RGB preview
+    /// goes through [`Engine::render_raw_preview`] instead (issue #29).
+    pub fn render(&mut self, req: &RenderRequest) -> Result<RenderResponse, String> {
+        let total_start = Instant::now();
+        let out = self.render_frame(req, false)?;
+        let image_bytes = out.bytes.len();
+        let png_base64 = base64::engine::general_purpose::STANDARD.encode(&out.bytes);
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let (energy_sum, energy_peak, lit_fraction) = out.stats.unwrap_or_default();
+        Ok(RenderResponse {
+            png_base64,
+            mime: if out.preview {
+                "image/x-rgb"
+            } else {
+                "image/png"
+            }
+            .to_string(),
+            width: out.width,
+            height: out.height,
+            rgb: out.rgb,
+            frame_index: out.frame_index,
+            frame_n: out.frame_n,
+            stream_fs: out.stream_fs,
+            scope_fps: out.scope_fps,
+            total_ms,
+            render_ms: out.render_ms,
+            eval_ms: out.eval_ms,
+            crt_ms: out.crt_ms,
+            encode_ms: out.encode_ms,
+            advance_ms: out.advance_ms,
+            nodes: out.nodes,
+            sink: out.sink,
+            order: out.order,
+            profile: out.profile,
+            look: out.look,
+            resolution: out.width,
+            image_bytes,
+            preview: out.preview,
+            sim_resolution: out.sim_resolution,
+            xform_params: out.xform_params,
+            energy_sum,
+            energy_peak,
+            lit_fraction,
+            debug: out.debug,
+            warnings: Vec::new(),
+        })
+    }
+
+    /// The binary preview command's render (issue #29): the same frame the JSON
+    /// path produces, but returned as `[u32 LE meta_len][meta JSON][RGB8 bytes]`
+    /// with no base64 and — when `req.preview` — no energy statistics and no debug
+    /// payload. The frontend blits the bytes into a cached `ImageData`; the meta
+    /// header carries the per-frame telemetry the OSD needs.
+    ///
+    /// `preview` is an **RGB8-only** contract (issue #76): `preview: true` promises
+    /// `mime: "image/x-rgb"` and `width * height * 3` bytes, so a preview request for the
+    /// grayscale oracle look — which has no RGB composite — is rejected here instead of being
+    /// answered with a PNG in the same frame slot (a payload type the client cannot see coming
+    /// under a `preview` flag it set). Oracle frames belong on the JSON `render` command, which
+    /// returns `image/png` and says so in `mime`.
+    pub fn render_raw_preview(&mut self, req: &RenderRequest) -> Result<Vec<u8>, String> {
+        if req.preview && req.look == "oracle" {
+            return Err(
+                "render_raw: `preview` returns raw RGB8 and the oracle look has no RGB \
+                 composite — ask for look `scope`, or call the `render` command for the \
+                 grayscale PNG"
+                    .to_string(),
+            );
+        }
+        let total_start = Instant::now();
+        let out = self.render_frame(req, req.preview)?;
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let (energy_sum, energy_peak, lit_fraction) = match out.stats {
+            Some((sum, peak, lit)) => (Some(sum), Some(peak), Some(lit)),
+            None => (None, None, None),
+        };
+        let image_bytes = out.bytes.len();
+        let meta = RawMeta {
+            mime: if out.preview {
+                "image/x-rgb"
+            } else {
+                "image/png"
+            }
+            .to_string(),
+            rgb: out.rgb,
+            preview: out.preview,
+            width: out.width,
+            height: out.height,
+            resolution: out.width,
+            sim_resolution: out.sim_resolution,
+            frame_index: out.frame_index,
+            frame_n: out.frame_n,
+            stream_fs: out.stream_fs,
+            scope_fps: out.scope_fps,
+            total_ms,
+            render_ms: out.render_ms,
+            eval_ms: out.eval_ms,
+            crt_ms: out.crt_ms,
+            encode_ms: out.encode_ms,
+            advance_ms: out.advance_ms,
+            nodes: out.nodes,
+            sink: out.sink,
+            order: out.order,
+            profile: out.profile,
+            look: out.look,
+            image_bytes,
+            xform_params: out.xform_params,
+            energy_sum,
+            energy_peak,
+            lit_fraction,
+            debug: out.debug,
+        };
+        let meta_json = serde_json::to_vec(&meta).map_err(|e| format!("preview meta JSON: {e}"))?;
+        let meta_len = u32::try_from(meta_json.len())
+            .map_err(|_| "preview meta JSON exceeds the 4-byte length header".to_string())?;
+        // Header + meta + frame, one allocation, no base64 and no JSON wrapper
+        // around the pixels (the WebKit profile's `WTF::base64DecodeToString`).
+        let mut payload = Vec::with_capacity(4 + meta_json.len() + out.bytes.len());
+        payload.extend_from_slice(&meta_len.to_le_bytes());
+        payload.extend_from_slice(&meta_json);
+        payload.extend_from_slice(&out.bytes);
+        Ok(payload)
+    }
+
+    /// Write the last rendered raster (or its full-raster re-composite) as a PNG, whatever
+    /// frame the worker holds now.
+    ///
+    /// This job runs at the head of the worker queue, so by the time it executes the engine may
+    /// hold a *later* frame than the one the user saw (a playback or coalesced-edit render
+    /// already queued ahead of the export). Callers that know which frame is on screen should
+    /// use [`Engine::save_last_png_for`], which refuses that mismatch (issue #72).
+    pub fn save_last_png(&mut self, path: &str) -> Result<(), String> {
+        self.save_last_png_for(path, None)
+    }
+
+    /// [`Engine::save_last_png`] pinned to the frame the client saw (issue #72).
+    ///
+    /// `expect_frame` is the frame index the caller believes is on screen — the `frameIndex` of
+    /// the reply that drew it. When it does not match the raster the worker holds, the export is
+    /// refused with an error naming both frames and **nothing is written**, instead of exporting
+    /// a later frame the user never looked at.
+    pub fn save_last_png_for(
+        &mut self,
+        path: &str,
+        expect_frame: Option<u64>,
+    ) -> Result<(), String> {
+        if self.last_image.is_empty() {
+            return Err("no rendered frame to export yet".into());
+        }
+        if let Some(expect) = expect_frame {
+            if self.last_image_frame != Some(expect) {
+                return Err(match self.last_image_frame {
+                    Some(have) => format!(
+                        "the frame on screen changed before the export ran: asked for frame \
+                         {expect}, the worker now holds frame {have} (a newer render reached the \
+                         queue first) — export refused, nothing was written; pause and export again"
+                    ),
+                    None => format!(
+                        "the render worker holds no frame index to export as frame {expect} — \
+                         export refused, nothing was written"
+                    ),
+                });
+            }
+        }
+        let png = if self.last_preview_downsampled {
+            // Re-composite the live preview's current simulator state at the
+            // full raster so export stays full-resolution without a re-advance.
+            // The tables are the same ones the pause composite uses (the full
+            // raster and the look geometry did not change), so a pause-then-save
+            // export rebuilds nothing; a save straight from preview builds the
+            // full-res tables once.
+            //
+            // #72: the frame identity above guarantees this state is the frame the
+            // user saw, so the re-composite cannot disagree with the `last_image` preview
+            // they looked at.
+            let sim = self.sim.as_ref().ok_or("no simulator state to export")?;
+            let look = sim.look.clone().unwrap_or_else(|| CrtLook {
+                res: sim.res,
+                ..CrtLook::default()
+            });
+            let energy = sim.beam.energy();
+            if energy.len() != (look.res as usize) * (look.res as usize) {
+                return Err("simulator energy buffer does not match full raster".into());
+            }
+            let tables =
+                Self::cached_tables(&mut self.tables, &mut self.tables_builds, &look, look.res);
+            let rgb = look.render_with(&tables, energy);
+            encode_png_rgb(look.res, &rgb)?
+        } else if self.last_image_is_rgb {
+            encode_png_rgb(self.last_res, &self.last_image)?
+        } else {
+            encode_png_gray(self.last_res, &self.last_image)?
+        };
+        write_atomic(path, &png)
+    }
+
+    // ------------------------------------------------------------------------
+    // Project workbench (#30). The document lives here, on the render worker,
+    // because `ProjectEngine` owns compiled `Plan`s: `project_open` /
+    // `project_save` hand the UI a plain summary and `project_frame_raw`
+    // renders any beat through the same `ScopeSim` + `CrtTables` as the editor.
+
+    /// Open a `.owb` document (`project_open`), replacing any open project.
+    ///
+    /// Parse errors are `owb_project::parse_project`'s own messages (they name the
+    /// offending cue/oscillation/trigger); the document is only installed once it
+    /// parses, validates and compiles, so a broken file leaves the old one open.
+    pub fn project_open(&mut self, path: &str) -> Result<ProjectDoc, String> {
+        let session = ProjectSession::open(path)?;
+        let doc = project_doc(&session)?;
+        self.project = Some(session);
+        Ok(doc)
+    }
+
+    /// Apply `edits` to the open document, validate, write it, and re-open the file
+    /// (`project_save`), so the reply is exactly what the file now holds — the save
+    /// *is* the round trip.
+    ///
+    /// `to_project_json` validates before any byte is written: an invalid edit (bpm out
+    /// of 20..=300, a trigger naming no cue, a transition longer than its cue, …) is an
+    /// error and the file is untouched.
+    pub fn project_save(&mut self, path: &str, edits: &ProjectEdits) -> Result<ProjectDoc, String> {
+        let mut project = {
+            let session = self.project.as_ref().ok_or("no project open")?;
+            session.project.clone()
+        };
+        if let Some(bpm) = edits.bpm {
+            project.bpm = bpm;
+        }
+        if let Some(looping) = edits.looping {
+            project.looping = looping;
+        }
+        if let Some(lengths) = &edits.cue_length_beats {
+            if lengths.len() != project.cues.len() {
+                return Err(format!(
+                    "cue lengths: {} values for {} cues",
+                    lengths.len(),
+                    project.cues.len()
+                ));
+            }
+            for (cue, length) in project.cues.iter_mut().zip(lengths) {
+                cue.length_beats = *length;
+            }
+        }
+        if let Some(triggers) = &edits.triggers {
+            project.triggers = triggers.clone();
+        }
+        let text = to_project_json(&project)?;
+        write_atomic(path, text.as_bytes())?;
+        let reopened = ProjectSession::open(path)?;
+        let doc = project_doc(&reopened)?;
+        self.project = Some(reopened);
+        Ok(doc)
+    }
+
+    /// The open project, for `project_trigger` (the #31 wiring point).
+    pub fn project(&self) -> Option<&Project> {
+        self.project.as_ref().map(|session| &session.project)
+    }
+
+    /// Render the project frame at `req.beat` (`project_render`) and return the binary
+    /// preview payload: `[u32 LE meta_len][ProjectFrameMeta JSON][RGB8 pixels]` — the
+    /// `render_raw` layout, so the workbench blits it with the editor's parser and
+    /// `ImageData` cache.
+    ///
+    /// Composition is the editor's, not a second one:
+    ///
+    /// 1. `ProjectEngine::frame_at(beat)` gives the `Frame` (cue, transition amount,
+    /// motion and scanner frame index — the same call `owb project render` makes).
+    /// 2. The tube is the **incoming cue's** oscillation look (`OscLook::to_crt_look`),
+    /// i.e. the "look of the cue that owns the beat" rule of `docs/project.md` §5,
+    /// and the profile is the project's render profile (the first cue's oscillation
+    /// profile) unless the request overrides it — `owb project render`'s rule.
+    /// 3. The frame is deposited into the cue's `ScopeSim` (`chain.process` +
+    /// `beam.process_gated`), and the look composites the beam energy with the
+    /// engine's cached `CrtTables` — the editor's preview path, byte for byte.
+    ///
+    /// `req.reset` (or a cue/look/raster change) builds a fresh tube and deposits this
+    /// one frame: that is the single-exposure frame `owb project render --out` writes,
+    /// so a paused/scrubbed beat is pixel-identical to the CLI's render of that beat.
+    /// Playback sends `reset: false`, so the phosphor carries from beat to beat exactly
+    /// as `owb project render --video` does while a cue's look is unchanged.
+    pub fn project_frame_raw(&mut self, req: &ProjectRenderRequest) -> Result<Vec<u8>, String> {
+        let total_start = Instant::now();
+        if !req.beat.is_finite() {
+            return Err(format!("beat must be finite, got {}", req.beat));
+        }
+        let res = req.resolution.clamp(MIN_RES, MAX_RES);
+        let preview_res = req.preview_resolution.unwrap_or(res).clamp(MIN_RES, res);
+        let Engine {
+            project,
+            tables,
+            tables_builds,
+            last_image,
+            last_image_is_rgb,
+            last_res,
+            last_image_frame,
+            last_preview_downsampled,
+            ..
+        } = self;
+        let session = project
+            .as_mut()
+            .ok_or("no project open: open a .owb document first")?;
+
+        // A document whose asset is missing renders nothing at that cue, and before issue
+        // #90 the render path had no way to notice: the frame came back blank, the message
+        // bar still read `opened …`, and the blob looked like art. Refuse instead, with the
+        // node and the (resolved) path, the way the editor's import node reports a bad file.
+        if let Some(err) = &session.import_error {
+            return Err(format!("beat {}: {err}", req.beat));
+        }
+
+        // The cue the beat falls in, and everything the meta reports about it.
+        let pos = session.project.locate(req.beat);
+        let cue_index = pos.cue_index;
+        let cue = session
+            .project
+            .cues
+            .get(cue_index)
+            .ok_or_else(|| format!("project has no cue {cue_index}"))?
+            .clone();
+        let osc_index = session
+            .project
+            .oscillations
+            .iter()
+            .position(|osc| osc.name == cue.oscillation)
+            .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {:?}", cue.oscillation))?;
+        let cue_look: OscLook = session.project.oscillations[osc_index].look;
+        let cue_start = session.project.cue_start_beats(cue_index);
+        let total_beats = session.project.total_beats();
+        let bpm = session.project.bpm;
+        let looping = session.project.looping;
+        let profile_name = match &req.profile {
+            Some(name) => name.clone(),
+            // `owb project render` plays one profile for the whole set: the first cue's.
+            None => session
+                .project
+                .cues
+                .first()
+                .and_then(|first| session.project.oscillation(&first.oscillation))
+                .map(|osc| osc.profile.clone())
+                .ok_or_else(|| {
+                    format!(
+                        "project {:?} has no playable cue (no cues, or a cue naming no oscillation)",
+                        session.project.name
+                    )
+                })?,
+        };
+
+        // 1. The frame, from the project engine (the CLI's oracle for the same beat).
+        let t_eval = Instant::now();
+        let frame = session.engine.frame_at(req.beat)?;
+        let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+
+        // 2. The tube: the cue's look, the project's profile, the request's overrides.
+        let mut profile = ScopeProfile::by_name(&profile_name)
+            .ok_or_else(|| format!("unknown profile {profile_name:?}"))?;
+        profile.res = res;
+        let mut look = cue_look.to_crt_look();
+        look.res = res;
+        if let Some(v) = req.exposure.filter(|v| v.is_finite()) {
+            look.exposure = v.clamp(0.1, 12.0);
+        }
+        if let Some(v) = req.bloom.filter(|v| v.is_finite()) {
+            look.bloom = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = req.halo.filter(|v| v.is_finite()) {
+            look.halo = v.clamp(0.0, 0.5);
+        }
+        if let Some(v) = req.persistence.filter(|v| v.is_finite()) {
+            look.slow_frac = v.clamp(0.0, 0.5);
+        }
+        let key = ProjectTubeKey {
+            profile: profile_name.clone(),
+            osc: osc_index,
+            res,
+            fs_bits: profile.fs.to_bits(),
+            slow_frac_bits: look.slow_frac.to_bits(),
+            slow_tau_bits: look.slow_tau_ms.to_bits(),
+        };
+        let fresh = req.reset || session.sim.is_none() || session.key.as_ref() != Some(&key);
+        if fresh {
+            session.sim = Some(ScopeSim::with_look(&profile, look.clone()));
+            session.key = Some(key);
+            session.deposited_beat = None;
+        }
+        // 3. Deposit the beat's frame (once: re-rendering the same beat composites the
+        // cached energy instead of exposing the frame twice, like the editor's pause).
+        let reexpose = session.deposited_beat != Some(req.beat);
+        {
+            let sim = session.sim.as_mut().ok_or("no project tube")?;
+            if reexpose {
+                let out = sim.chain.process(&frame);
+                let dt = frame.n as f64 / sim.fs;
+                sim.beam.process_gated(&out.xy, out.z.as_deref(), out.n, dt);
+            }
+        }
+        // 4. Composite through the engine's CRT tables (one cache, both screens).
+        let t_crt = Instant::now();
+        let (image, composite_res) = {
+            let sim = session.sim.as_ref().ok_or("no project tube")?;
+            let energy = sim.beam.energy();
+            if preview_res < res {
+                let small = downsample_energy(energy, res as usize, preview_res as usize);
+                let mut small_look = look;
+                small_look.res = preview_res;
+                let tables = Self::cached_tables(tables, tables_builds, &small_look, preview_res);
+                (small_look.render_with(&tables, &small), preview_res)
+            } else {
+                let tables = Self::cached_tables(tables, tables_builds, &look, res);
+                (look.render_with(&tables, energy), res)
+            }
+        };
+        let crt_ms = t_crt.elapsed().as_secs_f64() * 1000.0;
+        session.deposited_beat = Some(req.beat);
+
+        // Remember the project frame in the export slots `save_rendered_png` reads: on the
+        // Show surface the export must write the frame the user is looking at, not the
+        // Rack's last frame. The recorded index is the scanner's own index for this beat
+        // (the same number `ProjectFrameMeta::frame_index` carries), and
+        // `last_preview_downsampled` stays false — this raster is self-contained, the
+        // editor's simulator is not its tube.
+        last_image.clear();
+        last_image.extend_from_slice(&image);
+        *last_image_is_rgb = true;
+        *last_res = composite_res;
+        *last_image_frame = Some(frame.index);
+        *last_preview_downsampled = false;
+
+        let meta = ProjectFrameMeta {
+            mime: "image/x-rgb".to_string(),
+            rgb: true,
+            preview: preview_res < res,
+            width: composite_res,
+            height: composite_res,
+            resolution: composite_res,
+            sim_resolution: res,
+            image_bytes: image.len(),
+            total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+            eval_ms,
+            crt_ms,
+            frame_index: frame.index,
+            frame_n: frame.n,
+            stream_fs: profile.fs,
+            profile: profile_name,
+            look: "scope".to_string(),
+            beat: req.beat,
+            total_beats,
+            bpm,
+            looping,
+            cue_index,
+            cue_oscillation: cue.oscillation,
+            cue_start_beat: cue_start,
+            cue_length_beats: cue.length_beats,
+            beat_in_cue: pos.beat_in_cue,
+            transition_kind: transition_kind_name(cue.transition.kind).to_string(),
+            transition_beats: cue.transition.span_beats(),
+            transition_ease: ease_name(cue.transition.ease).to_string(),
+            transition_progress: pos.transition_progress,
+            transition_amount: pos.amount(cue.transition.ease),
+            outgoing_cue: pos.outgoing,
+        };
+        let meta_json = serde_json::to_vec(&meta).map_err(|e| format!("project meta JSON: {e}"))?;
+        let meta_len = u32::try_from(meta_json.len())
+            .map_err(|_| "project meta JSON exceeds the 4-byte length header".to_string())?;
+        let mut payload = Vec::with_capacity(4 + meta_json.len() + image.len());
+        payload.extend_from_slice(&meta_len.to_le_bytes());
+        payload.extend_from_slice(&meta_json);
+        payload.extend_from_slice(&image);
+        Ok(payload)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live playback (issue #31): audio-device output, MIDI clock input and the OSC
+// session surface, all with a device-free dry mode.
+//
+// `owb project play` (`crates/owb-cli/src/cmd/live.rs`) is the reference, and the
+// pieces are the same: a beat source (the internal clock at the project's tempo, or
+// an incoming MIDI clock through `MidirSource`) drives `owb_project::Session`, and
+// every frame it produces — `Project::samples_per_frame` samples at 96 kHz, so the
+// usual 1600-sample scan runs at 60 fps — is written to the
+// `owb_audio::cpal_sink::CpalSink` ring that `owb play` feeds (ALSA on Linux,
+// WASAPI on Windows). While the transport has no beat (stopped, or a MIDI clock
+// that has not locked) a silence frame keeps the device fed, exactly as the CLI
+// does.
+//
+// The run lives on its own thread (`owb-live`) — `cpal::Stream` is not `Send`, so
+// the sink is opened and written on that one thread — and publishes a
+// [`LiveStatus`] snapshot after every frame. The UI polls `live_status` and draws
+// the beat the snapshot reports through the existing `project_render` path, so the
+// audio frame and the drawn frame come from the same `Session` beat without the
+// render worker ever waiting on a device.
+//
+// `owb_project::Session`'s OSC surface (`Session::on_osc`, docs/contracts.md Rev 3)
+// is fed by a non-blocking `UdpSocket` bound to loopback:
+//
+// /owb/session/next | prev | hold | resume          (quantised by `quantise`)
+// /owb/session/goto <cue index>
+// /owb/session/transport [0 stop | 1 start | 2 continue; bare = start]
+// /owb/session/tempo <bpm>                          (internal clock only)
+//
+// `dry: true` builds the session, the OSC listener and the clock and drops every
+// frame: the whole glue runs with no audio/MIDI hardware, which is what the
+// `issue_31_*` tests drive. The device and MIDI clock paths themselves need the
+// real hardware (real WASAPI hardware, a DAW sending clock) and are CI-gated.
+
+/// Stream rate of the live frames (the `ideal-dc` preset's rate, as in
+/// `owb project render` and `owb project play`).
+const LIVE_FS: f64 = 96_000.0;
+
+/// Largest wall-clock step one turn may add to the internal clock: a stalled turn
+/// must not jump the beat over a whole section (the `owb project play` rule).
+const LIVE_MAX_CLOCK_STEP: f64 = 0.25;
+
+/// Longest `live_start` waits for the transport thread to open the project, the
+/// inputs and the device before it reports a timeout instead of hanging the UI.
+const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Longest one frame write waits for ring room before the device is declared
+/// wedged (the `owb project play` rule: five seconds of 1 ms turns).
+const LIVE_RING_WAIT: Duration = Duration::from_secs(5);
+
+/// `live_start` options (camelCase from the webview; every field optional).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LiveOptions {
+    /// `"internal"` (default) or `"midi"`.
+    pub clock: Option<String>,
+    /// Internal-clock tempo override, 20..=300 (inert under a MIDI clock).
+    pub bpm: Option<f64>,
+    /// MIDI input port to follow (MIDI clock only); absent = the first port.
+    pub midi_port: Option<String>,
+    /// `"now"` | `"beat"` (default) | `"bar"` — when a jump/hold/resume applies.
+    pub quantise: Option<String>,
+    /// UDP port for the OSC session surface. `0` (default) = off.
+    pub osc_port: u16,
+    /// Render and drop every frame: no device, no MIDI, no hardware at all.
+    pub dry: bool,
+    /// cpal output device id or name; absent = the host's default device.
+    pub device: Option<String>,
+}
+
+/// One output device, as `live_devices` lists it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// The live transport as `live_status` reports it: what is running, on which
+/// inputs, and where the playhead is.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStatus {
+    /// The transport thread is alive (a stopped thread keeps the last snapshot).
+    pub running: bool,
+    pub dry: bool,
+    pub clock: String,
+    pub quantise: String,
+    /// Tempo of the active clock (the project's, `bpm`'s, or the MIDI estimate).
+    pub bpm: f64,
+    /// The opened device (`"name" (id)`), when not dry.
+    pub device: Option<String>,
+    pub midi_port: Option<String>,
+    /// The bound OSC port (`0` = off); the listener is loopback-only.
+    pub osc_port: u16,
+    pub beat: f64,
+    pub cue_index: usize,
+    pub cue_name: String,
+    pub beat_in_cue: f64,
+    pub total_beats: f64,
+    /// The clock is running.
+    pub playing: bool,
+    /// A hold is in force; the beat is frozen.
+    pub held: bool,
+    /// `"playing"` | `"held"` | `"stopped"` (the transport, not the thread).
+    pub state: String,
+    pub frames: u64,
+    /// Frames written as silence (no beat: stopped, or a MIDI clock before lock).
+    pub silent_frames: u64,
+    /// OSC datagrams the session acted on.
+    pub osc_messages: u64,
+    pub last_message: Option<String>,
+    /// Device underruns since the run started (0 in dry mode).
+    pub underruns: u64,
+    /// A run that ended by itself leaves its error here; `None` while healthy.
+    pub error: Option<String>,
+}
+
+impl Default for LiveStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            dry: false,
+            clock: "internal".to_string(),
+            quantise: "beat".to_string(),
+            bpm: 0.0,
+            device: None,
+            midi_port: None,
+            osc_port: 0,
+            beat: 0.0,
+            cue_index: 0,
+            cue_name: String::new(),
+            beat_in_cue: 0.0,
+            total_beats: 0.0,
+            playing: false,
+            held: false,
+            state: "stopped".to_string(),
+            frames: 0,
+            silent_frames: 0,
+            osc_messages: 0,
+            last_message: None,
+            underruns: 0,
+            error: None,
+        }
+    }
+}
+
+/// Where the beat comes from (`clock`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClockKind {
+    Internal,
+    Midi,
+}
+
+impl ClockKind {
+    /// `clock` option; anything but the two names is a refused start.
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "internal" => Ok(Self::Internal),
+            "midi" => Ok(Self::Midi),
+            other => Err(format!(
+                "live: clock needs \"internal\" or \"midi\", got {other:?}"
+            )),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Internal => "internal",
+            Self::Midi => "midi",
+        }
+    }
+
+    /// The session's own clock source.
+    fn source(self) -> ClockSource {
+        match self {
+            Self::Internal => ClockSource::Internal,
+            Self::Midi => ClockSource::Midi,
+        }
+    }
+}
+
+/// `quantise` option: when a jump/hold/resume applies (`Session`'s `Quantise`).
+fn parse_quantise(raw: &str) -> Result<Quantise, String> {
+    match raw {
+        "now" => Ok(Quantise::Now),
+        "beat" => Ok(Quantise::NextBeat),
+        "bar" => Ok(Quantise::NextBar),
+        other => Err(format!(
+            "live: quantise needs \"now\", \"beat\" or \"bar\", got {other:?}"
+        )),
+    }
+}
+
+fn quantise_name(quantise: Quantise) -> &'static str {
+    match quantise {
+        Quantise::Now => "now",
+        Quantise::NextBeat => "beat",
+        Quantise::NextBar => "bar",
+    }
+}
+
+/// A MIDI input drained once per turn. `MidirSource` is the device; `ByteSource`
+/// is the scripted stream the tests feed (`owb_control`'s own byte pump, so the
+/// split-message carry rule is the one a port has).
+trait MidiPump {
+    fn drain_messages(&mut self) -> Vec<MidiMsg>;
+}
+
+impl MidiPump for MidirSource {
+    fn drain_messages(&mut self) -> Vec<MidiMsg> {
+        MidirSource::drain_messages(self)
+    }
+}
+
+#[cfg(test)]
+impl MidiPump for ByteSource {
+    fn drain_messages(&mut self) -> Vec<MidiMsg> {
+        ByteSource::drain_messages(self)
+    }
+}
+
+/// One live run's transport — project session, clock, inputs and counters — with
+/// no device and no thread. `turn` is one frame's worth of work; the live thread
+/// and the tests both drive it, so the tested path is the path that plays.
+struct LiveRunner {
+    session: Session,
+    clock: ClockKind,
+    quantise: Quantise,
+    dry: bool,
+    /// Samples per frame: the engine's own budget for this project.
+    n: u32,
+    /// Frame period in seconds (`n / LIVE_FS`).
+    dt: f64,
+    cue_names: Vec<String>,
+    total_beats: f64,
+    midi: Option<(Box<dyn MidiPump>, String)>,
+    osc: Option<UdpSocket>,
+    osc_port: u16,
+    osc_messages: u64,
+    last_message: Option<String>,
+    frames: u64,
+    silent: u64,
+    /// The last beat/tempo the session reported (kept across a stop, for the panel).
+    last_beat: f64,
+    last_bpm: f64,
+    /// Set by the live thread once the device is open.
+    device: Option<String>,
+    underruns: u64,
+}
+
+impl LiveRunner {
+    /// Read, validate and compile `path`: everything a run needs except the MIDI
+    /// port (opened by `open`), so the tests can script the clock instead.
+    ///
+    /// Pure project work first, so a typo in the options or a broken document is
+    /// refused before any device, port or socket is touched — the order the CLI
+    /// uses (`prepare` runs before `CpalSink::open`).
+    fn prepare(path: &str, options: &LiveOptions) -> Result<Self, String> {
+        let clock = ClockKind::parse(options.clock.as_deref().unwrap_or("internal"))?;
+        let quantise = parse_quantise(options.quantise.as_deref().unwrap_or("beat"))?;
+        if let Some(bpm) = options.bpm {
+            if !(bpm.is_finite() && (20.0..=300.0).contains(&bpm)) {
+                return Err(format!(
+                    "live: bpm must be a tempo between 20 and 300, got {bpm}"
+                ));
+            }
+            if clock == ClockKind::Midi {
+                return Err(
+                    "live: bpm sets the internal clock's tempo; a MIDI clock has \
+                            its own (use clock \"internal\")"
+                        .to_string(),
+                );
+            }
+        }
+        if options.midi_port.as_deref() == Some("") {
+            return Err("live: midiPort must not be empty".to_string());
+        }
+        if options.midi_port.is_some() && clock != ClockKind::Midi {
+            return Err(
+                "live: midiPort names the MIDI input to follow; it needs clock \
+                        \"midi\""
+                    .to_string(),
+            );
+        }
+        if options.dry && clock == ClockKind::Midi {
+            return Err(
+                "live: dry steps the internal clock deterministically; use clock \
+                        \"internal\" (or turn dry off)"
+                    .to_string(),
+            );
+        }
+
+        let text = fs::read_to_string(path).map_err(|err| format!("live: read {path}: {err}"))?;
+        let mut project =
+            parse_project(&text).map_err(|err| format!("live: load {path}: {err}"))?;
+        if let Some(bpm) = options.bpm {
+            project.bpm = bpm;
+            project
+                .validate()
+                .map_err(|err| format!("live: cannot play {path}: {err}"))?;
+        }
+        // Import paths belong to the document, not the process CWD (issue #90): the GUI
+        // may have been launched from anywhere, and a missing asset must fail here
+        // rather than play a blank cue.
+        prepare_project(
+            &mut project,
+            Path::new(path).parent().unwrap_or_else(|| Path::new("")),
+        )
+        .map_err(|err| format!("live: cannot play {path}: {err}"))?;
+
+        let cue_names: Vec<String> = project
+            .cues
+            .iter()
+            .map(|cue| cue.oscillation.clone())
+            .collect();
+        let total_beats = project.total_beats();
+        let project_bpm = project.bpm;
+        let session = Session::new(project, clock.source())
+            .map_err(|err| format!("live: cannot play {path}: {err}"))?;
+        let n = session
+            .project()
+            .samples_per_frame(&Registry::default())
+            .map_err(|err| format!("live: cannot play {path}: {err}"))?;
+
+        Ok(Self {
+            session,
+            clock,
+            quantise,
+            dry: options.dry,
+            n,
+            dt: f64::from(n) / LIVE_FS,
+            cue_names,
+            total_beats,
+            midi: None,
+            osc: None,
+            osc_port: 0,
+            osc_messages: 0,
+            last_message: None,
+            frames: 0,
+            silent: 0,
+            last_beat: 0.0,
+            last_bpm: project_bpm,
+            device: None,
+            underruns: 0,
+        })
+    }
+
+    /// [`LiveRunner::prepare`] plus the MIDI input a `clock: "midi"` run follows.
+    /// A dead port is an error naming the port and listing what the host could hear
+    /// instead, the CLI's rule.
+    fn open(path: &str, options: &LiveOptions) -> Result<Self, String> {
+        let mut runner = Self::prepare(path, options)?;
+        if runner.clock == ClockKind::Midi {
+            match MidirSource::open(options.midi_port.as_deref()) {
+                Ok((source, name)) => {
+                    runner.midi = Some((Box::new(source) as Box<dyn MidiPump>, name));
+                }
+                Err(err) => {
+                    let ports = match MidirSource::ports() {
+                        Ok(names) if names.is_empty() => "(none)".to_string(),
+                        Ok(names) => names.join(", "),
+                        Err(list_err) => format!("(cannot list them: {list_err})"),
+                    };
+                    return Err(format!(
+                        "live: cannot follow the MIDI clock: {err}\n  available MIDI input \
+                         ports: {ports}\n  live_ports lists them; clock \"internal\" plays \
+                         without one"
+                    ));
+                }
+            }
+        }
+        Ok(runner)
+    }
+
+    /// A session with a scripted MIDI stream instead of a port (tests): no hardware.
+    #[cfg(test)]
+    fn scripted(path: &str, bytes: &[u8], chunk: usize) -> Result<Self, String> {
+        let options = LiveOptions {
+            clock: Some("midi".to_string()),
+            dry: false,
+            ..LiveOptions::default()
+        };
+        let mut runner = Self::prepare(path, &options)?;
+        runner.midi = Some((
+            Box::new(ByteSource::chunked(bytes, chunk)) as Box<dyn MidiPump>,
+            "script".to_string(),
+        ));
+        Ok(runner)
+    }
+
+    /// Bind the OSC listener (`port` 0 = an ephemeral one, the tests' choice) and
+    /// return the bound port. Loopback only: a controller on another host would
+    /// need the bind address changed, deliberately not a UI option.
+    fn listen(&mut self, port: u16) -> Result<u16, String> {
+        let socket = UdpSocket::bind(("127.0.0.1", port))
+            .map_err(|err| format!("live: cannot listen for OSC on 127.0.0.1:{port}: {err}"))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|err| format!("live: cannot make the OSC socket non-blocking: {err}"))?;
+        let bound = socket
+            .local_addr()
+            .map_err(|err| format!("live: cannot read the OSC socket address: {err}"))?
+            .port();
+        self.osc = Some(socket);
+        self.osc_port = bound;
+        Ok(bound)
+    }
+
+    /// `Start`: beat 0, playing (the CLI's `transport_start(0.0)`).
+    fn start_transport(&mut self) {
+        self.session.transport_start(0.0);
+    }
+
+    /// Advance the internal clock (a no-op under a MIDI clock).
+    fn advance(&mut self, step: f64) {
+        self.session.advance_internal(step);
+    }
+
+    /// One turn: drain the OSC surface and the MIDI input, then ask the session for
+    /// the frame at `now_secs`. `Ok(None)` means the transport has no beat, and the
+    /// caller writes a silence frame instead of skipping the turn.
+    fn turn(&mut self, now_secs: f64) -> Result<Option<Frame>, String> {
+        self.drain_osc(now_secs);
+        if let Some((source, _)) = self.midi.as_mut() {
+            for msg in source.drain_messages() {
+                self.session.on_midi(&msg, now_secs, self.quantise);
+            }
+        }
+        let frame = self.session.frame_now(now_secs)?;
+        self.frames += 1;
+        if frame.is_none() {
+            self.silent += 1;
+        }
+        Ok(frame)
+    }
+
+    /// Feed every datagram the listener holds to `Session::on_osc` at `now_secs`.
+    ///
+    /// Bounded per turn (a flood must not starve the frame clock); a malformed
+    /// datagram, an unknown address and an argument the verb refuses are all
+    /// counted out by `on_osc` itself and simply not tallied here.
+    fn drain_osc(&mut self, now_secs: f64) {
+        let Some(socket) = self.osc.as_ref() else {
+            return;
+        };
+        let mut buf = [0u8; 2048];
+        for _ in 0..64 {
+            let (len, _from) = match socket.recv_from(&mut buf) {
+                Ok(received) => received,
+                // WouldBlock (nothing queued) and any socket error end the turn.
+                Err(_) => break,
+            };
+            let Some(msg) = osc::decode(&buf[..len]) else {
+                continue;
+            };
+            let address = msg.address.clone();
+            if self.session.on_osc(&msg, now_secs, self.quantise) {
+                self.osc_messages += 1;
+                self.last_message = Some(address);
+            }
+        }
+    }
+
+    /// The snapshot the UI polls, built right after a turn: the playhead from
+    /// `Session::position`, the inputs, and the run's counters. `running` is
+    /// false for the final snapshot.
+    fn snapshot(&mut self, now_secs: f64, running: bool, error: Option<String>) -> LiveStatus {
+        let playing = self.session.is_playing(now_secs);
+        let held = self.session.is_held();
+        let (beat, cue_index, beat_in_cue, bpm, total_beats);
+        match self.session.position(now_secs) {
+            Some(pos) => {
+                beat = pos.beat;
+                cue_index = pos.cue_index;
+                beat_in_cue = pos.beat_in_cue;
+                bpm = pos.bpm;
+                total_beats = pos.total_beats;
+                self.last_beat = beat;
+                self.last_bpm = bpm;
+            }
+            None => {
+                // A stopped transport (or a MIDI clock before lock) has no beat: report
+                // where the playhead stood, so the panel does not blank.
+                beat = self.last_beat;
+                bpm = self.last_bpm;
+                total_beats = self.total_beats;
+                let pos = self.session.project().locate(beat);
+                cue_index = pos.cue_index;
+                beat_in_cue = pos.beat_in_cue;
+            }
+        }
+        let state = if !running {
+            "stopped"
+        } else if held {
+            "held"
+        } else if playing {
+            "playing"
+        } else {
+            "stopped"
+        };
+        LiveStatus {
+            running,
+            dry: self.dry,
+            clock: self.clock.name().to_string(),
+            quantise: quantise_name(self.quantise).to_string(),
+            bpm,
+            device: self.device.clone(),
+            midi_port: self.midi.as_ref().map(|(_, port)| port.clone()),
+            osc_port: self.osc_port,
+            beat,
+            cue_index,
+            cue_name: self.cue_names.get(cue_index).cloned().unwrap_or_default(),
+            beat_in_cue,
+            total_beats,
+            playing,
+            held,
+            state: state.to_string(),
+            frames: self.frames,
+            silent_frames: self.silent,
+            osc_messages: self.osc_messages,
+            last_message: self.last_message.clone(),
+            underruns: self.underruns,
+            error,
+        }
+    }
+}
+
+/// Why one frame write stopped: the transport is shutting down, or the device is
+/// not draining.
+enum PushError {
+    Stopped,
+    Failed(String),
+}
+
+/// Queue one frame on the device, waiting for ring room instead of failing when
+/// the producer runs ahead of the callback (the `owb project play` rule), and
+/// giving up when the run is being stopped or the device has stopped draining.
+fn push_live_frame(sink: &mut CpalSink, frame: &Frame, stop: &AtomicBool) -> Result<(), PushError> {
+    let need = frame.xy.len();
+    let deadline = Instant::now() + LIVE_RING_WAIT;
+    while sink.queued_samples() + need > sink.ring_capacity_samples() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(PushError::Stopped);
+        }
+        if Instant::now() >= deadline {
+            return Err(PushError::Failed(format!(
+                "live: the audio device stopped draining (queued {} of {} samples); \
+                 last error: {:?}",
+                sink.queued_samples(),
+                sink.ring_capacity_samples(),
+                sink.last_error()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    sink.write(frame)
+        .map_err(|err| PushError::Failed(format!("live: cannot write to the device: {err}")))
+}
+
+/// The live thread's shared state: the stop flag and the snapshot the UI polls.
+struct LiveShared {
+    stop: AtomicBool,
+    status: Mutex<LiveStatus>,
+}
+
+fn publish_live_status(shared: &LiveShared, status: LiveStatus) {
+    if let Ok(mut slot) = shared.status.lock() {
+        *slot = status;
+    }
+}
+
+/// Force the shared snapshot to report a stopped run: the belt-and-braces invariant
+/// `LiveHandle::stop` applies after joining the thread, so a thread that died between
+/// publishing `running: true` and its final snapshot cannot leave `live_status` showing
+/// a live transport that no longer exists.
+fn force_live_stopped(shared: &LiveShared) {
+    if let Ok(mut slot) = shared.status.lock() {
+        slot.running = false;
+    }
+}
+
+/// The error a `live_start` whose thread never completed its ready handshake reports
+/// (issue R10): a timeout and a thread that exited before answering are different
+/// failures — a dead thread (a panic in the audio/MIDI backend) must not be shown to
+/// the user as a 15-second timeout that did not take 15 seconds.
+fn live_start_failure(error: &mpsc::RecvTimeoutError, timeout: Duration) -> String {
+    match error {
+        mpsc::RecvTimeoutError::Timeout => format!(
+            "live: the transport did not start within {} s",
+            timeout.as_secs()
+        ),
+        mpsc::RecvTimeoutError::Disconnected => {
+            "live: the transport thread exited before it started (a panic in the audio/MIDI \
+             backend?)"
+                .to_string()
+        }
+    }
+}
+
+/// One live run's thread: open everything (reporting any refusal through `ready`
+/// before the loop starts), then pump frames until stopped.
+fn live_thread(
+    path: String,
+    options: LiveOptions,
+    shared: Arc<LiveShared>,
+    ready: mpsc::Sender<Result<LiveStatus, String>>,
+) {
+    let mut runner = match LiveRunner::open(&path, &options) {
+        Ok(runner) => runner,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    // Inputs next, then the device (the CLI's order: a dead OSC port or MIDI port
+    // never opens the device, and a dead device never starts the transport).
+    if options.osc_port != 0 {
+        if let Err(err) = runner.listen(options.osc_port) {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    }
+    let mut sink = if options.dry {
+        None
+    } else {
+        let mut sink = CpalSink::new();
+        if let Some(device) = &options.device {
+            sink = sink.with_device(device.clone());
+        }
+        if let Err(err) = sink.open(LIVE_FS, 2) {
+            let label = options
+                .device
+                .as_deref()
+                .map(|device| format!("device {device:?}"))
+                .unwrap_or_else(|| "the default output device".to_string());
+            let _ = ready.send(Err(format!(
+                "live: cannot open audio output at {LIVE_FS} Hz stereo on {label}: {err}\n  \
+                 start the transport with dry mode (device-free) or pick an output from \
+                 live_devices"
+            )));
+            return;
+        }
+        runner.device = Some(format!("{:?} ({})", sink.device_name(), sink.device_id()));
+        Some(sink)
+    };
+
+    runner.start_transport();
+    let startup = runner.snapshot(0.0, true, None);
+    publish_live_status(&shared, startup.clone());
+    if ready.send(Ok(startup)).is_err() {
+        // The command that asked for this run timed out (or its receiver was dropped):
+        // do not play on, and publish a final stopped snapshot so `live_status` / `stop`
+        // never report a dead run as running.
+        if let Some(mut sink) = sink {
+            sink.close();
+        }
+        let final_status = runner.snapshot(0.0, false, Some("live: start canceled".to_string()));
+        publish_live_status(&shared, final_status);
+        return;
+    }
+
+    let dt = runner.dt;
+    let dry = runner.dry;
+    let start = Instant::now();
+    let mut last_wall = start;
+    let mut k: u64 = 0;
+    let mut error: Option<String> = None;
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let now = if dry {
+            k as f64 * dt
+        } else {
+            start.elapsed().as_secs_f64()
+        };
+        if !dry && runner.clock == ClockKind::Internal {
+            let tick = Instant::now();
+            let step = tick
+                .saturating_duration_since(last_wall)
+                .as_secs_f64()
+                .min(LIVE_MAX_CLOCK_STEP);
+            last_wall = tick;
+            runner.advance(step);
+        }
+        let frame = match runner.turn(now) {
+            Ok(frame) => frame,
+            Err(err) => {
+                error = Some(format!("live: frame {k}: {err}"));
+                break;
+            }
+        };
+        if let Some(sink) = sink.as_mut() {
+            let silence;
+            let frame = match &frame {
+                Some(frame) => frame,
+                None => {
+                    // No beat (stopped, or a MIDI clock before lock): a silence frame keeps
+                    // the device fed at the frame rate, so a later Start lands on an
+                    // unbroken stream.
+                    silence = Frame::new(0, runner.n);
+                    &silence
+                }
+            };
+            match push_live_frame(sink, frame, &shared.stop) {
+                Ok(()) => {}
+                Err(PushError::Stopped) => break,
+                Err(PushError::Failed(err)) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        runner.underruns = sink
+            .as_ref()
+            .map(|sink| sink.underrun_samples())
+            .unwrap_or(0);
+        publish_live_status(&shared, runner.snapshot(now, true, None));
+        k += 1;
+        if dry {
+            // The deterministic clock: frame k is produced at beat k . dt . bpm / 60.
+            runner.advance(dt);
+        }
+        // Pace to the frame rate. The ring alone paces the CLI, which lets it queue the
+        // first half-second as one repeated beat; pacing here keeps the frame the device
+        // is playing and the frame `live_status` reports the same number.
+        let target = start + Duration::from_secs_f64(k as f64 * dt);
+        let now_i = Instant::now();
+        if target > now_i {
+            std::thread::sleep(target - now_i);
+        }
+    }
+    if let Some(mut sink) = sink {
+        sink.close();
+    }
+    let now = if dry {
+        k as f64 * dt
+    } else {
+        start.elapsed().as_secs_f64()
+    };
+    let final_status = runner.snapshot(now, false, error);
+    publish_live_status(&shared, final_status);
+}
+
+/// The app's one live transport. `live_start` refuses a second run by stopping the
+/// previous one (joining its thread) first; `live_stop` leaves the last snapshot in
+/// place so the panel still shows where the playhead stopped.
+#[derive(Clone, Default)]
+pub struct LiveHandle {
+    slot: Arc<Mutex<LiveSlot>>,
+}
+
+#[derive(Default)]
+struct LiveSlot {
+    shared: Option<Arc<LiveShared>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveHandle {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start a run and return its first snapshot. Blocks until the thread has opened
+    /// the project, the OSC listener, the MIDI port and the device, so a refusal (a
+    /// missing file, a busy port, a dead device, a MIDI clock with no port) comes
+    /// back as this call's error instead of a run that silently plays nothing.
+    fn start(&self, path: String, options: LiveOptions) -> Result<LiveStatus, String> {
+        self.stop();
+        let shared = Arc::new(LiveShared {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(LiveStatus::default()),
+        });
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("owb-live".into())
+            .spawn(move || live_thread(path, options, thread_shared, ready_tx))
+            .map_err(|err| format!("live: cannot spawn the transport thread: {err}"))?;
+        {
+            let mut slot = self
+                .slot
+                .lock()
+                .map_err(|_| "live transport unavailable".to_string())?;
+            slot.shared = Some(Arc::clone(&shared));
+            slot.thread = Some(thread);
+        }
+        match ready_rx.recv_timeout(LIVE_START_TIMEOUT) {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(err)) => {
+                self.stop();
+                Err(err)
+            }
+            Err(kind) => {
+                self.stop();
+                Err(live_start_failure(&kind, LIVE_START_TIMEOUT))
+            }
+        }
+    }
+
+    /// Stop the run (if any), join its thread and return the last snapshot.
+    fn stop(&self) -> LiveStatus {
+        let (shared, thread) = match self.slot.lock() {
+            Ok(mut slot) => (slot.shared.clone(), slot.thread.take()),
+            Err(_) => (None, None),
+        };
+        if let Some(shared) = &shared {
+            shared.stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        if let Some(shared) = &shared {
+            // After the join no thread can publish again: a snapshot still claiming
+            // `running: true` (the ready handshake failed before the final publish, or the
+            // thread panicked) would keep the UI's LIVE pill lit for the rest of the process.
+            force_live_stopped(shared);
+        }
+        self.status()
+    }
+
+    /// The last snapshot; `running: false` once the thread has ended.
+    fn status(&self) -> LiveStatus {
+        let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
+        match shared {
+            Some(shared) => shared
+                .status
+                .lock()
+                .map(|status| status.clone())
+                .unwrap_or_default(),
+            None => LiveStatus::default(),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Worker thread + Tauri commands
+
+/// Longest a command waits for the render worker before it reports a timeout (issue #73).
+///
+/// The reply used to be an unbounded `recv()`: a job that hangs (a pathological graph, a wedged
+/// import, a deadlocked band barrier) left the `spawn_blocking` thread and the webview's promise
+/// waiting forever — no banner, no retry, no way back except restarting the app. The longest
+/// *legitimate* job is a full replay to the [`MAX_FRAME`] ceiling (10 000 frames, ~2 min 47 s of
+/// timeline) plus its composite: seconds on the dev box, well under a minute on a slow host, so
+/// two minutes keeps the headroom and still bounds a hang.
+///
+/// A timeout is reported, not enforced: the job keeps running on the worker (a Rust thread
+/// cannot be killed safely), and the next command queues behind it.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+
+enum Job {
+    Render(RenderRequest, mpsc::Sender<Result<RenderResponse, String>>),
+    /// Binary preview (issue #29): `[u32 LE meta_len][meta JSON][frame bytes]`.
+    RenderRaw(RenderRequest, mpsc::Sender<Result<Vec<u8>, String>>),
+    /// PNG export (issue #72): `expect_frame` is the frame index the client saw, refused if the
+    /// worker has moved on by the time the job runs.
+    SavePng {
+        path: String,
+        expect_frame: Option<u64>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    /// Project screen (issue #30): open / save a `.owb`, render a beat, fire a trigger.
+    ProjectOpen(String, mpsc::Sender<Result<ProjectDoc, String>>),
+    ProjectSave {
+        path: String,
+        edits: ProjectEdits,
+        reply: mpsc::Sender<Result<ProjectDoc, String>>,
+    },
+    ProjectRender(ProjectRenderRequest, mpsc::Sender<Result<Vec<u8>, String>>),
+    ProjectTrigger {
+        beat: f64,
+        trigger: Trigger,
+        reply: mpsc::Sender<Result<TriggerOutcome, String>>,
+    },
+    /// Parameter IPC: the registry-backed value store lives with the engine, so
+    /// reads and writes round-trip the render worker like every other document operation.
+    GetParams(mpsc::Sender<Result<HashMap<String, f64>, String>>),
+    SetParam {
+        id: String,
+        value: f64,
+        reply: mpsc::Sender<Result<f64, String>>,
+    },
+    /// Reset every parameter to its registry default and the live transform to identity,
+    /// replying with the fresh snapshot (Rack reset).
+    ResetParams(mpsc::Sender<Result<HashMap<String, f64>, String>>),
+    /// Test-only (issue #73): panics or sleeps *inside the job body*, so the worker's panic
+    /// recovery and the reply timeout can be exercised without a GTK/WebKit window.
+    #[cfg(test)]
+    Probe {
+        panic: bool,
+        sleep_ms: u64,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+}
+
+/// The message of a caught panic payload, for the error the UI shows.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
+}
+
+/// Run one job body **catching a panic**, so the worker loop survives it (issue #73).
+///
+/// A panic inside a job used to unwind the worker thread: the in-flight reply channel closed
+/// ("render worker dropped reply"), the next `rx.recv()` returned `Err`, and the thread exited —
+/// so every later command failed with "render worker stopped" and rendering stayed dead for the
+/// rest of the process, with no restart path. A job is arithmetic over the caller's graph; one
+/// bad input must cost one frame, not the session.
+///
+/// The engine's **render caches** are rebuilt after a panic rather than the whole engine
+/// (issue R5): an unwind can leave the cached plan, the simulator's planes or the raster
+/// buffers half-written, so `reset_caches` drops those while keeping the open `.owb`
+/// document and the parameter store — the session survives a bad job and the next request
+/// compiles its own graph and replays from scratch. The panic is still reported through
+/// the job's reply channel, so the UI shows a banner instead of a frame that never arrives.
+fn guarded<T, F>(engine: &mut Engine, what: &str, reply: mpsc::Sender<Result<T, String>>, body: F)
+where
+    F: FnOnce(&mut Engine) -> Result<T, String>,
+{
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(engine))) {
+        Ok(out) => out,
+        Err(payload) => {
+            engine.reset_caches();
+            Err(format!(
+                "{what} panicked in the render worker ({}); the worker recovered and the next \
+                 request re-renders from scratch",
+                panic_message(payload.as_ref())
+            ))
+        }
+    };
+    let _ = reply.send(out);
+}
+
+struct EngineHandle {
+    tx: Mutex<Sender<Job>>,
+}
+
+impl EngineHandle {
+    fn start() -> Self {
+        let (tx, rx) = mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("owb-render".into())
+            .spawn(move || {
+                let mut engine = Engine::new();
+                // The loop outlives every job (issue #73): `guarded` turns a panic into an error
+                // reply, so `recv()` keeps answering until the last sender is dropped.
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        Job::Render(req, reply) => {
+                            guarded(&mut engine, "render", reply, |e| e.render(&req))
+                        }
+                        Job::RenderRaw(req, reply) => {
+                            guarded(&mut engine, "render_raw", reply, |e| {
+                                e.render_raw_preview(&req)
+                            })
+                        }
+                        Job::SavePng {
+                            path,
+                            expect_frame,
+                            reply,
+                        } => guarded(&mut engine, "save_png", reply, |e| {
+                            e.save_last_png_for(&path, expect_frame)
+                        }),
+                        Job::ProjectOpen(path, reply) => {
+                            guarded(&mut engine, "project_open", reply, |e| {
+                                e.project_open(&path)
+                            })
+                        }
+                        Job::ProjectSave { path, edits, reply } => {
+                            guarded(&mut engine, "project_save", reply, |e| {
+                                e.project_save(&path, &edits)
+                            })
+                        }
+                        Job::ProjectRender(req, reply) => {
+                            guarded(&mut engine, "project_render", reply, |e| {
+                                e.project_frame_raw(&req)
+                            })
+                        }
+                        Job::ProjectTrigger {
+                            beat,
+                            trigger,
+                            reply,
+                        } => guarded(&mut engine, "project_trigger", reply, |e| {
+                            match e.project() {
+                                Some(project) => resolve_trigger(project, beat, &trigger),
+                                None => Err("no project open".to_string()),
+                            }
+                        }),
+                        Job::GetParams(reply) => {
+                            guarded(&mut engine, "get_params", reply, |e| Ok(e.params()))
+                        }
+                        Job::SetParam { id, value, reply } => {
+                            guarded(&mut engine, "set_param", reply, |e| e.set_param(&id, value))
+                        }
+                        Job::ResetParams(reply) => {
+                            guarded(&mut engine, "reset_params", reply, |e| Ok(e.reset_params()))
+                        }
+                        #[cfg(test)]
+                        Job::Probe {
+                            panic,
+                            sleep_ms,
+                            reply,
+                        } => guarded(&mut engine, "probe", reply, |_e| {
+                            if panic {
+                                panic!("probe job (issue #73)");
+                            }
+                            std::thread::sleep(Duration::from_millis(sleep_ms));
+                            Ok(())
+                        }),
+                    }
+                }
+            })
+            .expect("spawn render worker");
+        Self { tx: Mutex::new(tx) }
+    }
+
+    fn sender(&self) -> Result<Sender<Job>, String> {
+        self.tx
+            .lock()
+            .map(|s| s.clone())
+            .map_err(|_| "render worker unavailable".to_string())
+    }
+}
+
+/// Send one job and wait for its reply, with a **bounded** wait (issue #73).
+///
+/// The three failure modes are distinct on purpose, because the UI shows the string:
+/// - `"render worker stopped"` — the queue is gone (the worker thread is dead).
+/// - `"render worker did not answer within …"` — the job is still running; the reply channel is
+/// alive but nothing came back inside [`REPLY_TIMEOUT`].
+/// - `"render worker dropped reply"` — the worker dropped the reply sender without answering
+/// (it can no longer happen through a job panic, which `guarded` catches).
+fn roundtrip<T, F>(tx: Sender<Job>, timeout: Duration, make: F) -> Result<Result<T, String>, String>
+where
+    T: Send + 'static,
+    F: FnOnce(mpsc::Sender<Result<T, String>>) -> Job,
+{
+    let (reply_tx, reply_rx) = mpsc::channel();
+    tx.send(make(reply_tx))
+        .map_err(|_| "render worker stopped".to_string())?;
+    match reply_rx.recv_timeout(timeout) {
+        Ok(out) => Ok(out),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+            "render worker did not answer within {} s — the job is still running and the next \
+             command queues behind it",
+            timeout.as_secs_f64()
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("render worker dropped reply".to_string()),
+    }
+}
+
+/// Round-trip one job through the render worker. Generic over the reply type so the
+/// JSON command (`RenderResponse`) and the binary preview command (`Vec<u8>`) share
+/// the queue, the blocking bridge and the error strings.
+async fn on_worker<T, F>(handle: &EngineHandle, make: F) -> Result<Result<T, String>, String>
+where
+    T: Send + 'static,
+    F: FnOnce(mpsc::Sender<Result<T, String>>) -> Job + Send + 'static,
+{
+    let tx = handle.sender()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // The annotation pins `roundtrip`'s reply type to this call's `T`.
+        let queued: Result<Result<T, String>, String> = roundtrip(tx, REPLY_TIMEOUT, make);
+        queued
+    })
+    .await
+    // The join error and the queue/timeout layer collapse here; the job's own reply is `out`.
+    .map_err(|e| format!("render task failed: {e}"))?
+}
+
+#[tauri::command]
+fn boot() -> BootInfo {
+    boot_info()
+}
+
+/// The parameter registry (`docs/live-design.md` §4) in table order: every
+/// `owb-params` spec as JSON — id, label, unit, min/max/default/step, class
+/// (`"signal" | "screen" | "verb"`), `automatable`, and the ordered `discrete` list for
+/// a stepped selector (or `null`). The Rack builds its controls from this one table.
+#[tauri::command]
+fn param_registry() -> Vec<params::ParamView> {
+    params::registry_views()
+}
+
+/// Every registry id with its current resolved value. Values start at the spec
+/// defaults and follow `set_param` and the compiled document's `transform` node; an id
+/// is never absent.
+#[tauri::command]
+async fn get_params(handle: State<'_, EngineHandle>) -> Result<HashMap<String, f64>, String> {
+    on_worker(&handle, Job::GetParams).await?
+}
+
+/// Set one parameter by id: an unknown id is an `Err`; otherwise the value is
+/// clamped by its registry spec, stored, written through to the live document where the
+/// id names a graph parameter (today the `transform` node's `tx/ty/rz/sx/sy`), and the
+/// clamped value is returned.
+#[tauri::command]
+async fn set_param(handle: State<'_, EngineHandle>, id: String, value: f64) -> Result<f64, String> {
+    on_worker(&handle, move |reply| Job::SetParam { id, value, reply }).await?
+}
+
+/// Reset every parameter to its registry default and the live transform to identity
+/// (Rack reset); replies with the fresh parameter snapshot.
+#[tauri::command]
+async fn reset_params(handle: State<'_, EngineHandle>) -> Result<HashMap<String, f64>, String> {
+    on_worker(&handle, Job::ResetParams).await?
+}
+
+/// Build the Rack's single-oscillation graph from the registry values (pure — no
+/// worker round-trip) and return it as graph JSON.
+#[tauri::command]
+fn rack_graph(req: owb_project::rack::RackRequest) -> Result<String, String> {
+    owb_project::rack::rack_graph(&req)?
+        .to_json()
+        .map_err(|e| e.to_string())
+}
+
+/// The app settings from `<app config dir>/settings.json`; defaults when the file is
+/// missing or malformed. `Err` when the config directory cannot be resolved.
+#[tauri::command]
+fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("app config dir: {e}"))?;
+    Ok(settings::load(&dir))
+}
+
+/// Normalize and save the app settings to `<app config dir>/settings.json` atomically.
+/// `Err` when the config directory cannot be resolved or the write fails.
+#[tauri::command]
+fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("app config dir: {e}"))?;
+    crate::settings::save(&dir, &settings)
+}
+
+#[tauri::command]
+async fn render(
+    handle: State<'_, EngineHandle>,
+    req: RenderRequest,
+) -> Result<RenderResponse, String> {
+    match on_worker(&handle, move |tx| Job::Render(req, tx)).await? {
+        Ok(resp) => Ok(resp),
+        Err(err) => Err(err),
+    }
+}
+
+/// Binary live-preview render (issue #29): replies with
+/// `[u32 LE meta_len][meta JSON][frame bytes]` as an `ipc::Response` body, which
+/// Tauri delivers to the webview as an `ArrayBuffer` (content type
+/// `application/octet-stream` → `response.arrayBuffer()` in the IPC protocol),
+/// so the pixels never pass through base64 or a JSON string. Errors go back as the
+/// normal JSON error reply.
+#[tauri::command]
+async fn render_raw(
+    handle: State<'_, EngineHandle>,
+    req: RenderRequest,
+) -> Result<tauri::ipc::Response, String> {
+    let payload = on_worker(&handle, move |tx| Job::RenderRaw(req, tx)).await??;
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+/// Write the raster the worker holds now to `path` as a PNG (issue #29/#72).
+///
+/// `frame` is the frame index the client believes is on screen — the `frameIndex` of the reply
+/// that drew it. When it is given, the export refuses to write a *different* frame: this job runs
+/// at the head of the worker queue, so a playback or coalesced-edit render may already have
+/// moved the engine past the picture the user is looking at (issue #72). Omit it (the argument is
+/// optional, so the existing `invoke('save_rendered_png', { path })` call keeps working) to export
+/// whatever is rendered now.
+#[tauri::command]
+async fn save_rendered_png(
+    handle: State<'_, EngineHandle>,
+    path: String,
+    frame: Option<u64>,
+) -> Result<(), String> {
+    let tx = handle.sender()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let queued: Result<Result<(), String>, String> =
+            roundtrip(tx, REPLY_TIMEOUT, move |reply| Job::SavePng {
+                path,
+                expect_frame: frame,
+                reply,
+            });
+        // Queue/timeout failure → error; otherwise the job's own result (the #72 refusal).
+        queued?
+    })
+    .await
+    .map_err(|e| format!("save task failed: {e}"))?
+}
+
+/// Open a `.owb` document (project screen, #30) and return its cue list, oscillation
+/// summaries and trigger map. The document stays on the render worker.
+#[tauri::command]
+async fn project_open(handle: State<'_, EngineHandle>, path: String) -> Result<ProjectDoc, String> {
+    on_worker(&handle, move |tx| Job::ProjectOpen(path, tx)).await?
+}
+
+/// Apply bpm / loop / cue lengths / trigger-map edits, write the `.owb`, and reply with
+/// the re-opened document (what the file now holds). An invalid edit never writes.
+#[tauri::command]
+async fn project_save(
+    handle: State<'_, EngineHandle>,
+    path: String,
+    edits: ProjectEdits,
+) -> Result<ProjectDoc, String> {
+    on_worker(&handle, move |reply| Job::ProjectSave {
+        path,
+        edits,
+        reply,
+    })
+    .await?
+}
+
+/// Render one beat of the open project through the shared CRT composite. Replies with
+/// the `render_raw` payload layout: `[u32 LE meta_len][ProjectFrameMeta JSON][RGB8]`,
+/// i.e. an `ArrayBuffer` in the webview (octet-stream → `response.arrayBuffer()`).
+#[tauri::command]
+async fn project_render(
+    handle: State<'_, EngineHandle>,
+    req: ProjectRenderRequest,
+) -> Result<tauri::ipc::Response, String> {
+    let payload = on_worker(&handle, move |tx| Job::ProjectRender(req, tx)).await??;
+    Ok(tauri::ipc::Response::new(payload))
+}
+
+/// Fire one trigger row against a beat — the backend hook issue #31's MIDI/OSC listener
+/// will call (see [`resolve_trigger`]). The GUI's trigger table uses it as a "fire"
+/// button, which is also the proof that the map does something before audio exists.
+#[tauri::command]
+async fn project_trigger(
+    handle: State<'_, EngineHandle>,
+    beat: f64,
+    trigger: Trigger,
+) -> Result<TriggerOutcome, String> {
+    on_worker(&handle, move |reply| Job::ProjectTrigger {
+        beat,
+        trigger,
+        reply,
+    })
+    .await?
+}
+
+/// Start live playback of `path` (the open `.owb`) through `owb-audio`'s cpal sink,
+/// with the internal clock or a MIDI clock, and the OSC session listener when
+/// `oscPort` is not 0. Returns the first [`LiveStatus`]; a refusal (bad options, a
+/// broken document, a busy OSC port, a dead MIDI port or no audio device) is this
+/// call's `Err`, naming the input and — for a device — the dry alternative.
+///
+/// The run is on its own thread: this waits only for the inputs and the device to
+/// open (`LIVE_START_TIMEOUT` at worst), never for playback.
+#[tauri::command]
+async fn live_start(
+    handle: State<'_, LiveHandle>,
+    path: String,
+    options: LiveOptions,
+) -> Result<LiveStatus, String> {
+    let handle = handle.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || handle.start(path, options))
+        .await
+        .map_err(|err| format!("live start task failed: {err}"))?
+}
+
+/// Stop live playback (joining the transport thread) and return the last snapshot.
+#[tauri::command]
+async fn live_stop(handle: State<'_, LiveHandle>) -> Result<LiveStatus, String> {
+    let handle = handle.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(handle.stop()))
+        .await
+        .map_err(|err| format!("live stop task failed: {err}"))?
+}
+
+/// The live transport's last snapshot — `running`, the playhead (`beat`,
+/// `cueIndex`, `cueName`), the session state and the run's counters. The UI polls
+/// this and draws the reported beat through `project_render`.
+#[tauri::command]
+fn live_status(handle: State<'_, LiveHandle>) -> LiveStatus {
+    handle.status()
+}
+
+/// The host's MIDI input ports (for the MIDI-clock selector). `Err` when the MIDI
+/// subsystem itself is unavailable; an empty `Ok` means "no ports connected".
+#[tauri::command]
+fn live_ports() -> Result<Vec<String>, String> {
+    MidirSource::ports()
+}
+
+/// The host's audio output devices (for the device selector; `id` is what
+/// `LiveOptions::device` wants). `Err` when the host reports none or cannot list
+/// them — dry mode works regardless.
+#[tauri::command]
+fn live_devices() -> Result<Vec<LiveDevice>, String> {
+    output_devices().map(|devices| {
+        devices
+            .into_iter()
+            .map(|device| LiveDevice {
+                id: device.id,
+                name: device.name,
+                is_default: device.is_default,
+            })
+            .collect()
+    })
+}
+
+#[tauri::command]
+fn profile_note(line: String) {
+    if let Ok(path) = std::env::var("OWB_GUI_PROFILE_LOG") {
+        if !path.is_empty() {
+            use std::io::Write;
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{line}");
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn load_project(path: String) -> Result<String, String> {
+    fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))
+}
+
+#[tauri::command]
+fn save_project(path: String, graph: String) -> Result<(), String> {
+    // Validate before writing: a project that can't compile — or whose import nodes
+    // cannot read their files — must not overwrite a good file.
+    let parsed = Graph::from_json(&graph).map_err(|e| format!("Project JSON: {e}"))?;
+    let registry = catalog_registry();
+    let _ = parsed
+        .compile(&registry)
+        .map_err(|e| format!("Graph compile: {e}"))?;
+    check_graph_imports(&parsed)?;
+    let pretty = parsed
+        .to_json_pretty()
+        .map_err(|e| format!("serialize project: {e}"))?;
+    write_atomic(&path, format!("{pretty}\n").as_bytes())
+}
+
+/// The dialog filter for a `pick_file` kind — `(label, extensions)` in filter order.
+///
+/// Split by what the caller can read: `graph` is the Rack's top-bar Open (graph JSON
+/// only — a `.owb` project document is not a graph and belongs to the Show), `project`
+/// is the Show's open (`.owb` first), `source` is the import source picker. An unknown
+/// kind opens an unfiltered dialog.
+fn pick_file_filter(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
+    match kind {
+        "graph" => Some(("Graph JSON", &["json", "owbproj"])),
+        "project" => Some(("OWB project", &["owb", "owbproj"])),
+        "source" => Some((
+            "Scope source",
+            &[
+                "svg", "dxf", "gcode", "nc", "stl", "obj", "glb", "png", "jpg", "jpeg", "csv",
+            ],
+        )),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+async fn pick_file(app: tauri::AppHandle, kind: String) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file();
+    if let Some((label, extensions)) = pick_file_filter(&kind) {
+        dialog = dialog.add_filter(label, extensions);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_pick_file())
+        .await
+        .map_err(|e| format!("dialog failed: {e}"))?;
+    Ok(picked
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.display().to_string()))
+}
+
+/// Append `.{extension}` to a save path whose file name carries no extension: GTK's save
+/// chooser returns the name as typed (`frame`), while the dialog only *suggests* the
+/// filter's suffix, so the file would be written with no extension. A path that already
+/// names an extension (Windows' common dialog appends it, or the user typed one) is
+/// left alone, and an empty `extension` changes nothing.
+fn ensure_extension(path: &str, extension: &str) -> String {
+    let ext = extension.trim_start_matches('.');
+    if path.is_empty() || ext.is_empty() {
+        return path.to_string();
+    }
+    match Path::new(path).extension() {
+        Some(found) if !found.is_empty() => path.to_string(),
+        _ => format!("{path}.{ext}"),
+    }
+}
+
+#[tauri::command]
+async fn pick_save_path(
+    app: tauri::AppHandle,
+    default_name: String,
+    extension: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut dialog = app.dialog().file();
+    dialog = dialog.set_file_name(default_name);
+    if !extension.is_empty() {
+        dialog = dialog.add_filter(format!("{extension} file"), &[extension.as_str()]);
+    }
+    let picked = tauri::async_runtime::spawn_blocking(move || dialog.blocking_save_file())
+        .await
+        .map_err(|e| format!("dialog failed: {e}"))?;
+    Ok(picked
+        .and_then(|p| p.into_path().ok())
+        .map(|p| ensure_extension(&p.display().to_string(), &extension)))
+}
+
+/// Small helper so the UI can flag unused-looking modules? Kept for tests.
+#[allow(dead_code)]
+fn module_map() -> HashMap<String, ModuleInfo> {
+    boot_info()
+        .modules
+        .into_iter()
+        .map(|m| (m.kind.clone(), m))
+        .collect()
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(EngineHandle::start())
+        .manage(LiveHandle::new())
+        .invoke_handler(tauri::generate_handler![
+            boot,
+            render,
+            render_raw,
+            save_rendered_png,
+            load_project,
+            save_project,
+            project_open,
+            project_save,
+            project_render,
+            project_trigger,
+            live_start,
+            live_stop,
+            live_status,
+            live_ports,
+            live_devices,
+            pick_file,
+            pick_save_path,
+            profile_note,
+            param_registry,
+            get_params,
+            set_param,
+            reset_params,
+            rack_graph,
+            get_settings,
+            save_settings
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Oscilloscope Workbench");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use owb_graph::Node;
+    use owb_project::{CueRef, ParamAction, TriggerOn};
+
+    fn test_graph(source_kind: &str, source_text: &str) -> String {
+        test_graph_n(source_kind, source_text, 400.0)
+    }
+
+    /// [`test_graph`] with an explicit scanner sample count (the GUI runs 1600 samples per
+    /// frame, i.e. 60 fps at 96 kHz).
+    fn test_graph_n(source_kind: &str, source_text: &str, samples: f64) -> String {
+        let mut g = Graph::new();
+        let src = g.add_node(Node::new("source", source_kind).with_text(source_text));
+        let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        let xf =
+            g.add_node(Node::new("xform", "transform").with_params(vec![0.0, 0.0, 0.0, 1.0, 1.0]));
+        let scan =
+            g.add_node(Node::new("scan", "scan").with_params(vec![samples, 0.0, 0.0, 0.0, 2.0]));
+        g.connect((src, 0), (fit, 0));
+        g.connect((fit, 0), (xf, 0));
+        g.connect((xf, 0), (scan, 0));
+        g.to_json().unwrap()
+    }
+
+    fn req(graph: String) -> RenderRequest {
+        RenderRequest {
+            graph,
+            frame: 0,
+            profile: "ideal-dc".into(),
+            resolution: 128,
+            look: "scope".into(),
+            stream_fs: 96_000.0,
+            samples: 400,
+            exposure: None,
+            bloom: None,
+            halo: None,
+            persistence: None,
+            animate: "off".into(),
+            loop_frames: 120,
+            reset: false,
+            debug: true,
+            preview: false,
+            preview_resolution: None,
+            fast_seek: false,
+            seed_params: true,
+        }
+    }
+
+    #[test]
+    fn renders_scope_png_and_debug_trace() {
+        let mut e = Engine::new();
+        let r = e.render(&req(test_graph("text", "HI"))).unwrap();
+        assert_eq!(r.width, 128);
+        assert_eq!(r.height, 128);
+        assert!(r.rgb);
+        assert_eq!(r.frame_n, 400);
+        assert_eq!(r.order[0], "source");
+        assert_eq!(r.sink, "scan");
+        assert!(r.debug.is_some());
+        let dbg = r.debug.as_ref().unwrap();
+        assert_eq!(dbg.xy.len(), 800);
+        assert!(dbg.seam_jump.is_finite());
+        let png = base64::engine::general_purpose::STANDARD
+            .decode(&r.png_base64)
+            .unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(r.energy_sum > 0.0);
+        assert_eq!(r.scope_fps, 240.0);
+    }
+
+    #[test]
+    fn oracle_look_is_gray_and_same_geometry() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.look = "oracle".into();
+        let r = e.render(&q).unwrap();
+        assert!(!r.rgb);
+        assert_eq!(r.look, "oracle");
+        assert_eq!(r.frame_n, 400);
+    }
+
+    #[test]
+    fn missing_import_surfaces_error() {
+        let mut e = Engine::new();
+        let graph = test_graph("import-svg", "/nonexistent/nope.svg");
+        let err = e.render(&req(graph)).unwrap_err();
+        assert!(err.contains("Import node"), "unexpected error: {err}");
+        assert!(err.contains("nope.svg"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn sway_animation_moves_transform_and_off_restores_it() {
+        let mut e = Engine::new();
+        let graph = test_graph("text", "HI");
+        e.ensure_plan(&graph, true).unwrap();
+        let mut q = req(graph.clone());
+        q.animate = "sway".into();
+        q.frame = 30; // quarter of a 120-frame loop -> sin(pi/2) = 1
+        let r1 = e.render(&q).unwrap();
+        assert!((r1.xform_params[2] - 9.0).abs() < 1e-6);
+        q.frame = 0;
+        q.animate = "off".into();
+        let r0 = e.render(&q).unwrap();
+        assert_eq!(
+            r0.xform_params,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn skipped_frames_match_sequential_render() {
+        let graph = test_graph("text", "HI");
+        let mut seq = Engine::new();
+        let mut last = None;
+        for k in 0..4u64 {
+            let mut q = req(graph.clone());
+            q.frame = k;
+            last = Some(seq.render(&q).unwrap());
+        }
+        let sequential = last.unwrap();
+
+        let mut seek = Engine::new();
+        let mut q = req(graph);
+        q.frame = 3;
+        let direct = seek.render(&q).unwrap();
+        assert_eq!(direct.png_base64, sequential.png_base64);
+        assert_eq!(direct.debug.unwrap().xy, sequential.debug.unwrap().xy);
+    }
+
+    #[test]
+    fn reflect_module_flips_y_only() {
+        let mut b = owb_core::geo::GeoBuilder::new();
+        b.stroke(vec![[0.25, 0.5, 0.75]], 1.0, 3);
+        let geo = b.build();
+        let mut m = ReflectModule;
+        let out = m.eval(&FrameCtx::new(0, 16, 96000.0), &[Value::Geo(geo)], &[]);
+        let got = out[0].as_geo().unwrap();
+        assert_eq!(got.strokes[0].pts, vec![[0.25, -0.5, 0.75]]);
+        assert_eq!(got.strokes[0].group, 3);
+    }
+
+    #[test]
+    fn preview_then_paused_matches_direct_full_render() {
+        let graph = test_graph("text", "HI");
+        let mut preview = Engine::new();
+        let mut q = req(graph.clone());
+        q.resolution = 192;
+        q.preview = true;
+        q.preview_resolution = Some(96);
+        q.frame = 0;
+        let _ = preview.render(&q).unwrap();
+        q.frame = 1;
+        let _ = preview.render(&q).unwrap();
+        // pause on frame 1 at full raster; must not need re-advancing
+        q.preview = false;
+        q.preview_resolution = None;
+        let paused = preview.render(&q).unwrap();
+        assert_eq!(paused.width, 192);
+        assert_eq!(paused.mime, "image/png");
+        assert!(
+            paused.advance_ms < 1.0,
+            "pause replayed frames: {} ms",
+            paused.advance_ms
+        );
+        let mut direct = Engine::new();
+        for k in 0..=1u64 {
+            q.frame = k;
+            q.preview = k == 0;
+            q.preview_resolution = if k == 0 { Some(96) } else { None };
+            let _ = direct.render(&q).unwrap();
+        }
+        let fresh = direct.render(&q).unwrap();
+        assert_eq!(fresh.png_base64, paused.png_base64);
+    }
+
+    /// #28: a steady look/raster builds the preview tables once, not once per frame.
+    #[test]
+    fn issue_28_preview_tables_built_once() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.resolution = 256;
+        q.preview = true;
+        q.preview_resolution = Some(128);
+        for k in 0..6u64 {
+            q.frame = k;
+            let r = e.render(&q).unwrap();
+            assert_eq!(r.width, 128);
+            assert_eq!(
+                e.tables_builds(),
+                1,
+                "preview frame {k} rebuilt the tables (first frame builds them once)"
+            );
+        }
+        assert_eq!(e.tables_builds(), 1);
+    }
+
+    /// #28: pausing after preview frames builds the full-raster tables once (the
+    /// 128² preview tables cannot serve a 512² pause) and the pause re-render reuses
+    /// them.
+    #[test]
+    fn issue_28_pause_after_preview_builds_once() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.resolution = 512;
+        q.preview = true;
+        q.preview_resolution = Some(128);
+        for k in 0..3u64 {
+            q.frame = k;
+            let _ = e.render(&q).unwrap();
+        }
+        assert_eq!(
+            e.tables_builds(),
+            1,
+            "preview frames share one preview build"
+        );
+        // Pause on the last previewed frame: one full-res composite, one new build.
+        q.preview = false;
+        q.preview_resolution = None;
+        let paused = e.render(&q).unwrap();
+        assert_eq!(paused.width, 512);
+        assert_eq!(paused.mime, "image/png");
+        assert!(
+            paused.advance_ms < 1.0,
+            "pause replayed frames: {} ms",
+            paused.advance_ms
+        );
+        assert_eq!(e.tables_builds(), 2, "the 512² pause needs its own tables");
+        // A second pause render of the same frame (UI tweak) reuses them.
+        let again = e.render(&q).unwrap();
+        assert_eq!(again.png_base64, paused.png_base64);
+        assert_eq!(
+            e.tables_builds(),
+            2,
+            "the pause re-render rebuilt the tables"
+        );
+    }
+
+    /// #28: tables are keyed on the look geometry. A key `CrtTables::matches`
+    /// rejects — curvature here, the preview raster through the request — rebuilds
+    /// once, and the next frame at the same key reuses that build.
+    #[test]
+    fn issue_28_look_change_rebuilds_tables() {
+        let mut e = Engine::new();
+        let flat = CrtLook {
+            res: 64,
+            ..CrtLook::default()
+        };
+        let a = e.tables_for(&flat, 64);
+        let b = e.tables_for(&flat, 64);
+        assert_eq!(e.tables_builds(), 1, "the same look must reuse the slot");
+        assert!(Arc::ptr_eq(&a, &b), "the second request must reuse the Arc");
+        // Curvature drives the barrel-warp gather: new geometry, new tables.
+        let bulged = CrtLook {
+            curvature: 0.15,
+            ..flat.clone()
+        };
+        let c = e.tables_for(&bulged, 64);
+        assert_eq!(e.tables_builds(), 2, "curvature change must rebuild");
+        assert!(!Arc::ptr_eq(&b, &c));
+
+        // …and through the request path: the preview raster is part of the key.
+        let mut q = req(test_graph("text", "HI"));
+        q.resolution = 256;
+        q.preview = true;
+        q.preview_resolution = Some(128);
+        let _ = e.render(&q).unwrap();
+        assert_eq!(e.tables_builds(), 3, "128² preview raster builds once");
+        let _ = e.render(&q).unwrap();
+        assert_eq!(e.tables_builds(), 3, "same preview raster must reuse");
+        q.preview_resolution = Some(192);
+        let _ = e.render(&q).unwrap();
+        assert_eq!(e.tables_builds(), 4, "preview raster change must rebuild");
+        let _ = e.render(&q).unwrap();
+        assert_eq!(e.tables_builds(), 4, "the new 192² tables are reused");
+    }
+
+    /// #45: `exposure`/`bloom`/`halo` are CRT composite parameters, not simulator state.
+    /// Dragging them on a paused frame must not rewind or replay (the Windows baseline spent
+    /// 72.7 ms in `advance` on the exposure step), yet the new values must reach the
+    /// composite; the same values must reproduce the same bytes, and the beam history must
+    /// survive a look round-trip untouched.
+    #[test]
+    fn issue_45_look_only_change_does_not_advance() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        for k in 0..4u64 {
+            q.frame = k;
+            let _ = e.render(&q).unwrap();
+        }
+        // Pause on frame 3 with the default look: the reference composite.
+        let base = e.render(&q).unwrap();
+        assert!(
+            base.advance_ms < 1.0,
+            "pause replayed frames: {} ms",
+            base.advance_ms
+        );
+        let builds = e.tables_builds();
+
+        let mut hot_req = q.clone();
+        hot_req.exposure = Some(6.0);
+        hot_req.bloom = Some(0.5);
+        hot_req.halo = Some(0.12);
+        let hot = e.render(&hot_req).unwrap();
+        assert!(
+            hot.advance_ms < 1.0,
+            "look-only change replayed frames: {} ms",
+            hot.advance_ms
+        );
+        assert_ne!(
+            hot.png_base64, base.png_base64,
+            "exposure/bloom/halo must reach the composite"
+        );
+        assert_eq!(
+            e.tables_builds(),
+            builds,
+            "a look-only change must reuse the cached CRT tables"
+        );
+
+        // Same values again: byte-identical, and it still did not advance.
+        let hot_again = e.render(&hot_req).unwrap();
+        assert!(
+            hot_again.advance_ms < 1.0,
+            "replayed frames: {} ms",
+            hot_again.advance_ms
+        );
+        assert_eq!(hot_again.png_base64, hot.png_base64);
+
+        // Each field alone is look-only too.
+        for tweak in [
+            (
+                "exposure",
+                RenderRequest {
+                    exposure: Some(1.2),
+                    ..q.clone()
+                },
+            ),
+            (
+                "bloom",
+                RenderRequest {
+                    bloom: Some(0.0),
+                    ..q.clone()
+                },
+            ),
+            (
+                "halo",
+                RenderRequest {
+                    halo: Some(0.0),
+                    ..q.clone()
+                },
+            ),
+        ] {
+            let (name, r) = tweak;
+            let out = e.render(&r).unwrap();
+            assert!(out.advance_ms < 1.0, "{name} change replayed frames");
+            assert_ne!(out.png_base64, base.png_base64, "{name} must be applied");
+        }
+
+        // Back to the default look: the beam state was never touched, so the reference
+        // bytes come back (no double deposit, no lost phosphor history).
+        let back = e.render(&q).unwrap();
+        assert!(
+            back.advance_ms < 1.0,
+            "look round-trip replayed frames: {} ms",
+            back.advance_ms
+        );
+        assert_eq!(
+            back.png_base64, base.png_base64,
+            "a look round-trip must not perturb the beam"
+        );
+    }
+
+    /// #45: `persistence` (`slow_frac`) is physics — it feeds `Beam::set_slow_decay` — so
+    /// changing it must still rebuild the simulator and replay frames 0..frame, and the
+    /// result must match a fresh engine rendering that frame with the same persistence.
+    #[test]
+    fn issue_45_persistence_change_still_rewinds() {
+        let graph = test_graph("text", "HI");
+        let mut e = Engine::new();
+        let mut q = req(graph);
+        for k in 0..4u64 {
+            q.frame = k;
+            let _ = e.render(&q).unwrap();
+        }
+        let base = e.render(&q).unwrap();
+
+        let mut slow = q.clone();
+        slow.persistence = Some(0.3);
+        let rewound = e.render(&slow).unwrap();
+        assert!(
+            rewound.advance_ms > 0.0,
+            "a persistence change must replay frames 0..{}, advance was 0 ms",
+            slow.frame
+        );
+        assert_ne!(
+            rewound.png_base64, base.png_base64,
+            "persistence drives the phosphor tail, so the frame must change"
+        );
+
+        // Replay parity: a fresh engine at that persistence renders the same bytes.
+        let mut fresh = Engine::new();
+        let fresh_png = fresh.render(&slow).unwrap();
+        assert_eq!(rewound.png_base64, fresh_png.png_base64);
+
+        // The rewind is one-off: pausing again at the same persistence does not replay.
+        let paused = e.render(&slow).unwrap();
+        assert!(
+            paused.advance_ms < 1.0,
+            "the second pause at the same persistence replayed frames: {} ms",
+            paused.advance_ms
+        );
+        assert_eq!(paused.png_base64, rewound.png_base64);
+    }
+
+    /// #46: a graph edit while paused rewinds the simulator, and the replay must still be
+    /// byte-identical to a fresh engine rendering the edited graph at the same frame — the
+    /// tube is now reset in place instead of being re-allocated, so this is the anchor that
+    /// the reuse (and `ScopeSim::reset_for`) changed no byte.
+    #[test]
+    fn issue_46_graph_edit_replay_stays_byte_identical() {
+        let before = test_graph("text", "HI");
+        let after = test_graph("text", "HI!"); // a real edit: different geometry
+        let mut e = Engine::new();
+        let mut q = req(before);
+        q.resolution = 192;
+        q.preview = true;
+        q.preview_resolution = Some(96);
+        for k in 0..4u64 {
+            q.frame = k;
+            let _ = e.render(&q).unwrap();
+        }
+        // Pause on frame 3 with the first graph: the reference.
+        q.preview = false;
+        q.preview_resolution = None;
+        let base = e.render(&q).unwrap();
+        assert!(
+            base.advance_ms < 1.0,
+            "the pause replayed frames: {} ms",
+            base.advance_ms
+        );
+        let resets = e.sim_resets();
+        let tabs = e.tables_builds();
+
+        // The edit: a new plan, so the tube is reset in place and frames 0..3 replay.
+        q.graph = after.clone();
+        q.fast_seek = false;
+        let edited = e.render(&q).unwrap();
+        assert!(
+            edited.advance_ms.is_finite() && edited.advance_ms > 0.0,
+            "the edit must replay the skipped frames, advance {} ms",
+            edited.advance_ms
+        );
+        assert_eq!(
+            e.seek_frames(),
+            3,
+            "the default path replays every skipped frame (0..3)"
+        );
+        assert_eq!(
+            e.sim_resets(),
+            resets + 1,
+            "the edit must reset the existing simulator, not build a new one"
+        );
+        assert_ne!(
+            edited.png_base64, base.png_base64,
+            "the edit has to reach the frame"
+        );
+        // …and the composite tables are unchanged: the look geometry did not move.
+        assert_eq!(
+            e.tables_builds(),
+            tabs,
+            "a text edit rebuilt the CRT tables"
+        );
+
+        // Parity: a fresh engine rendering the edited graph at frame 3, byte for byte.
+        let mut fresh = Engine::new();
+        let mut fq = q.clone();
+        fq.frame = 3;
+        let fresh_out = fresh.render(&fq).unwrap();
+        assert_eq!(
+            edited.png_base64, fresh_out.png_base64,
+            "the replayed edit drifted from a fresh sequential render"
+        );
+        assert_eq!(edited.debug.unwrap().xy, fresh_out.debug.unwrap().xy);
+
+        // The replay is one-off: pausing again at the same graph does not advance.
+        let again = e.render(&q).unwrap();
+        assert!(
+            again.advance_ms < 1.0,
+            "the second pause replayed frames: {} ms",
+            again.advance_ms
+        );
+        assert_eq!(again.png_base64, edited.png_base64);
+    }
+
+    /// #46, opt-in: `fast_seek` shortens the replay to the phosphor's visible tail, and the
+    /// documented bound is that the resulting frame is a *faint residual* away from the full
+    /// replay — not that it is byte-identical. Two scenes, each comparing the opt-in frame
+    /// against a fresh engine's full replay of the same graph:
+    ///
+    /// - the app's cheap scene (128², static figure, frame 20, 60 fps): ≤ 2 LSB, and the
+    /// replay is 12 frames instead of 20;
+    /// - the GUI's paused scene (512², sway, frame 39, 60 fps): ≤ 6 LSB (measured 4).
+    ///
+    /// The default path is asserted twice over: `fast_seek: false` on the same edit replays
+    /// every frame and is byte-identical to the fresh reference.
+    #[test]
+    fn issue_46_fast_seek_bound() {
+        let old_graph = test_graph_n("text", "HI", 1600.0);
+        let new_graph = test_graph_n("text", "HI!", 1600.0);
+
+        // A request for the scene: raw RGB8 at the full raster (preview without a smaller
+        // preview raster), so the frames can be compared channel by channel.
+        let scene = |res: u32, animate: &str, frame: u64| {
+            let mut q = req(old_graph.clone());
+            q.resolution = res;
+            q.samples = 1600; // 60 fps at 96 kHz, the GUI's frame budget
+            q.frame = frame;
+            q.animate = animate.into();
+            q.exposure = Some(3.6);
+            q.preview = true;
+            q.preview_resolution = None;
+            q
+        };
+        let profile = ScopeProfile::by_name("ideal-dc").unwrap();
+
+        // ---- 128², static, frame 20 ----
+        let q = scene(128, "off", 20);
+        // The reference: a fresh engine replaying 0..19 of the edited graph.
+        let mut editing = q.clone();
+        editing.graph = new_graph.clone();
+        let reference = Engine::new().render(&editing).unwrap();
+        assert_eq!(Engine::seek_tail(&q, &profile, "scope", 128), 12);
+
+        // An engine that played the old graph up to frame 19, then re-renders frame 20 with
+        // the opt-in on: only the last 12 frames replay.
+        let mut fast = Engine::new();
+        let mut qp = q.clone();
+        for k in 0..20u64 {
+            qp.frame = k;
+            let _ = fast.render(&qp).unwrap();
+        }
+        let seeked = fast.render(&editing_with(&editing, true)).unwrap();
+        assert_eq!(
+            fast.seek_frames(),
+            12,
+            "the opt-in window is the last 12 frames of 20"
+        );
+        assert!(seeked.advance_ms.is_finite() && seeked.advance_ms > 0.0);
+        let delta = max_channel_delta(&reference, &seeked);
+        println!("fast_seek 128² static frame 20: max |Δ| = {delta} LSB");
+        assert!(
+            delta <= 2,
+            "the opt-in frame drifted {delta} LSB from the full replay (bound 2)"
+        );
+
+        // The default path: the same edit replays every frame and is byte-identical.
+        let mut slow = Engine::new();
+        for k in 0..20u64 {
+            qp.frame = k;
+            let _ = slow.render(&qp).unwrap();
+        }
+        let default_edit = slow.render(&editing).unwrap();
+        assert_eq!(
+            slow.seek_frames(),
+            20,
+            "the default path replays every skipped frame"
+        );
+        assert_eq!(
+            default_edit.png_base64, reference.png_base64,
+            "the default replay drifted from the fresh reference"
+        );
+
+        // ---- 512², sway, frame 39: the GUI's paused scene ----
+        let q5 = scene(512, "sway", 39);
+        let mut editing5 = q5.clone();
+        editing5.graph = new_graph.clone();
+        let reference5 = Engine::new().render(&editing5).unwrap();
+        let mut fast5 = Engine::new();
+        let mut qp5 = q5.clone();
+        for k in 0..39u64 {
+            qp5.frame = k;
+            let _ = fast5.render(&qp5).unwrap();
+        }
+        let seeked5 = fast5.render(&editing_with(&editing5, true)).unwrap();
+        assert_eq!(fast5.seek_frames(), 12, "the opt-in window at frame 39");
+        let delta5 = max_channel_delta(&reference5, &seeked5);
+        println!("fast_seek 512² sway frame 39: max |Δ| = {delta5} LSB");
+        assert!(
+            delta5 <= 6,
+            "the opt-in frame drifted {delta5} LSB from the full replay (bound 6, \
+             measured 4)"
+        );
+    }
+
+    /// `req` with the opt-in switch set (the frontend's live-edit flag).
+    fn editing_with(req: &RenderRequest, fast_seek: bool) -> RenderRequest {
+        RenderRequest {
+            fast_seek,
+            ..req.clone()
+        }
+    }
+
+    /// Max per-channel difference between two raw-RGB frames (base64 of RGB8, not PNG).
+    fn max_channel_delta(a: &RenderResponse, b: &RenderResponse) -> u8 {
+        let pa = base64::engine::general_purpose::STANDARD
+            .decode(&a.png_base64)
+            .unwrap();
+        let pb = base64::engine::general_purpose::STANDARD
+            .decode(&b.png_base64)
+            .unwrap();
+        assert_eq!(pa.len(), pb.len(), "the two frames are not the same raster");
+        assert_eq!(a.mime, "image/x-rgb", "the scene must render raw RGB8");
+        pa.iter()
+            .zip(&pb)
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// #66: with `scan params[0] == 0` (the convention in every showcase graph) the request's
+    /// sample budget *is* the frame's `n`, so it is simulator state: changing only `samples`
+    /// on the same frame must rebuild the tube and replay, and the reply's pixels, `frameN`
+    /// and debug trace must all belong to the new budget.
+    ///
+    /// Before the fix the budget was not in `SimKey`, so this took the `already_current`
+    /// branch: the composite came from the old `samples = 1600` phosphor while `frameN` and
+    /// the debug trace described the new 400-sample frame.
+    #[test]
+    fn issue_66_samples_change_rerenders_same_frame() {
+        let graph = test_graph_n("text", "HI", 0.0); // scan n from the frame context
+        let mut e = Engine::new();
+        let mut q = req(graph);
+        q.frame = 5;
+        q.samples = 1600;
+        let wide = e.render(&q).unwrap();
+        assert_eq!(wide.frame_n, 1600);
+        assert_eq!(wide.debug.as_ref().unwrap().xy.len(), 3200);
+        assert_eq!(e.seek_frames(), 5);
+
+        // Same frame, budget cut 4x: a replayed history at 400 samples, not a 1600-sample
+        // standing image with a 400-sample frame deposited on top.
+        q.samples = 400;
+        let narrow = e.render(&q).unwrap();
+        assert_eq!(
+            e.seek_frames(),
+            5,
+            "the budget change has to replay frames 0..5 at the new budget"
+        );
+        assert_eq!(narrow.frame_n, 400);
+        assert_eq!(narrow.debug.as_ref().unwrap().xy.len(), 800);
+        assert_ne!(
+            narrow.png_base64, wide.png_base64,
+            "the budget drives the scan, so the pixels must change"
+        );
+
+        // Parity: a fresh engine that never saw the 1600 budget renders the same frame.
+        let fresh = Engine::new().render(&q).unwrap();
+        assert_eq!(
+            narrow.png_base64, fresh.png_base64,
+            "the replayed budget change drifted from a fresh sequential render"
+        );
+        assert_eq!(
+            narrow.debug.unwrap().xy,
+            fresh.debug.unwrap().xy,
+            "frameN/debug and the pixels must agree"
+        );
+    }
+
+    /// #67: the fast-seek window is sized from the sample count the replayed frames really
+    /// carry (`f.n`), not from `req.samples`. A graph pinning `scan n = 400` under a
+    /// `samples = 1600` request replays at `96000/400 = 240 fps`, four times the rate the
+    /// budget implies, so a budget-sized window replays a quarter of the frames the residual
+    /// bound needs.
+    #[test]
+    fn issue_67_fast_seek_window_follows_scan_n() {
+        let old_graph = test_graph_n("text", "HI", 400.0);
+        let new_graph = test_graph_n("text", "HI!", 400.0);
+        let profile = ScopeProfile::by_name("ideal-dc").unwrap();
+
+        let mut q = req(old_graph);
+        q.samples = 1600; // the request's budget, which the graph overrides
+        q.frame = 60;
+        q.preview = true; // raw RGB8 at the full raster, so frames compare channel by channel
+        q.preview_resolution = None;
+
+        let budget_tail = Engine::seek_tail(&q, &profile, "scope", 128);
+        let frame_tail = Engine::seek_tail_n(&q, &profile, "scope", 128, 400.0);
+        println!("fast_seek window: from budget {budget_tail}, from the frame's n {frame_tail}");
+        assert_eq!(budget_tail, 12, "the budget-sized window (the bug)");
+        assert!(
+            frame_tail >= 3 * budget_tail,
+            "the window must follow the frame's n: {frame_tail} vs {budget_tail}"
+        );
+        assert!(
+            frame_tail < MAX_SEEK_TAIL,
+            "the mixed-n window must stay inside the {MAX_SEEK_TAIL}-frame cap"
+        );
+
+        // The reference: a fresh engine's full replay of the edited graph at frame 60.
+        let mut editing = q.clone();
+        editing.graph = new_graph;
+        let reference = Engine::new().render(&editing).unwrap();
+
+        // An engine that played the old graph up to frame 59, then re-renders frame 60 with
+        // the opt-in on.
+        let mut fast = Engine::new();
+        let mut played = q.clone();
+        for k in 0..60u64 {
+            played.frame = k;
+            let _ = fast.render(&played).unwrap();
+        }
+        let seeked = fast.render(&editing_with(&editing, true)).unwrap();
+        assert_eq!(
+            fast.seek_frames(),
+            frame_tail,
+            "the opt-in window must be sized from the replayed frames' n"
+        );
+        let delta = max_channel_delta(&reference, &seeked);
+        println!("fast_seek mixed n (n=400, samples=1600) frame 60: max |Δ| = {delta} LSB");
+        assert!(
+            delta <= 6,
+            "the mixed-n opt-in frame drifted {delta} LSB from the full replay (bound 6)"
+        );
+    }
+
+    /// #68: `frame` is the one request input with no natural small range — reaching it costs
+    /// `0..frame` evaluations on the single render worker. A huge index must be a user-visible
+    /// error, and the engine must stay usable afterwards.
+    #[test]
+    fn issue_68_frame_ceiling_rejected() {
+        let graph = test_graph("text", "HI");
+        let mut e = Engine::new();
+        let mut q = req(graph);
+        q.frame = 2;
+        let _ = e.render(&q).unwrap();
+
+        for frame in [MAX_FRAME + 1, 1_000_000, u64::MAX] {
+            let mut bad = q.clone();
+            bad.frame = frame;
+            let err = e.render(&bad).unwrap_err();
+            assert!(
+                err.contains("ceiling") && err.contains(&MAX_FRAME.to_string()),
+                "frame {frame} must be rejected against the documented ceiling: {err}"
+            );
+        }
+
+        // Rejection does not disturb the tube: the next legal frame renders as if nothing
+        // had been asked. Frame 3 is one past the last rendered frame, so exactly one frame
+        // is still owed — not the rejected index.
+        q.frame = 4;
+        let ok = e.render(&q).unwrap();
+        assert_eq!(ok.frame_index, 4);
+        assert_eq!(e.seek_frames(), 1, "only frame 3 was still owed");
+    }
+
+    /// #69: `reset: true` zeroes the tube, so the replay it owes is frames 0..frame — a
+    /// fast-seek tail of a zeroed tube is a different (nearly empty) picture. `reset` wins
+    /// over `fast_seek`.
+    ///
+    /// The scene runs 1 600 samples at 96 kHz (60 fps), the GUI's frame budget, so the #46
+    /// window is 12 frames — shorter than the 20-frame replay the reset owes.
+    #[test]
+    fn issue_69_reset_with_fast_seek_replays_from_zero() {
+        let graph = test_graph_n("text", "HI", 1600.0);
+        let mut e = Engine::new();
+        let mut q = req(graph);
+        q.samples = 1600;
+        for k in 0..20u64 {
+            q.frame = k;
+            let _ = e.render(&q).unwrap();
+        }
+
+        let mut reset = q.clone();
+        reset.frame = 20;
+        reset.reset = true;
+        reset.fast_seek = true;
+        let fixed = e.render(&reset).unwrap();
+        assert_eq!(
+            e.seek_frames(),
+            20,
+            "reset + fastSeek must replay frames 0..20, not the fast-seek tail"
+        );
+
+        // A fresh engine doing the same reset renders the same frame.
+        let fresh = Engine::new().render(&reset).unwrap();
+        assert_eq!(
+            fixed.png_base64, fresh.png_base64,
+            "the reset replay drifted from a fresh engine"
+        );
+
+        // What the bug produced: the same frame on a zeroed tube replayed only over the
+        // fast-seek window (12 of the 20 frames), i.e. the tail of an empty tube.
+        let mut tail_only = Engine::new();
+        let mut tq = q.clone();
+        tq.frame = 20;
+        tq.fast_seek = true;
+        let broken = tail_only.render(&tq).unwrap();
+        assert_eq!(
+            tail_only.seek_frames(),
+            12,
+            "the #46 tail window, which is what reset must not settle for"
+        );
+        assert!(
+            fixed.energy_sum > broken.energy_sum,
+            "the full replay must carry the phosphor the 12-frame tail of a zeroed tube \
+             dropped ({} vs {})",
+            broken.energy_sum,
+            fixed.energy_sum
+        );
+    }
+
+    /// #70: the beam clamps `persistence` to `0.0..=0.5`, so two out-of-range values that
+    /// build the same tube must share a `SimKey` — otherwise every slider step past the end
+    /// stops replays frames 0..frame for a byte-identical image.
+    #[test]
+    fn issue_70_out_of_range_persistence_shares_key() {
+        let graph = test_graph("text", "HI");
+        let mut e = Engine::new();
+        let mut q = req(graph);
+        q.frame = 4;
+        q.persistence = Some(0.6);
+        let top = e.render(&q).unwrap();
+        assert_eq!(e.seek_frames(), 4, "the first persistence render replays");
+
+        q.persistence = Some(0.7); // clamps to the same 0.5 tail as 0.6
+        let top_again = e.render(&q).unwrap();
+        assert_eq!(
+            e.seek_frames(),
+            0,
+            "0.6 and 0.7 are the same tube: no replay"
+        );
+        assert_eq!(top_again.png_base64, top.png_base64);
+
+        q.persistence = Some(0.0);
+        let none_tail = e.render(&q).unwrap();
+        assert_eq!(e.seek_frames(), 4, "0.0 is a real physics change");
+        q.persistence = Some(-1.0); // clamps to the same 0.0 as the line above
+        let below = e.render(&q).unwrap();
+        assert_eq!(
+            e.seek_frames(),
+            0,
+            "-1.0 and 0.0 are the same tube: no replay"
+        );
+        assert_eq!(below.png_base64, none_tail.png_base64);
+
+        // In-range changes are still physics: they rewind and replay.
+        q.persistence = Some(0.4);
+        let _ = e.render(&q).unwrap();
+        assert_eq!(e.seek_frames(), 4, "an in-range change must still rewind");
+        q.persistence = Some(0.3);
+        let _ = e.render(&q).unwrap();
+        assert_eq!(
+            e.seek_frames(),
+            4,
+            "two different in-range tails must not share a key"
+        );
+    }
+
+    #[test]
+    fn save_last_png_writes_valid_file() {
+        let mut e = Engine::new();
+        let _ = e.render(&req(test_graph("text", "HI"))).unwrap();
+        let path = std::env::temp_dir().join(format!("owb-gui-test-{}.png", std::process::id()));
+        e.save_last_png(path.to_str().unwrap()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"\x89PNG");
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn preview_uses_raw_rgb_and_still_exports_png() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.resolution = 192;
+        q.preview = true;
+        q.preview_resolution = Some(96);
+        let r = e.render(&q).unwrap();
+        assert!(r.preview);
+        assert_eq!(r.mime, "image/x-rgb");
+        assert_eq!(r.width, 96);
+        assert_eq!(r.height, 96);
+        assert_eq!(r.resolution, 96);
+        assert_eq!(r.sim_resolution, 192);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&r.png_base64)
+            .unwrap();
+        assert_eq!(bytes.len(), (96 * 96 * 3) as usize);
+        assert_eq!(r.image_bytes, bytes.len());
+        let path =
+            std::env::temp_dir().join(format!("owb-gui-test-preview-{}.png", std::process::id()));
+        e.save_last_png(path.to_str().unwrap()).unwrap();
+        let png = fs::read(&path).unwrap();
+        assert_eq!(&png[..4], b"\x89PNG");
+        // PNG IHDR width at bytes 16..20 is the full simulator raster.
+        assert_eq!(
+            u32::from_be_bytes([png[16], png[17], png[18], png[19]]),
+            192
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    /// Split a `render_raw` payload into `(meta, frame bytes)` the way the
+    /// frontend does: 4-byte LE length, that many bytes of UTF-8 JSON, then pixels.
+    fn split_raw(payload: &[u8]) -> (serde_json::Value, Vec<u8>) {
+        assert!(payload.len() >= 4, "payload shorter than its header");
+        let meta_len =
+            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        assert!(
+            4 + meta_len <= payload.len(),
+            "meta length {meta_len} runs past the {} byte payload",
+            payload.len()
+        );
+        let meta: serde_json::Value = serde_json::from_slice(&payload[4..4 + meta_len])
+            .expect("meta header must be valid JSON");
+        (meta, payload[4 + meta_len..].to_vec())
+    }
+
+    /// #29: the binary preview payload is `[u32 LE meta_len][meta JSON][RGB8]`, and
+    /// its RGB bytes are byte-identical to what the JSON `render` command carries in
+    /// `png_base64` for the same preview request (the parity anchor).
+    #[test]
+    fn issue_29_render_raw_payload_header_and_bytes() {
+        let graph = test_graph("text", "HI");
+        let mut q = req(graph);
+        q.resolution = 192;
+        q.preview = true;
+        q.preview_resolution = Some(96);
+
+        let mut raw_engine = Engine::new();
+        let payload = raw_engine.render_raw_preview(&q).unwrap();
+        assert!(payload.len() > 4, "payload has no header");
+        let meta_len =
+            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+        assert!(meta_len > 0, "meta header is empty");
+        assert_eq!(
+            4 + meta_len,
+            payload.len() - (96 * 96 * 3) as usize,
+            "4-byte header + meta + RGB8 must account for the whole payload"
+        );
+        let meta: serde_json::Value =
+            serde_json::from_slice(&payload[4..4 + meta_len]).expect("meta must be JSON");
+        assert_eq!(meta["mime"], "image/x-rgb");
+        assert_eq!(meta["rgb"], true);
+        assert_eq!(meta["preview"], true);
+        assert_eq!(meta["width"], 96);
+        assert_eq!(meta["height"], 96);
+        assert_eq!(meta["resolution"], 96);
+        assert_eq!(meta["simResolution"], 192);
+        assert_eq!(meta["frameIndex"], 0);
+        assert_eq!(meta["frameN"], 400);
+        assert_eq!(meta["imageBytes"], (96 * 96 * 3) as u64);
+        // The meta header is small: no pixels, no base64 in it.
+        assert!(
+            meta.get("pngBase64").is_none(),
+            "meta must not carry base64"
+        );
+        assert!(
+            meta_len < 2048,
+            "meta header is {meta_len} bytes — it must stay a header, not a payload"
+        );
+        let raw_pixels = &payload[4 + meta_len..];
+        assert_eq!(raw_pixels.len(), (96 * 96 * 3) as usize);
+
+        // Parity: the JSON path's preview frame, base64-decoded, is the same RGB8.
+        let mut json_engine = Engine::new();
+        let json = json_engine.render(&q).unwrap();
+        assert_eq!(json.mime, "image/x-rgb");
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&json.png_base64)
+            .unwrap();
+        assert_eq!(
+            raw_pixels,
+            &decoded[..],
+            "raw preview bytes drifted from render()"
+        );
+        assert!(
+            meta["totalMs"].as_f64().is_some(),
+            "meta must carry totalMs"
+        );
+    }
+
+    /// #29: a preview request skips the energy statistics and the debug payload in
+    /// the binary meta (they are computed on pause); a non-preview request through
+    /// the same path still carries both, and the JSON command is unchanged.
+    #[test]
+    fn issue_29_preview_skips_stats_and_debug() {
+        let graph = test_graph("text", "HI");
+        let mut q = req(graph);
+        q.resolution = 192;
+        q.preview = true;
+        q.preview_resolution = Some(96);
+
+        let mut e = Engine::new();
+        let payload = e.render_raw_preview(&q).unwrap();
+        let (meta, _pixels) = split_raw(&payload);
+        let null = Some(&serde_json::Value::Null);
+        assert_eq!(
+            meta.get("energyPeak"),
+            null,
+            "preview meta must carry energyPeak = null (skipped, not measured)"
+        );
+        assert_eq!(
+            meta.get("energySum"),
+            null,
+            "preview meta must carry energySum = null"
+        );
+        assert_eq!(
+            meta.get("litFraction"),
+            null,
+            "preview meta must carry litFraction = null"
+        );
+        assert_eq!(
+            meta.get("debug"),
+            null,
+            "preview meta must carry debug = null (no 12.8 KB trace)"
+        );
+
+        // Paused (non-preview) through the same binary path: stats and debug are back.
+        let mut paused_req = q.clone();
+        paused_req.preview = false;
+        paused_req.preview_resolution = None;
+        paused_req.frame = 1;
+        let paused = e.render_raw_preview(&paused_req).unwrap();
+        let (pmeta, pbytes) = split_raw(&paused);
+        assert_eq!(pmeta["mime"], "image/png");
+        assert_eq!(pmeta["preview"], false);
+        assert!(
+            pmeta["energyPeak"].as_f64().unwrap_or(0.0) > 0.0,
+            "a paused raw render must still measure energy"
+        );
+        assert!(pmeta["litFraction"].as_f64().is_some());
+        assert_eq!(
+            pmeta["debug"]["xy"].as_array().map(|a| a.len()),
+            Some(800),
+            "a paused raw render must still carry the debug trace"
+        );
+        assert_eq!(&pbytes[..4], b"\x89PNG");
+
+        // The JSON command keeps its old shape: stats + debug even for a preview
+        // request (the pause/export/oracle path is untouched by #29).
+        let mut j = Engine::new();
+        let r = j.render(&q).unwrap();
+        assert!(r.energy_peak > 0.0);
+        assert!(r.debug.is_some());
+        assert!(r.png_base64.len() > 4);
+    }
+
+    // ---------------------------------------------------------------- issue #30
+
+    /// The showcase project, resolved from the crate (not the workspace root), so the
+    /// CI `windows` job and a local check agree.
+    fn showcase_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data/showcase/showcase.owb")
+    }
+
+    fn project_req(beat: f64) -> ProjectRenderRequest {
+        ProjectRenderRequest {
+            beat,
+            resolution: 128,
+            preview_resolution: None,
+            profile: None,
+            reset: true,
+            exposure: None,
+            bloom: None,
+            halo: None,
+            persistence: None,
+        }
+    }
+
+    /// The reference frame for one beat: what `owb project render --out` builds
+    /// (`cmd/pipeline.rs`: `build_sim(profile, cue_look, fs, res, Scope)` +
+    /// `render_frame` → `sim.render_rgb(frame)`), independently of the GUI's path.
+    ///
+    /// `ProjectEngine::frame_at` is the oracle for the frame; the profile is the first
+    /// cue's oscillation profile (one profile per project render) and the look is the
+    /// beat's incoming cue.
+    fn project_reference(project: &Project, beat: f64, res: u32) -> Vec<u8> {
+        let mut engine = ProjectEngine::new(project).expect("the project compiles");
+        let frame = engine.frame_at(beat).expect("the beat renders");
+        let pos = project.locate(beat);
+        let cue = &project.cues[pos.cue_index];
+        let osc = project
+            .oscillation(&cue.oscillation)
+            .expect("every cue names an embedded oscillation");
+        let profile_name = project
+            .cues
+            .first()
+            .and_then(|first| project.oscillation(&first.oscillation))
+            .expect("a first cue names the project's profile")
+            .profile
+            .clone();
+        let mut profile = ScopeProfile::by_name(&profile_name).expect("the profile exists");
+        profile.res = res;
+        let mut look: CrtLook = osc.look.to_crt_look();
+        look.res = res;
+        let mut sim = ScopeSim::with_look(&profile, look);
+        sim.render_rgb(&frame)
+    }
+
+    /// #30: the showcase opens through the new backend path and all nine cues list with
+    /// their start beats, lengths, transitions and eases (quoted from the document).
+    #[test]
+    fn issue_30_showcase_lists_nine_cues() {
+        let path = showcase_path();
+        assert!(path.is_file(), "missing {}", path.display());
+        let text = fs::read_to_string(&path).expect("the showcase is readable");
+        let mut e = Engine::new();
+        let doc = e
+            .project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+
+        assert_eq!(doc.name, "cold-start-showcase");
+        assert_eq!(doc.bpm, 120.0);
+        assert_eq!(doc.meter, [4, 4]);
+        assert_eq!(doc.clock, "internal");
+        assert!(doc.looping);
+        assert_eq!(doc.resolution, 1600);
+        assert_eq!(doc.preview_resolution, 256);
+        // Every showcase scan node inherits `settings.resolution`.
+        assert_eq!(doc.samples_per_frame, 1600);
+        assert_eq!(doc.total_beats, 68.0);
+        assert_eq!(doc.cues.len(), 9);
+        assert_eq!(doc.oscillations.len(), 9);
+
+        // (oscillation, start beat, length, transition kind, transition beats, ease) —
+        // the cue table of tests/data/showcase/showcase.owb.
+        let want = [
+            ("boot-title", 0.0, 4.0, "cut", 0.0, "linear"),
+            ("badge", 4.0, 8.0, "blend", 2.0, "in_out"),
+            ("blueprint", 12.0, 8.0, "morph", 4.0, "linear"),
+            ("machining", 20.0, 8.0, "blend", 2.0, "in"),
+            ("crystal", 28.0, 8.0, "morph", 2.0, "out"),
+            ("raster-scan", 36.0, 8.0, "cut", 0.0, "linear"),
+            ("waypoints", 44.0, 8.0, "blend", 4.0, "out"),
+            ("morph-lab", 52.0, 8.0, "morph", 4.0, "in_out"),
+            ("hatch-plate", 60.0, 8.0, "blend", 2.0, "linear"),
+        ];
+        for (i, (name, start, length, kind, beats, ease)) in want.iter().enumerate() {
+            let cue = &doc.cues[i];
+            assert_eq!(cue.index, i);
+            assert_eq!(&cue.oscillation, name, "cue {i} oscillation");
+            assert_eq!(cue.start_beat, *start, "cue {i} start beat");
+            assert_eq!(cue.length_beats, *length, "cue {i} length");
+            assert_eq!(cue.end_beat, start + length, "cue {i} end beat");
+            assert_eq!(&cue.transition_kind, kind, "cue {i} transition kind");
+            assert_eq!(
+                cue.transition_beats, *beats,
+                "cue {i} transition window (a cut spans zero)"
+            );
+            assert_eq!(&cue.transition_ease, ease, "cue {i} ease");
+            assert_eq!(cue.profile, doc.oscillations[i].profile, "cue {i} profile");
+        }
+        // The cue starts are the document's own getters.
+        let parsed = parse_project(&text).expect("the document parses");
+        for (i, cue) in doc.cues.iter().enumerate() {
+            assert_eq!(cue.start_beat, parsed.cue_start_beats(i), "cue {i}");
+        }
+
+        // The trigger map, as the file writes it.
+        assert_eq!(doc.triggers.len(), 6);
+        assert_eq!(doc.triggers[0].on, TriggerOn::Note(60));
+        assert_eq!(doc.triggers[0].action, TriggerAction::Next);
+        assert_eq!(doc.triggers[1].on, TriggerOn::Note(59));
+        assert_eq!(doc.triggers[1].action, TriggerAction::Prev);
+        assert_eq!(
+            doc.triggers[2].action,
+            TriggerAction::Goto(CueRef::Index(0)),
+            "cc 21 -> goto cue 0"
+        );
+        assert_eq!(
+            doc.triggers[3].action,
+            TriggerAction::Goto(CueRef::Name("crystal".into())),
+            "cc 22 -> goto the crystal cue by name"
+        );
+        assert_eq!(doc.triggers[4].action, TriggerAction::Hold);
+        assert_eq!(doc.triggers[5].action, TriggerAction::Resume);
+
+        // The oscillation summaries the inspector reads.
+        let boot = &doc.oscillations[0];
+        assert_eq!(boot.name, "boot-title");
+        assert_eq!(boot.profile, "ideal-dc");
+        assert_eq!(boot.motion, "sway");
+        assert_eq!(boot.motion_period_beats, 4.0);
+        assert!(
+            boot.graph_json.contains("\"scan\""),
+            "graph JSON for the inspector"
+        );
+        assert!(boot.nodes >= 3);
+    }
+
+    /// #30: a beat rendered through the GUI's preview path is the frame
+    /// `ProjectEngine::frame_at` gives, composited by the shared CRT path — for a cut, a
+    /// blend window and a morph window.
+    #[test]
+    fn issue_30_project_frame_matches_project_engine() {
+        let path = showcase_path();
+        let text = fs::read_to_string(&path).expect("the showcase is readable");
+        let mut project = parse_project(&text).expect("the document parses");
+        // #90: `project_open` (and `owb project render`) resolves import paths against the
+        // document before compiling; the reference engine must compile the same resolved
+        // project, or the badge cue renders empty here while the GUI renders the badge.
+        resolve_import_paths(&mut project, path.parent().unwrap_or_else(|| Path::new("")));
+        let mut e = Engine::new();
+        e.project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+
+        let res = 128u32;
+        // beat 0.5: cue 0 (boot-title), a cut — no transition window.
+        // beat 5.0: cue 1 (badge) inside its 2-beat blend from beat 4 (amount 0.5).
+        // beat 14.0: cue 2 (blueprint) inside its 4-beat morph from beat 12 (amount 0.5).
+        let beats = [(0.5, 0usize, "cut"), (5.0, 1, "blend"), (14.0, 2, "morph")];
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for (beat, cue_index, kind) in beats {
+            let payload = e
+                .project_frame_raw(&project_req(beat))
+                .expect("the beat renders");
+            let (meta, pixels) = split_raw(&payload);
+            assert_eq!(meta["mime"], "image/x-rgb");
+            assert_eq!(meta["rgb"], true);
+            assert_eq!(meta["preview"], false, "no downsample at 128²");
+            assert_eq!(meta["width"], res);
+            assert_eq!(meta["height"], res);
+            assert_eq!(meta["resolution"], res);
+            assert_eq!(meta["simResolution"], res);
+            assert_eq!(meta["imageBytes"], (res * res * 3) as u64);
+            assert_eq!(meta["frameN"], 1600, "the project's one frame budget");
+            assert_eq!(meta["beat"].as_f64().unwrap(), beat);
+            assert_eq!(meta["cueIndex"], cue_index as u64, "beat {beat} cue");
+            assert_eq!(meta["transitionKind"], kind, "beat {beat} transition kind");
+            assert_eq!(pixels.len(), (res * res * 3) as usize);
+
+            // The parity anchor: the same frame through `ProjectEngine::frame_at` and a
+            // fresh tube (what `owb project render --out` writes), byte for byte.
+            let reference = project_reference(&project, beat, res);
+            assert_eq!(
+                pixels, reference,
+                "beat {beat}: the GUI's frame drifted from ProjectEngine::frame_at"
+            );
+
+            // Deterministic: the same beat, rendered again from a fresh tube, is identical
+            // (a project frame is a pure function of the beat).
+            let again = e
+                .project_frame_raw(&project_req(beat))
+                .expect("the beat re-renders");
+            let (_, again_pixels) = split_raw(&again);
+            assert_eq!(again_pixels, pixels, "beat {beat} rendered twice");
+            seen.push(pixels);
+        }
+        assert_ne!(
+            seen[0], seen[1],
+            "a cut and a blend must not draw the same picture"
+        );
+        assert_ne!(
+            seen[1], seen[2],
+            "a blend and a morph must not draw the same picture"
+        );
+
+        // The transition window reports its progress: beat 14 is half of the 4-beat morph.
+        let payload = e.project_frame_raw(&project_req(14.0)).unwrap();
+        let (meta, _) = split_raw(&payload);
+        assert_eq!(meta["outgoingCue"], 1, "the morph fades cue 1 out");
+        assert!((meta["transitionProgress"].as_f64().unwrap() - 0.5).abs() < 1e-12);
+        assert!((meta["transitionAmount"].as_f64().unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(meta["cueOscillation"], "blueprint");
+        assert_eq!(
+            meta["profile"], "ideal-dc",
+            "one profile per render, the first cue's"
+        );
+    }
+
+    /// #30: bpm + trigger-map (and cue-length) edits survive a save → file → reload round
+    /// trip, and an invalid edit never overwrites the file.
+    #[test]
+    fn issue_30_save_reload_round_trips() {
+        let mut e = Engine::new();
+        e.project_open(showcase_path().to_str().unwrap())
+            .expect("the showcase opens");
+
+        let triggers = vec![
+            Trigger::new(TriggerOn::Note(36), TriggerAction::Next),
+            Trigger::new(TriggerOn::Cc(40), TriggerAction::Goto(CueRef::Index(2))),
+            Trigger::new(
+                TriggerOn::Note(37),
+                TriggerAction::Goto(CueRef::Name("crystal".into())),
+            ),
+            Trigger::new(TriggerOn::Cc(41), TriggerAction::Hold),
+            Trigger::new(TriggerOn::Note(38), TriggerAction::Resume),
+        ];
+        let edits = ProjectEdits {
+            bpm: Some(96.5),
+            looping: Some(false),
+            cue_length_beats: Some(vec![4.0, 8.0, 8.0, 8.0, 8.0, 6.0, 8.0, 8.0, 8.0]),
+            triggers: Some(triggers.clone()),
+        };
+        let path =
+            std::env::temp_dir().join(format!("owb-gui-test-project-{}.owb", std::process::id()));
+        let saved = e
+            .project_save(path.to_str().unwrap(), &edits)
+            .expect("the edits save");
+        assert_eq!(saved.bpm, 96.5);
+        assert!(!saved.looping);
+        assert_eq!(saved.cues[5].length_beats, 6.0, "cue 5 re-timed");
+        assert_eq!(saved.total_beats, 66.0, "68 minus the two beats cue 5 lost");
+        assert_eq!(
+            saved.triggers, triggers,
+            "the trigger map is what was saved"
+        );
+        assert_eq!(saved.path, path.to_str().unwrap());
+
+        // The file is a `.owb` document that round-trips through the public API, and
+        // re-serialising it is stable (no drift on the next save).
+        let text = fs::read_to_string(&path).expect("the saved file is readable");
+        assert!(
+            text.contains("\"format\": \"owb.project/1\""),
+            "the saved file keeps its format tag"
+        );
+        let parsed = parse_project(&text).expect("the saved file parses");
+        assert_eq!(parsed.bpm, 96.5);
+        assert_eq!(parsed.triggers, triggers);
+        assert_eq!(parsed.cues[5].length_beats, 6.0);
+        assert_eq!(
+            to_project_json(&parsed).expect("it serialises again"),
+            text,
+            "a save is idempotent"
+        );
+
+        // A fresh engine reloads the document from disk, field for field.
+        let mut fresh = Engine::new();
+        let reloaded = fresh
+            .project_open(path.to_str().unwrap())
+            .expect("the saved file opens");
+        assert_eq!(reloaded.bpm, saved.bpm);
+        assert_eq!(reloaded.looping, saved.looping);
+        assert_eq!(reloaded.total_beats, saved.total_beats);
+        assert_eq!(reloaded.samples_per_frame, saved.samples_per_frame);
+        assert_eq!(reloaded.triggers, saved.triggers);
+        for (a, b) in reloaded.cues.iter().zip(&saved.cues) {
+            assert_eq!(a.oscillation, b.oscillation);
+            assert_eq!(a.start_beat, b.start_beat);
+            assert_eq!(a.length_beats, b.length_beats);
+            assert_eq!(a.transition_kind, b.transition_kind);
+            assert_eq!(a.transition_beats, b.transition_beats);
+            assert_eq!(a.transition_ease, b.transition_ease);
+        }
+
+        // An edit the document's own validation rejects is refused, and the file keeps
+        // the last good contents (`to_project_json` validates before anything is written).
+        let before = fs::read_to_string(&path).expect("still readable");
+        let bad = ProjectEdits {
+            bpm: Some(400.0),
+            ..Default::default()
+        };
+        let err = fresh
+            .project_save(path.to_str().unwrap(), &bad)
+            .expect_err("bpm 400 is outside 20..=300");
+        assert!(err.contains("bpm"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_to_string(&path).expect("still readable"),
+            before,
+            "a refused edit must not touch the file"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    // ---- one composite scratch per raster (issue #71) --------------------------------------
+
+    /// #71: the preview composite (256²) and the pause composite (512²) shared one
+    /// `CrtScratch`, and `CrtScratch::prepare` only returns early for the *same* raster — so every
+    /// play/pause flip re-sized `lum` + the bloom pair + the /8 trio (~2.3 MB at 512²). One slot
+    /// per raster sizes each once and then leaves both counters alone.
+    #[test]
+    fn issue_71_preview_pause_flip_does_not_resize_the_scratch() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.resolution = 512;
+        q.preview = true;
+        q.preview_resolution = Some(128);
+        for k in 0..3u64 {
+            q.frame = k;
+            assert_eq!(e.render(&q).unwrap().width, 128);
+        }
+        assert_eq!(
+            e.crt_scratch_grows(),
+            (1, 0),
+            "the preview slot must size its planes exactly once"
+        );
+
+        // Pause on the frame the previews left the simulator on: the full-raster composite.
+        q.preview = false;
+        q.preview_resolution = None;
+        q.frame = 2;
+        let paused = e.render(&q).unwrap();
+        assert_eq!(paused.width, 512);
+        assert!(
+            paused.advance_ms < 1.0,
+            "pause replayed frames: {} ms",
+            paused.advance_ms
+        );
+        assert_eq!(
+            e.crt_scratch_grows(),
+            (1, 1),
+            "the pause slot must size its planes exactly once"
+        );
+
+        // Three play/pause flips: each raster's slot already holds its planes.
+        for i in 0..3u64 {
+            q.frame = 3 + i;
+            q.preview = true;
+            q.preview_resolution = Some(128);
+            assert_eq!(e.render(&q).unwrap().width, 128);
+            q.preview = false;
+            q.preview_resolution = None;
+            assert_eq!(e.render(&q).unwrap().width, 512);
+        }
+        assert_eq!(
+            e.crt_scratch_grows(),
+            (1, 1),
+            "a play/pause flip re-sized the composite planes"
+        );
+    }
+
+    // ---- the export carries the frame it exports (issue #72) -------------------------------
+
+    /// #72: `Job::SavePng` ran at the head of the worker queue and exported whatever `last_image`
+    /// / simulator state existed *then*, so a render already queued ahead of it (playback, a
+    /// coalesced edit) exported a later frame than the one on screen. The export now carries the
+    /// frame index the client saw and refuses a mismatch instead of writing it.
+    #[test]
+    fn issue_72_export_refuses_a_later_frame() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.frame = 3;
+        let r = e.render(&q).unwrap();
+        assert_eq!(r.frame_index, 3);
+        let path =
+            std::env::temp_dir().join(format!("owb-gui-test-issue72-{}.png", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        // The legacy call (no expectation) still exports whatever is rendered.
+        e.save_last_png(path.to_str().unwrap()).unwrap();
+        assert!(path.exists(), "the unpinned export must write");
+        let _ = fs::remove_file(&path);
+
+        // Pinned to the frame on screen: the same frame exports.
+        e.save_last_png_for(path.to_str().unwrap(), Some(3))
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"\x89PNG");
+        let _ = fs::remove_file(&path);
+
+        // A render queued ahead of the export moved the worker to frame 4. The stale export is
+        // refused, and — the point of the fix — nothing is written.
+        q.frame = 4;
+        assert_eq!(e.render(&q).unwrap().frame_index, 4);
+        let err = e
+            .save_last_png_for(path.to_str().unwrap(), Some(3))
+            .expect_err("frame 3 was replaced by frame 4 before the export ran");
+        assert!(
+            err.contains("frame 3") && err.contains("frame 4"),
+            "the refusal must name both frames: {err}"
+        );
+        assert!(
+            !path.exists(),
+            "the refused export wrote a file anyway ({})",
+            path.display()
+        );
+
+        // The frame that *is* on screen exports, so the refusal is a stale-request guard, not a
+        // broken export.
+        e.save_last_png_for(path.to_str().unwrap(), Some(4))
+            .unwrap();
+        assert!(path.exists(), "the current frame must still export");
+        let _ = fs::remove_file(&path);
+    }
+
+    // ---- the render worker survives a panicking job and bounds its waits (issue #73) ------
+
+    /// #73: the worker was `while let Ok(job) = rx.recv()` around a bare `match`, so any panic in
+    /// a job body unwound the thread — the in-flight reply closed ("render worker dropped reply"),
+    /// every later send failed ("render worker stopped") and rendering stayed dead for the rest of
+    /// the process. `on_worker` also waited on `recv()` with no timeout, so a hung job left the
+    /// webview's promise pending forever. Both are exercised here through the test-only `Probe`
+    /// job (the app's real unit tests run in CI's Windows job; this file cannot build on the GTK
+    /// host).
+    #[test]
+    fn issue_73_worker_survives_a_panicking_job() {
+        let handle = EngineHandle::start();
+        let graph = test_graph("text", "HI");
+
+        // 0. Open the showcase and set a parameter first, so the recovery can be shown to
+        // keep them (issue R5): only the render caches may be dropped.
+        let opened = roundtrip(handle.sender().unwrap(), Duration::from_secs(60), |reply| {
+            Job::ProjectOpen(live_path(), reply)
+        })
+        .expect("the worker must answer project_open")
+        .expect("the showcase opens on the worker");
+        assert_eq!(opened.cues.len(), 9);
+        let clamped = roundtrip(handle.sender().unwrap(), Duration::from_secs(30), |reply| {
+            Job::SetParam {
+                id: "fit.margin".into(),
+                value: 0.3,
+                reply,
+            }
+        })
+        .expect("the worker must answer set_param")
+        .expect("fit.margin accepts 0.3");
+        assert_eq!(clamped, 0.3);
+
+        // 1. A panic inside the job body comes back as an error reply.
+        let err = roundtrip(handle.sender().unwrap(), Duration::from_secs(30), |reply| {
+            Job::Probe {
+                panic: true,
+                sleep_ms: 0,
+                reply,
+            }
+        })
+        .expect("the worker must answer the panicking job")
+        .expect_err("a panicking job must be reported as an error");
+        assert!(
+            err.contains("panicked") && err.contains("recovered"),
+            "unexpected panic error: {err}"
+        );
+
+        // 1b. The open project and the parameter store are still there (issue R5): the
+        // recovery rebuilt the render caches, not the engine.
+        let params = roundtrip(handle.sender().unwrap(), Duration::from_secs(30), |reply| {
+            Job::GetParams(reply)
+        })
+        .expect("the worker must answer get_params after a panic")
+        .expect("get_params succeeds after a recovery");
+        assert_eq!(
+            params.get("fit.margin"),
+            Some(&0.3),
+            "a set_param value must survive a recovered panic"
+        );
+        let payload = roundtrip(handle.sender().unwrap(), Duration::from_secs(60), |reply| {
+            Job::ProjectRender(project_req(0.5), reply)
+        })
+        .expect("the worker must answer project_render after a panic")
+        .expect("the open project must still render after a recovered panic");
+        let (meta, pixels) = split_raw(&payload);
+        assert_eq!(meta["cueIndex"], 0u64);
+        assert_eq!(pixels.len(), (128 * 128 * 3) as usize);
+
+        // 2. …and the worker still renders afterwards. Before the fix this send failed with
+        // "render worker stopped": the thread had unwound with the first panic.
+        let out = roundtrip(handle.sender().unwrap(), Duration::from_secs(60), |reply| {
+            Job::Render(req(graph.clone()), reply)
+        })
+        .expect("the worker must still be alive after a panic")
+        .expect("the render after a recovered panic must succeed");
+        assert_eq!(out.width, 128);
+        assert_eq!(out.frame_index, 0);
+
+        // 3. A job that never answers is reported as a timeout, in bounded time.
+        let started = Instant::now();
+        let err = roundtrip(
+            handle.sender().unwrap(),
+            Duration::from_millis(50),
+            |reply| Job::Probe {
+                panic: false,
+                sleep_ms: 400,
+                reply,
+            },
+        )
+        .expect_err("a job that overruns the timeout must not answer");
+        let waited = started.elapsed();
+        assert!(
+            err.contains("did not answer"),
+            "unexpected timeout error: {err}"
+        );
+        assert!(
+            waited < Duration::from_millis(300),
+            "the wait was not bounded: {waited:?}"
+        );
+
+        // 4. The timed-out job finishes on the worker and the queue drains: the next request
+        // still answers (it queues behind the slow job, as documented).
+        let out = roundtrip(handle.sender().unwrap(), Duration::from_secs(60), |reply| {
+            Job::Render(req(graph), reply)
+        })
+        .expect("the queue must drain after a timed-out job")
+        .expect("the render after a timed-out job must succeed");
+        assert_eq!(out.width, 128);
+    }
+
+    // ---- the raw path is RGB8-only, and `resolution` is the composite raster (issue #76) ---
+
+    /// #76: `render_raw` answered `RenderRequest { preview: true, look: "oracle" }` with a PNG in
+    /// the frame slot and `preview: false` — the payload type changed under a client that asked
+    /// for raw. The contract is now enforced by the backend (preview is RGB8-only) instead of by
+    /// the frontend remembering to route the oracle look through the JSON command; the oracle PNG
+    /// stays available on the non-preview raw path and on `render`, and `resolution` is documented
+    /// as the composite raster.
+    #[test]
+    fn issue_76_render_raw_rejects_preview_oracle() {
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.look = "oracle".into();
+        q.preview = true;
+        q.preview_resolution = Some(96);
+        let err = e.render_raw_preview(&q).unwrap_err();
+        assert!(
+            err.contains("oracle") && err.contains("preview"),
+            "the rejection must name the two conflicting fields: {err}"
+        );
+
+        // The JSON command still answers the same request — with a PNG, and `preview: false`.
+        let r = e.render(&q).unwrap();
+        assert_eq!(r.mime, "image/png");
+        assert!(!r.preview);
+        assert!(!r.rgb);
+        assert_eq!(r.width, r.resolution);
+
+        // A non-preview oracle request through the raw path is the documented PNG, declared in
+        // the meta header the client parses before touching the frame bytes.
+        q.preview = false;
+        q.preview_resolution = None;
+        let payload = e.render_raw_preview(&q).unwrap();
+        let (meta, bytes) = split_raw(&payload);
+        assert_eq!(meta["mime"], "image/png");
+        assert_eq!(meta["preview"], false);
+        assert_eq!(meta["rgb"], false);
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        // `resolution` is the composite raster: the preview raster when `preview` is on.
+        let mut scope = req(test_graph("text", "HI"));
+        scope.resolution = 512;
+        scope.preview = true;
+        scope.preview_resolution = Some(128);
+        let r = e.render(&scope).unwrap();
+        assert_eq!(
+            (r.resolution, r.sim_resolution, r.width),
+            (128, 512, 128),
+            "`resolution` must be the composite raster, `simResolution` the beam raster"
+        );
+    }
+
+    // ---- a project's import paths belong to the document (issue #90) -----------------------
+
+    /// A one-cue project whose source is `import-svg` on `path`, shaped like the showcase's
+    /// `badge` cue (the document that showed a blob instead of a badge).
+    const IMPORT_PROJECT: &str = r#"{
+        "format": "owb.project/1",
+        "name": "badge-only",
+        "oscillations": [
+            { "name": "badge", "graph": {
+                "nodes": [
+                    {"id": "logo", "kind": "import-svg", "params": [], "text": "IMPORT_PATH"},
+                    {"id": "fit", "kind": "fit", "params": [0.08]},
+                    {"id": "scan", "kind": "scan", "params": [400]}
+                ],
+                "edges": [{"from": [0, 0], "to": [1, 0]}, {"from": [1, 0], "to": [2, 0]}] } }
+        ],
+        "cues": [ { "oscillation": "badge", "length_beats": 4.0, "transition": { "kind": "cut" } } ]
+    }"#;
+
+    /// A real SVG: a stroked rect and a path, so the import has geometry to draw.
+    const IMPORT_LOGO: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+  <rect x="10" y="10" width="80" height="80" fill="none" stroke="black" stroke-width="2"/>
+  <path d="M10 90 L90 10" fill="none" stroke="black"/>
+</svg>
+"#;
+
+    /// `name` under the system temp dir, created; the caller removes it.
+    fn issue_90_dir(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("owb-gui-issue90-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets")).expect("create the scratch directory");
+        dir
+    }
+
+    /// #90: the workbench opened `assets/logo.svg` against whatever directory the app was
+    /// launched from, so a project read from anywhere else compiled to empty geometry and
+    /// cue 2 drew a blob with no error. The document's own directory is what its paths
+    /// mean, and a document whose asset is missing must refuse the frame, naming the node
+    /// and the path, instead of presenting a blank beat.
+    #[test]
+    fn issue_90_project_open_resolves_imports_against_the_document() {
+        let dir = issue_90_dir("relative");
+        fs::write(dir.join("assets/logo.svg"), IMPORT_LOGO).expect("write the asset");
+        // The showcase's convention: a path authored against the project root, here the
+        // document sitting in the tree that path names.
+        let doc_text = IMPORT_PROJECT.replace("IMPORT_PATH", "tests/data/showcase/assets/logo.svg");
+        let doc = dir.join("showcase.owb");
+        fs::write(&doc, &doc_text).expect("write the project");
+        fs::create_dir_all(dir.join("tests/data/showcase/assets")).expect("create the tree");
+        fs::write(dir.join("tests/data/showcase/assets/logo.svg"), IMPORT_LOGO)
+            .expect("write the in-tree asset");
+
+        let mut e = Engine::new();
+        let doc_info = e
+            .project_open(doc.to_str().unwrap())
+            .expect("the project opens from its own directory");
+        assert_eq!(doc_info.cues.len(), 1);
+        let payload = e
+            .project_frame_raw(&project_req(1.0))
+            .expect("the badge cue renders");
+        let (meta, pixels) = split_raw(&payload);
+        assert_eq!(meta["cueOscillation"], "badge");
+        assert!(
+            pixels.iter().any(|&p| p != 0),
+            "the imported geometry must reach the frame"
+        );
+
+        // Doc-relative (`assets/logo.svg`) is the portable rule and works from anywhere.
+        fs::write(
+            &doc,
+            IMPORT_PROJECT.replace("IMPORT_PATH", "assets/logo.svg"),
+        )
+        .expect("rewrite the project");
+        let mut e = Engine::new();
+        e.project_open(doc.to_str().unwrap())
+            .expect("the doc-relative project opens");
+        assert!(e.project_frame_raw(&project_req(1.0)).is_ok());
+
+        // No asset at all: the document still opens (it is inspectable, and `project_save`
+        // writes the paths the author typed), but every frame is refused with the node and
+        // the path — which is what lands in the workbench's message bar.
+        let broken = issue_90_dir("missing");
+        let broken_doc = broken.join("showcase.owb");
+        fs::write(
+            &broken_doc,
+            IMPORT_PROJECT.replace("IMPORT_PATH", "assets/logo.svg"),
+        )
+        .expect("write the project");
+        let mut e = Engine::new();
+        e.project_open(broken_doc.to_str().unwrap())
+            .expect("a document with a missing asset still opens");
+        let err = e
+            .project_frame_raw(&project_req(1.0))
+            .expect_err("a missing asset must not render a blank beat");
+        assert!(err.contains("import node \"logo\""), "{err}");
+        assert!(err.contains("assets/logo.svg"), "{err}");
+        assert!(err.contains("cannot read"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&broken);
+    }
+
+    // ------------------------------------------------- sample ceiling / #74
+
+    /// #74: a graph's scan node could pin `n` up to the spec's 65 536 while the GUI
+    /// documents 8192 samples per frame (`docs/gui.md`), so one frame — and every frame of
+    /// the replay loop — scanned eight times the budget. The compiled plan is now clamped
+    /// at `MAX_SAMPLES`, and a graph already at the ceiling draws the identical frame, so
+    /// nothing inside the bound changes by a byte.
+    ///
+    /// CI-gated: this crate links GTK/WebKit, which the headless Linux wave cannot build;
+    /// it runs on the Windows/lab runner (`cd app/src-tauri && cargo test`).
+    #[test]
+    fn issue_74_scan_n_is_bounded_by_the_documented_ceiling() {
+        let mut e = Engine::new();
+        let pinned = e
+            .render(&req(test_graph_n("text", "HI", 65_536.0)))
+            .expect("a graph pinning n = 65536 still renders");
+        assert_eq!(pinned.frame_n, 8192, "one frame is bounded by the ceiling");
+        assert_eq!(
+            pinned.frame_n, MAX_SAMPLES,
+            "the ceiling is the shared constant"
+        );
+        assert_eq!(
+            pinned.debug.as_ref().expect("debug samples").xy.len(),
+            2 * 8192,
+            "one XY pair per sample, no more"
+        );
+
+        // Clamping is not a rejection: the graph authored at the ceiling draws that frame.
+        let mut at_ceiling = Engine::new();
+        let bounded = at_ceiling
+            .render(&req(test_graph_n("text", "HI", f64::from(MAX_SAMPLES))))
+            .expect("a graph at the ceiling renders");
+        assert_eq!(bounded.frame_n, pinned.frame_n);
+        assert_eq!(
+            bounded.png_base64, pinned.png_base64,
+            "the clamped graph draws the frame it would at 8192"
+        );
+
+        // A graph inside the ceiling keeps its own n (every showcase cue is n = 0).
+        let mut inside = Engine::new();
+        let kept = inside
+            .render(&req(test_graph_n("text", "HI", 1600.0)))
+            .expect("a 1600-sample graph renders");
+        assert_eq!(kept.frame_n, 1600, "an in-range n is untouched");
+    }
+
+    /// A one-cue project whose frame length is `n` samples: `n = 0` makes the scan node
+    /// inherit `settings.resolution` (the budget case), anything else pins the scan node.
+    fn issue_74_project(n: f64, resolution: u32) -> String {
+        format!(
+            r#"{{
+                "format": "owb.project/1",
+                "name": "ceiling",
+                "settings": {{ "resolution": {resolution}, "preview_resolution": 256 }},
+                "oscillations": [
+                    {{ "name": "a", "graph": {{
+                        "nodes": [{{"id": "t", "kind": "text", "params": [], "text": "HI"}},
+                                  {{"id": "s", "kind": "scan", "params": [{n}]}}],
+                        "edges": [{{"from": [0, 0], "to": [1, 0]}}] }} }}
+                ],
+                "cues": [ {{ "oscillation": "a", "length_beats": 4.0 }} ]
+            }}"#
+        )
+    }
+
+    /// #74: the project screen's frame length is the document's, not the request's — a
+    /// project may pin a cue's scan `n` and its `settings.resolution` far above the GUI's
+    /// ceiling, and both used to reach one frame unbounded. `bound_project_samples` clamps
+    /// the **compiled** copy only, so `project_save` still writes back what the author
+    /// typed while the workbench scans at most `MAX_SAMPLES` per frame.
+    ///
+    /// CI-gated like the test above.
+    #[test]
+    fn issue_74_project_frame_budget_is_bounded_by_the_ceiling() {
+        let registry = catalog_registry();
+
+        // The scan node's own n, above the ceiling.
+        let doc = parse_project(&issue_74_project(65_536.0, 512)).expect("the project parses");
+        let mut compiled = doc.clone();
+        bound_project_samples(&mut compiled, MAX_SAMPLES);
+        assert_eq!(
+            compiled.samples_per_frame(&registry).expect("one cue"),
+            8192,
+            "the pinned scan n is clamped to the ceiling"
+        );
+        assert_eq!(
+            doc.samples_per_frame(&registry).expect("one cue"),
+            65_536,
+            "the parsed document is left as authored"
+        );
+
+        // The budget case: scan n = 0 inherits settings.resolution, which is bounded too.
+        let doc = parse_project(&issue_74_project(0.0, 65_536)).expect("the project parses");
+        let mut compiled = doc.clone();
+        assert_eq!(
+            doc.samples_per_frame(&registry).expect("one cue"),
+            65_536,
+            "the authored budget is what the file says"
+        );
+        bound_project_samples(&mut compiled, MAX_SAMPLES);
+        assert_eq!(compiled.settings.resolution, MAX_SAMPLES);
+        assert_eq!(
+            compiled.samples_per_frame(&registry).expect("one cue"),
+            8192,
+            "the inherited budget is clamped to the ceiling"
+        );
+
+        // A showcase-shaped project (1600 samples, budget from the context) is untouched.
+        let doc = parse_project(&issue_74_project(0.0, 1600)).expect("the project parses");
+        let mut compiled = doc.clone();
+        bound_project_samples(&mut compiled, MAX_SAMPLES);
+        assert_eq!(
+            compiled.samples_per_frame(&registry).expect("one cue"),
+            1600
+        );
+        assert_eq!(compiled, doc, "an in-range project is not rewritten");
+    }
+
+    // ---------------------------------------------------------------- issue #31
+
+    /// The showcase as the string `live_start` takes.
+    fn live_path() -> String {
+        showcase_path()
+            .to_str()
+            .expect("the showcase path is UTF-8")
+            .to_string()
+    }
+
+    /// Device-free start options for the given clock.
+    fn live_dry(clock: &str) -> LiveOptions {
+        LiveOptions {
+            clock: Some(clock.to_string()),
+            dry: true,
+            ..LiveOptions::default()
+        }
+    }
+
+    /// Frame a datagram the way an OSC controller would.
+    fn osc_send(client: &UdpSocket, port: u16, address: &str, args: Vec<osc::OscArg>) {
+        let msg = OscMessage {
+            address: address.to_string(),
+            args,
+        };
+        let sent = client
+            .send_to(&osc::encode(&msg), ("127.0.0.1", port))
+            .expect("the OSC datagram sends on loopback");
+        assert_eq!(sent, osc::encode(&msg).len());
+    }
+
+    /// #31: the dry transport really steps the clock — frame k renders at beat
+    /// `k . dt . bpm / 60` (120 bpm: 1/30 beat per 1600-sample frame), the counters
+    /// advance, and the reported cue follows `Project::locate` including the CLI's
+    /// one-frame cut offset (beat 4 - 4e-16 is still cue 0).
+    #[test]
+    fn issue_31_dry_transport_advances_frames_beat_and_cue() {
+        let path = live_path();
+        let mut runner =
+            LiveRunner::open(&path, &live_dry("internal")).expect("the showcase starts dry");
+        assert_eq!(runner.clock, ClockKind::Internal);
+        assert!(runner.dry);
+        assert_eq!(runner.n, 1600, "the showcase scans 1600 samples per frame");
+        assert!((runner.dt - 1600.0 / 96_000.0).abs() < 1e-12);
+        assert_eq!(
+            runner.snapshot(0.0, true, None).bpm,
+            120.0,
+            "the internal clock starts at the project's tempo"
+        );
+        runner.start_transport();
+
+        let dt = runner.dt;
+        for k in 0..120u64 {
+            let now = k as f64 * dt;
+            let frame = runner
+                .turn(now)
+                .expect("the frame renders")
+                .expect("a started internal transport always has a beat");
+            assert_eq!(frame.n, 1600);
+            assert_eq!(runner.frames, k + 1);
+            // The scanner's own index for beat k / 30 is frame k, up to the ULP the
+            // transport's f64 sum can land under (the CLI's documented offset).
+            assert!(
+                frame.index <= k && frame.index + 1 >= k,
+                "frame {k}: scanner index {} at 60 fps",
+                frame.index
+            );
+            runner.advance(dt);
+        }
+        let status = runner.snapshot(120.0 * dt, true, None);
+        assert_eq!(status.frames, 120);
+        assert_eq!(status.silent_frames, 0);
+        assert_eq!(status.state, "playing");
+        assert!(status.playing);
+        assert_eq!(status.cue_index, 0, "beat 4 - 4e-16 is still cue 0");
+        assert!(
+            (status.beat - 4.0).abs() < 1e-9 && status.beat < 4.0,
+            "frame 119's beat is one ULP under the cue start, got {}",
+            status.beat
+        );
+
+        // Frame 120 is produced at that same beat; the transport clock then reaches
+        // frame 121's beat (4.0333), the first frame in cue 1 (`badge`).
+        runner.turn(120.0 * dt).expect("frame 120 renders");
+        runner.advance(dt);
+        runner.turn(121.0 * dt).expect("frame 121 renders");
+        runner.advance(dt);
+        let status = runner.snapshot(122.0 * dt, true, None);
+        assert_eq!(status.frames, 122);
+        assert_eq!(
+            status.cue_index, 1,
+            "the cut shows on the first frame past beat 4"
+        );
+        assert_eq!(status.cue_name, "badge");
+        assert!((status.beat - 122.0 * dt * 2.0).abs() < 1e-9);
+        assert!((status.beat_in_cue - (status.beat - 4.0)).abs() < 1e-9);
+        assert_eq!(status.total_beats, 68.0);
+    }
+
+    /// #31: OSC datagrams on the session path move the playhead, through the same
+    /// `Session::on_osc` the CLI's controller surface uses — the listener binds an
+    /// ephemeral loopback port, so this needs no hardware and no fixed port.
+    #[test]
+    fn issue_31_osc_session_verbs_drive_the_transport() {
+        let path = live_path();
+        let options = LiveOptions {
+            dry: true,
+            quantise: Some("now".to_string()),
+            ..LiveOptions::default()
+        };
+        let mut runner = LiveRunner::open(&path, &options).expect("the showcase starts dry");
+        let port = runner.listen(0).expect("the OSC listener binds loopback");
+        assert_ne!(port, 0, "port 0 asks the OS for an ephemeral port");
+        let client = UdpSocket::bind("127.0.0.1:0").expect("a loopback OSC client");
+        runner.start_transport();
+
+        let dt = runner.dt;
+        let mut now = 0.0;
+        for k in 0..3u64 {
+            now = k as f64 * dt;
+            runner.turn(now).expect("frame");
+            runner.advance(dt);
+        }
+        assert_eq!(runner.snapshot(now, true, None).cue_index, 0);
+
+        // next -> cue 1 (`badge`, starts at beat 4).
+        osc_send(&client, port, "/owb/session/next", Vec::new());
+        runner.turn(now).expect("frame");
+        let status = runner.snapshot(now, true, None);
+        assert_eq!(status.cue_index, 1);
+        assert_eq!(status.cue_name, "badge");
+        assert!((status.beat - 4.0).abs() < 1e-9, "beat {}", status.beat);
+        assert_eq!(status.osc_messages, 1);
+        assert_eq!(status.last_message.as_deref(), Some("/owb/session/next"));
+
+        // goto 5 -> cue 5 (`raster-scan`, starts at beat 36).
+        osc_send(
+            &client,
+            port,
+            "/owb/session/goto",
+            vec![osc::OscArg::I32(5)],
+        );
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let status = runner.snapshot(now, true, None);
+        assert_eq!(status.cue_index, 5);
+        assert_eq!(status.cue_name, "raster-scan");
+        assert!((status.beat - 36.0).abs() < 1e-9, "beat {}", status.beat);
+        assert_eq!(status.osc_messages, 2);
+
+        // prev from a cue start -> the previous cue (cue 4, `crystal`).
+        osc_send(&client, port, "/owb/session/prev", Vec::new());
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let status = runner.snapshot(now, true, None);
+        assert_eq!(status.cue_index, 4);
+        assert_eq!(status.cue_name, "crystal");
+        assert_eq!(status.osc_messages, 3);
+
+        // Back to cue 5, then hold: the beat freezes while the clock keeps running.
+        osc_send(
+            &client,
+            port,
+            "/owb/session/goto",
+            vec![osc::OscArg::I32(5)],
+        );
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        osc_send(&client, port, "/owb/session/hold", Vec::new());
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let held = runner.snapshot(now, true, None);
+        assert!(held.held, "hold is in force");
+        assert_eq!(held.state, "held");
+        assert_eq!(held.osc_messages, 5);
+        for _ in 0..4 {
+            runner.advance(dt);
+            now += dt;
+            runner.turn(now).expect("frame");
+        }
+        let still = runner.snapshot(now, true, None);
+        assert!(
+            (still.beat - held.beat).abs() < 1e-12,
+            "the held beat is frozen: {} -> {}",
+            held.beat,
+            still.beat
+        );
+
+        // resume: the playhead runs on (the clock never stopped, so it jumps forward).
+        osc_send(&client, port, "/owb/session/resume", Vec::new());
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let resumed = runner.snapshot(now, true, None);
+        assert!(!resumed.held);
+        assert_eq!(resumed.state, "playing");
+        assert!(
+            (resumed.beat - still.beat).abs() < 1e-9,
+            "resume continues from the frozen beat ({} -> {})",
+            still.beat,
+            resumed.beat
+        );
+        let before = resumed.beat;
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        assert!(
+            runner.snapshot(now, true, None).beat > before,
+            "the released playhead runs on"
+        );
+
+        // tempo: the internal clock's tempo, 140 bpm.
+        osc_send(
+            &client,
+            port,
+            "/owb/session/tempo",
+            vec![osc::OscArg::F32(140.0)],
+        );
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let fast = runner.snapshot(now, true, None);
+        assert!((fast.bpm - 140.0).abs() < 1e-9, "tempo {}", fast.bpm);
+
+        // An address outside the surface is ignored, and not counted as a verb.
+        osc_send(&client, port, "/owb/session/nope", Vec::new());
+        runner.turn(now).expect("frame");
+        assert_eq!(runner.snapshot(now, true, None).osc_messages, 7);
+
+        // transport 0 = stop; the bare address is the play button (Start, back to 0).
+        osc_send(
+            &client,
+            port,
+            "/owb/session/transport",
+            vec![osc::OscArg::I32(0)],
+        );
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let stopped = runner.snapshot(now, true, None);
+        assert!(!stopped.playing);
+        assert_eq!(stopped.state, "stopped");
+        assert_eq!(stopped.osc_messages, 8);
+
+        osc_send(&client, port, "/owb/session/transport", Vec::new());
+        runner.advance(dt);
+        now += dt;
+        runner.turn(now).expect("frame");
+        let restarted = runner.snapshot(now, true, None);
+        assert!(
+            restarted.playing,
+            "a bare transport address starts the transport"
+        );
+        assert!(
+            restarted.beat < 1.0,
+            "Start rewinds to beat 0, got {}",
+            restarted.beat
+        );
+        assert_eq!(restarted.osc_messages, 9);
+        assert_eq!(
+            restarted.last_message.as_deref(),
+            Some("/owb/session/transport")
+        );
+    }
+
+    /// #31: a start without a device is refused synchronously, naming the device and
+    /// pointing at the dry alternative — before any stream is opened, so no hardware
+    /// is needed to prove the message (the CLI's "--dry" hint, in GUI words).
+    #[test]
+    fn issue_31_live_start_without_a_device_names_it_and_offers_dry() {
+        let handle = LiveHandle::new();
+        let options = LiveOptions {
+            device: Some("owb-no-such-output-device".to_string()),
+            ..LiveOptions::default()
+        };
+        let err = handle
+            .start(live_path(), options)
+            .expect_err("an unknown device must refuse to start");
+        assert!(
+            err.contains("owb-no-such-output-device"),
+            "the error must name the device: {err}"
+        );
+        assert!(
+            err.to_lowercase().contains("dry"),
+            "the error must offer the dry alternative: {err}"
+        );
+        assert!(!handle.status().running, "a refused start leaves no run");
+    }
+
+    /// #31: `live_start` / `live_status` / `live_stop` on the dry path — the thread
+    /// publishes frames and the playhead, stop leaves a clean snapshot (`running`
+    /// false, state stopped) and a second run starts from scratch.
+    #[test]
+    fn issue_31_dry_start_publishes_frames_and_stop_leaves_clean_state() {
+        let handle = LiveHandle::new();
+        let options = LiveOptions {
+            bpm: Some(90.0),
+            ..live_dry("internal")
+        };
+        let startup = handle
+            .start(live_path(), options)
+            .expect("the dry transport starts without hardware");
+        assert!(startup.running);
+        assert!(startup.dry);
+        assert_eq!(startup.clock, "internal");
+        assert_eq!(startup.bpm, 90.0, "the bpm option re-times the run");
+        assert_eq!(startup.osc_port, 0, "OSC is off unless asked for");
+
+        // 90 bpm at 1600 samples/frame is still 60 fps, so three frames arrive well
+        // inside a second even on a loaded runner.
+        let mut status = handle.status();
+        for _ in 0..200 {
+            if status.frames >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            status = handle.status();
+        }
+        assert!(
+            status.frames >= 3,
+            "the dry thread produced {} frames in 1 s",
+            status.frames
+        );
+        assert_eq!(status.silent_frames, 0);
+        // The snapshot is published after frame k is rendered: its beat is k . dt . 1.5
+        // at 90 bpm, and its frame counter is k + 1.
+        let expected = (status.frames.saturating_sub(1)) as f64 * (1600.0 / 96_000.0) * 1.5;
+        assert!(
+            (status.beat - expected).abs() < 0.1,
+            "beat {} is not the dry clock's {} for {} frames",
+            status.beat,
+            expected,
+            status.frames
+        );
+        assert_eq!(status.state, "playing");
+
+        let final_status = handle.stop();
+        assert!(!final_status.running);
+        assert_eq!(final_status.state, "stopped");
+        assert!(!handle.status().running, "live_status agrees the run ended");
+
+        let again = handle
+            .start(live_path(), live_dry("internal"))
+            .expect("a stopped transport can start again");
+        assert!(again.running);
+        assert_eq!(again.frames, 0, "a new run starts from frame 0");
+        assert_eq!(again.bpm, 120.0);
+        handle.stop();
+    }
+
+    /// #31: options that contradict each other are refused before anything is opened
+    /// (the CLI's usage errors, as the GUI's `Err`): dry cannot follow a MIDI clock,
+    /// the clock name is one of two, and the tempo is 20..=300.
+    #[test]
+    fn issue_31_live_refuses_contradictory_options() {
+        let path = live_path();
+        let err = match LiveRunner::open(
+            &path,
+            &LiveOptions {
+                clock: Some("midi".to_string()),
+                dry: true,
+                ..LiveOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("dry + MIDI clock must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("dry") && err.contains("internal"), "{err}");
+
+        let err = match LiveRunner::open(
+            &path,
+            &LiveOptions {
+                clock: Some("osc".to_string()),
+                dry: true,
+                ..LiveOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("an unknown clock must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("internal") && err.contains("midi"), "{err}");
+
+        let err = match LiveRunner::open(
+            &path,
+            &LiveOptions {
+                bpm: Some(5.0),
+                dry: true,
+                ..LiveOptions::default()
+            },
+        ) {
+            Ok(_) => panic!("a tempo outside 20..=300 must be refused"),
+            Err(err) => err,
+        };
+        assert!(err.contains("20") && err.contains("300"), "{err}");
+    }
+
+    /// #31: a MIDI clock drives the session without hardware — `owb_control`'s
+    /// `ByteSource` releases the stream one byte per turn (so the 24 ppqn spacing is
+    /// the turn spacing, as a port delivers it). Start + 48 ticks at 120 bpm put the
+    /// beat at 2.0 once the follower has locked (24 ticks), and the GUI reports the
+    /// same estimate `owb project play` would.
+    #[test]
+    fn issue_31_midi_clock_scripted_120_bpm_is_followed() {
+        let path = live_path();
+        let mut stream = vec![0xFAu8]; // Start
+        stream.extend(std::iter::repeat(0xF8).take(48)); // 48 clock ticks
+        let mut runner =
+            LiveRunner::scripted(&path, &stream, 1).expect("a scripted MIDI clock needs no port");
+
+        assert_eq!(runner.clock, ClockKind::Midi);
+        let period = 60.0 / (120.0 * 24.0); // 24 ppqn at 120 bpm
+        for k in 0..=48u64 {
+            let now = k as f64 * period;
+            runner.turn(now).expect("frame");
+        }
+        let end = 48.0 * period;
+        let status = runner.snapshot(end, true, None);
+        assert!(status.playing, "the scripted clock is running");
+        assert!(
+            (status.beat - 2.0).abs() < 1e-3,
+            "48 ticks = 2 beats at 24 ppqn, got {}",
+            status.beat
+        );
+        assert!(
+            (status.bpm - 120.0).abs() < 1.0,
+            "the follower's tempo estimate is 120 bpm, got {}",
+            status.bpm
+        );
+        assert_eq!(status.state, "playing");
+        assert_eq!(status.midi_port.as_deref(), Some("script"));
+        assert!(
+            status.silent_frames > 0,
+            "the frames before the lock were silence"
+        );
+    }
+
+    // ------------------------------------------------------------- parameter IPC
+
+    /// `param_registry` is the `owb-params` table, serialised in order: 58 entries,
+    /// 43 signal / 9 screen / 6 verb, lowercase class strings, and a stepped entry
+    /// carries its ordered value list while a continuous one carries `null`.
+    #[test]
+    fn param_registry_serialises_the_table_in_order() {
+        let views = param_registry();
+        assert_eq!(views.len(), 58);
+        assert_eq!(views[0].id, "source.height");
+        assert_eq!(views.last().unwrap().id, "show.resume");
+
+        let mut signal = 0;
+        let mut screen = 0;
+        let mut verb = 0;
+        for view in &views {
+            match view.class {
+                "signal" => signal += 1,
+                "screen" => screen += 1,
+                "verb" => verb += 1,
+                other => panic!("class {other:?} is not lowercase signal|screen|verb"),
+            }
+        }
+        assert_eq!((signal, screen, verb), (43, 9, 6));
+
+        let motion = views.iter().find(|v| v.id == "motion.preset").unwrap();
+        let presets = motion.discrete.as_ref().expect("motion.preset is stepped");
+        assert_eq!(presets.len(), 14);
+        assert_eq!(presets[0], "off");
+        assert!(motion.automatable);
+
+        let margin = views.iter().find(|v| v.id == "fit.margin").unwrap();
+        assert!(margin.discrete.is_none(), "a continuous id has no list");
+        assert_eq!(margin.class, "signal");
+
+        let show = views.iter().find(|v| v.id == "show.next").unwrap();
+        assert_eq!(show.class, "verb");
+        assert!(!show.automatable);
+
+        // The JSON the webview receives: every documented field, `discrete` null vs list.
+        let json = serde_json::to_value(&views).expect("the registry serialises");
+        let first = json[0].as_object().unwrap();
+        for key in [
+            "id",
+            "label",
+            "unit",
+            "min",
+            "max",
+            "default",
+            "step",
+            "class",
+            "automatable",
+            "discrete",
+        ] {
+            assert!(first.contains_key(key), "missing field {key}");
+        }
+        assert_eq!(first["id"], "source.height");
+        assert_eq!(first["class"], "signal");
+        assert!(first["discrete"].is_null());
+        let stepped = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == "motion.preset")
+            .unwrap();
+        assert_eq!(stepped["discrete"][0], "off");
+        assert_eq!(stepped["discrete"].as_array().unwrap().len(), 14);
+    }
+
+    /// `get_params` is total before anything is written: every registry id, at its
+    /// spec default.
+    #[test]
+    fn get_params_starts_from_the_registry_defaults() {
+        let engine = Engine::new();
+        let values = engine.params();
+        let registry = owb_params::table::registry();
+        assert_eq!(values.len(), registry.len());
+        assert_eq!(values.len(), 58);
+        for spec in registry.iter() {
+            assert_eq!(values.get(spec.id), Some(&spec.default), "{}", spec.id);
+        }
+        assert_eq!(values.get("fit.margin"), Some(&0.08));
+    }
+
+    /// `set_param` clamps through the registry spec (a non-finite value is the default)
+    /// and an unknown id is an error that stores nothing.
+    #[test]
+    fn set_param_clamps_and_rejects_unknown_ids() {
+        let mut engine = Engine::new();
+        assert_eq!(engine.set_param("fit.margin", 9.0).unwrap(), 0.5);
+        assert_eq!(engine.set_param("fit.margin", -1.0).unwrap(), 0.0);
+        assert_eq!(engine.set_param("fit.margin", f64::NAN).unwrap(), 0.08);
+        assert_eq!(engine.params()["fit.margin"], 0.08);
+
+        let err = engine
+            .set_param("not.a_param", 1.0)
+            .expect_err("an unknown id must be refused");
+        assert!(err.contains("not.a_param"), "unexpected error: {err}");
+        assert_eq!(engine.params().len(), 58);
+    }
+
+    /// A wired id reaches the live document: the compiled graph's `xform` seed
+    /// shows up in `get_params`, and `set_param` writes both the animation base and the
+    /// plan's node, so the next render carries the value.
+    #[test]
+    fn set_param_writes_the_live_transform() {
+        let mut graph = Graph::new();
+        let src = graph.add_node(Node::new("source", "text").with_text("HI"));
+        let fit = graph.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        let xf = graph
+            .add_node(Node::new("xform", "transform").with_params(vec![3.0, 0.0, 0.0, 1.0, 1.0]));
+        let scan =
+            graph.add_node(Node::new("scan", "scan").with_params(vec![400.0, 0.0, 0.0, 0.0, 2.0]));
+        graph.connect((src, 0), (fit, 0));
+        graph.connect((fit, 0), (xf, 0));
+        graph.connect((xf, 0), (scan, 0));
+        let graph = graph.to_json().unwrap();
+
+        let mut engine = Engine::new();
+        engine.ensure_plan(&graph, true).unwrap();
+        // The document seeds the store: the graph's tx is 3.
+        assert_eq!(engine.params()["xform.tx"], 3.0);
+
+        assert_eq!(engine.set_param("xform.tx", -2.5).unwrap(), -2.5);
+        assert_eq!(engine.base_xform[0], -2.5);
+        assert_eq!(
+            engine.plan.as_ref().unwrap().params("xform").unwrap()[0],
+            -2.5
+        );
+        assert_eq!(engine.params()["xform.tx"], -2.5);
+
+        // An id with no graph slot is stored only (and clamped).
+        assert_eq!(engine.set_param("look.bloom", 99.0).unwrap(), 0.8);
+        assert_eq!(engine.params()["look.bloom"], 0.8);
+
+        let rendered = engine.render(&req(graph)).unwrap();
+        assert_eq!(rendered.xform_params[0], -2.5);
+    }
+
+    /// The Rack graph is rebuilt from the parameter store on every frame, so a request
+    /// with `seed_params: false` whose graph carries a different `xform` must leave the
+    /// store at its defaults (`get_params` untouched) while `base_xform` still comes from
+    /// the compiled graph.
+    #[test]
+    fn seed_params_false_leaves_the_store_untouched() {
+        let mut graph = Graph::new();
+        let src = graph.add_node(Node::new("source", "text").with_text("HI"));
+        let fit = graph.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        let xf = graph
+            .add_node(Node::new("xform", "transform").with_params(vec![3.0, 0.4, 0.0, 1.0, 1.0]));
+        let scan =
+            graph.add_node(Node::new("scan", "scan").with_params(vec![400.0, 0.0, 0.0, 0.0, 2.0]));
+        graph.connect((src, 0), (fit, 0));
+        graph.connect((fit, 0), (xf, 0));
+        graph.connect((xf, 0), (scan, 0));
+        let graph = graph.to_json().unwrap();
+
+        let mut engine = Engine::new();
+        let before = engine.params();
+        let mut q = req(graph);
+        q.seed_params = false;
+        let rendered = engine.render(&q).unwrap();
+        // The document still supplies the animation base.
+        assert_eq!(rendered.xform_params[0], 3.0);
+        assert_eq!(rendered.xform_params[1], 0.4);
+        // …but the store is untouched: the Rack's parameters are the defaults.
+        assert_eq!(engine.params(), before);
+        assert_eq!(engine.params()["xform.tx"], 0.0);
+        assert_eq!(engine.params()["xform.ty"], 0.0);
+    }
+
+    /// `reset_params` restores every registry id to its default, resets the live transform
+    /// to the 12-slot identity, returns the fresh snapshot, and drops plan overrides so the
+    /// next render recompiles from the request graph.
+    #[test]
+    fn reset_params_restores_defaults_and_identity_transform() {
+        let mut engine = Engine::new();
+        assert_eq!(engine.set_param("fit.margin", 0.3).unwrap(), 0.3);
+        assert_eq!(engine.set_param("xform.tx", 2.0).unwrap(), 2.0);
+        let snapshot = engine.reset_params();
+        assert_eq!(snapshot["fit.margin"], 0.08);
+        assert_eq!(snapshot["xform.tx"], 0.0);
+        assert_eq!(engine.params(), snapshot);
+        assert_eq!(
+            engine.base_xform,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        );
+
+        let mut q = req(test_graph("text", "HI"));
+        q.seed_params = false;
+        let rendered = engine.render(&q).unwrap();
+        assert_eq!(
+            rendered.xform_params,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    // ---- pre-release audit: Rust-side fixes (audit R2..R17) --------------------------
+
+    /// R2: a graph with no node named `xform` renders. The built-in animation write used to
+    /// be unguarded, so every frame of such a graph failed with
+    /// `set transform: no node with id "xform"`.
+    #[test]
+    fn render_succeeds_without_an_xform_node() {
+        let mut g = Graph::new();
+        let src = g.add_node(Node::new("source", "text").with_text("HI"));
+        let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        let scan =
+            g.add_node(Node::new("scan", "scan").with_params(vec![400.0, 0.0, 0.0, 0.0, 2.0]));
+        g.connect((src, 0), (fit, 0));
+        g.connect((fit, 0), (scan, 0));
+        let graph = g.to_json().unwrap();
+
+        let mut e = Engine::new();
+        let first = e
+            .render(&req(graph.clone()))
+            .expect("a text -> fit -> scan graph renders");
+        assert_eq!(first.width, 128);
+        assert_eq!(first.order.len(), 3);
+        assert_eq!(first.order[0], "source");
+
+        // A `set_param("xform.*")` on such a graph stores the value (clamped) without
+        // breaking the next render.
+        assert_eq!(e.set_param("xform.tx", 0.25).unwrap(), 0.25);
+        assert_eq!(e.params()["xform.tx"], 0.25);
+        let mut q = req(graph);
+        q.frame = 1;
+        let again = e
+            .render(&q)
+            .expect("the render after set_param still succeeds");
+        assert_eq!(again.frame_index, 1);
+
+        // Animation on a graph with no transform node is equally harmless.
+        q.animate = "sway".into();
+        q.frame = 2;
+        assert!(e.render(&q).is_ok());
+    }
+
+    /// R3: the dialog filter table is split by what the caller can read — the Rack's Open
+    /// (`graph`) offers graph JSON only, the Show's open (`project`) offers `.owb` and
+    /// `.owbproj` (no `.json`), the source picker keeps its import extensions.
+    #[test]
+    fn pick_file_filters_split_graph_and_project_kinds() {
+        let (graph_label, graph_exts) = pick_file_filter("graph").expect("graph has a filter");
+        assert_eq!(graph_label, "Graph JSON");
+        assert_eq!(graph_exts, &["json", "owbproj"][..]);
+        assert!(
+            !graph_exts.contains(&"owb"),
+            "a .owb document is not a graph JSON"
+        );
+
+        let (project_label, project_exts) =
+            pick_file_filter("project").expect("project has a filter");
+        assert_eq!(project_label, "OWB project");
+        assert_eq!(project_exts, &["owb", "owbproj"][..]);
+        assert!(
+            !project_exts.contains(&"json"),
+            "the Show opens project documents"
+        );
+
+        let (source_label, source_exts) = pick_file_filter("source").expect("source has a filter");
+        assert_eq!(source_label, "Scope source");
+        assert_eq!(source_exts.len(), 11);
+        assert!(source_exts.contains(&"svg") && source_exts.contains(&"csv"));
+
+        assert!(
+            pick_file_filter("nope").is_none(),
+            "an unknown kind opens an unfiltered dialog"
+        );
+    }
+
+    /// R4: `write_atomic` writes through a sibling temp file that is renamed away, so a
+    /// successful write leaves no `.tmp` sibling behind.
+    #[test]
+    fn write_atomic_success_leaves_no_temp_sibling() {
+        let dir = std::env::temp_dir().join(format!("owb-gui-atomic-{}-ok", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("doc.owb");
+        write_atomic(path.to_str().unwrap(), b"first").expect("write");
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert!(
+            !dir.join("doc.owb.tmp").exists(),
+            "the temp sibling must be renamed onto the target"
+        );
+
+        write_atomic(path.to_str().unwrap(), b"second").expect("replace");
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        let temps: Vec<String> = fs::read_dir(&dir)
+            .expect("read the scratch dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(temps.is_empty(), "temp files survived: {temps:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R4: a failed replace leaves the existing bytes intact and cleans up the temp file.
+    #[test]
+    fn write_atomic_failure_keeps_the_original_bytes() {
+        let dir = std::env::temp_dir().join(format!("owb-gui-atomic-{}-fail", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // The target is a non-empty directory, so the rename cannot replace it; the bytes
+        // that were there stay as they were.
+        let target = dir.join("doc.owb");
+        fs::create_dir_all(target.join("inner")).expect("create the target directory");
+        fs::write(target.join("inner/keep"), b"original").expect("write the original bytes");
+
+        let err = write_atomic(target.to_str().unwrap(), b"new")
+            .expect_err("renaming over a non-empty directory must fail");
+        assert!(err.contains("replace"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read(target.join("inner/keep")).expect("the original bytes are still readable"),
+            b"original"
+        );
+        assert!(
+            !dir.join("doc.owb.tmp").exists(),
+            "the temp file must be removed on an error"
+        );
+
+        // A parent that is a file fails before anything is written and leaves it alone.
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"not a directory").expect("write the blocker");
+        let nested = blocker.join("nested/doc.owb");
+        let err = write_atomic(nested.to_str().unwrap(), b"x")
+            .expect_err("a parent that is a file must fail");
+        assert!(err.contains("create"), "unexpected error: {err}");
+        assert_eq!(fs::read(&blocker).unwrap(), b"not a directory");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R6: with a custom graph loaded, a Rack Reset followed by `set_param("xform.*")` must
+    /// not be discarded on the next compile — the manual override rides on the graph's
+    /// transform and reaches the rendered frame.
+    #[test]
+    fn reset_params_then_set_param_survives_a_recompile() {
+        let graph = test_graph("text", "HI");
+        let baseline = Engine::new().render(&req(graph.clone())).unwrap();
+        let mut e = Engine::new();
+        e.ensure_plan(&graph, true).unwrap();
+
+        let snapshot = e.reset_params();
+        assert_eq!(snapshot["xform.tx"], 0.0);
+        assert_eq!(e.set_param("xform.tx", 0.25).unwrap(), 0.25);
+
+        let mut q = req(graph);
+        q.seed_params = true;
+        let rendered = e.render(&q).unwrap();
+        assert_eq!(
+            rendered.xform_params[0], 0.25,
+            "the manual override must reach the transform"
+        );
+        assert_eq!(
+            e.params()["xform.tx"],
+            0.25,
+            "the document re-seed must not overwrite the override"
+        );
+        assert_ne!(
+            rendered.png_base64, baseline.png_base64,
+            "the transform actually moved"
+        );
+    }
+
+    /// R8: a run whose ready handshake fails publishes a stopped snapshot before exiting,
+    /// so `live_status` never reports a dead run as running.
+    #[test]
+    fn live_ready_failure_publishes_a_stopped_status() {
+        let shared = Arc::new(LiveShared {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(LiveStatus::default()),
+        });
+        let (ready_tx, ready_rx) = mpsc::channel();
+        drop(ready_rx); // the command that asked for the run is gone
+        let thread_shared = Arc::clone(&shared);
+        let path = live_path();
+        let thread = std::thread::spawn(move || {
+            live_thread(path, live_dry("internal"), thread_shared, ready_tx)
+        });
+        thread
+            .join()
+            .expect("the live thread exits after the ready handshake fails");
+        let status = shared
+            .status
+            .lock()
+            .expect("the status slot is not poisoned")
+            .clone();
+        assert!(!status.running, "a dead run must not report running");
+        assert_eq!(status.state, "stopped");
+        assert_eq!(status.error.as_deref(), Some("live: start canceled"));
+    }
+
+    /// R8: `LiveHandle::stop` forces `running: false` after the join even when the shared
+    /// slot still claimed a live run.
+    #[test]
+    fn live_stop_forces_a_stopped_status() {
+        let handle = LiveHandle::new();
+        let shared = Arc::new(LiveShared {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(LiveStatus::default()),
+        });
+        publish_live_status(
+            &shared,
+            LiveStatus {
+                running: true,
+                playing: true,
+                state: "playing".to_string(),
+                ..LiveStatus::default()
+            },
+        );
+        {
+            let mut slot = handle.slot.lock().expect("the slot is not poisoned");
+            slot.shared = Some(Arc::clone(&shared));
+        }
+        assert!(handle.status().running);
+        let stopped = handle.stop();
+        assert!(
+            !stopped.running,
+            "stop must force the snapshot to report a stopped run"
+        );
+        assert!(!handle.status().running);
+    }
+
+    /// R10: a dead transport thread is reported as the thread exiting, not as the 15 s
+    /// start timeout; a dropped ready sender is a disconnected channel.
+    #[test]
+    fn live_start_distinguishes_a_dead_thread_from_a_timeout() {
+        let timeout = live_start_failure(&mpsc::RecvTimeoutError::Timeout, LIVE_START_TIMEOUT);
+        assert!(timeout.contains("did not start within 15"), "{timeout}");
+
+        let dead = live_start_failure(&mpsc::RecvTimeoutError::Disconnected, LIVE_START_TIMEOUT);
+        assert!(dead.contains("thread exited"), "{dead}");
+        assert!(!dead.contains("within 15"), "{dead}");
+
+        let (tx, rx) = mpsc::channel::<Result<LiveStatus, String>>();
+        drop(tx);
+        let kind = rx
+            .recv_timeout(Duration::from_millis(50))
+            .expect_err("a dropped sender is not a message");
+        assert!(matches!(&kind, mpsc::RecvTimeoutError::Disconnected));
+        assert!(live_start_failure(&kind, LIVE_START_TIMEOUT).contains("thread exited"));
+    }
+
+    /// R9: an error during the replay/evaluation is transactional — the simulator key and
+    /// the frame bookkeeping are dropped, so the next successful render is a clean replay
+    /// and not a partial history with double-exposed frames.
+    #[test]
+    fn render_error_during_replay_resets_the_simulator_state() {
+        let good = test_graph("text", "HI");
+        // A graph that compiles but whose sink is not a Frame (a Geo sink): evaluation
+        // fails on every frame.
+        let mut g = Graph::new();
+        let src = g.add_node(Node::new("source", "text").with_text("HI"));
+        let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        g.connect((src, 0), (fit, 0));
+        let no_frame = g.to_json().unwrap();
+
+        let mut e = Engine::new();
+        // Play the good graph to frame 2 first: the tube holds a real history.
+        for k in 0..3u64 {
+            let mut q = req(good.clone());
+            q.frame = k;
+            let _ = e.render(&q).unwrap();
+        }
+        assert!(e.sim_key.is_some(), "the good render left a simulator key");
+        assert_eq!(e.last_frame, Some(2));
+
+        // A request that fails *after* the tube was (re)built and the replay started: the
+        // Frame-less sink errors on the first replayed frame.
+        let mut bad = req(no_frame);
+        bad.frame = 2;
+        let err = e
+            .render(&bad)
+            .expect_err("a Frame-less sink must fail to evaluate");
+        assert!(err.contains("frame 0"), "unexpected error: {err}");
+
+        // Nothing from the failed request is kept: the next render resets the tube and
+        // replays from frame 0.
+        assert!(
+            e.sim_key.is_none(),
+            "the simulator key must be dropped on an error"
+        );
+        assert!(
+            e.last_frame.is_none(),
+            "the frame bookkeeping must be cleared"
+        );
+        assert!(
+            e.last_anim.is_none(),
+            "the animation bookkeeping must be cleared"
+        );
+
+        // The next successful render of the good graph is byte-identical to a clean engine's.
+        let mut q = req(good);
+        q.frame = 2;
+        let recovered = e.render(&q).unwrap();
+        let clean = Engine::new().render(&q).unwrap();
+        assert_eq!(
+            recovered.png_base64, clean.png_base64,
+            "the render after a failed replay drifted from a clean render"
+        );
+    }
+
+    /// R11: an errored `set_param` leaves the store, `base_xform` and the plan unchanged
+    /// (the write is all-or-nothing).
+    #[test]
+    fn set_param_error_leaves_the_state_unchanged() {
+        let graph = test_graph("text", "HI");
+        let mut e = Engine::new();
+        e.ensure_plan(&graph, true).unwrap();
+        assert_eq!(e.set_param("fit.margin", 0.3).unwrap(), 0.3);
+        assert_eq!(e.set_param("xform.tx", 1.5).unwrap(), 1.5);
+
+        let params_before = e.params();
+        let base_before = e.base_xform.clone();
+        let plan_before = e
+            .plan
+            .as_ref()
+            .expect("the plan is compiled")
+            .params("xform")
+            .expect("the graph has an xform node")
+            .to_vec();
+
+        let err = e
+            .set_param("xform.nope", 2.0)
+            .expect_err("an unknown id must be refused");
+        assert!(err.contains("xform.nope"), "{err}");
+        assert_eq!(e.params(), params_before, "the store must be unchanged");
+        assert_eq!(e.base_xform, base_before, "base_xform must be unchanged");
+        assert_eq!(
+            e.plan
+                .as_ref()
+                .expect("the plan is compiled")
+                .params("xform")
+                .expect("the graph has an xform node"),
+            plan_before.as_slice(),
+            "the plan node must be unchanged"
+        );
+    }
+
+    /// R13: `ProjectDoc.resolution` reports the engine's resolved (clamped) frame budget,
+    /// not the authored value, while `project_save` still writes the authored number.
+    #[test]
+    fn project_doc_reports_the_clamped_resolution() {
+        let dir = issue_90_dir("resolution");
+        let path = dir.join("huge.owb");
+        fs::write(&path, issue_74_project(0.0, 65_536)).expect("write the project");
+
+        let mut e = Engine::new();
+        let doc = e
+            .project_open(path.to_str().unwrap())
+            .expect("the project opens");
+        assert_eq!(
+            doc.resolution, MAX_SAMPLES,
+            "resolution must be what the engine really renders"
+        );
+        assert_eq!(doc.samples_per_frame, MAX_SAMPLES);
+
+        // The authored 65536 is what the file keeps on a save.
+        let saved = e
+            .project_save(path.to_str().unwrap(), &ProjectEdits::default())
+            .expect("the document saves");
+        assert_eq!(saved.resolution, MAX_SAMPLES);
+        let text = fs::read_to_string(&path).expect("the saved file is readable");
+        let parsed = parse_project(&text).expect("the saved file parses");
+        assert_eq!(
+            parsed.settings.resolution, 65_536,
+            "the authored budget is preserved on disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R14: `save_project` runs the import-node check `ensure_plan` does, so a graph with a
+    /// missing import fails to save and no file is written; the happy and invalid paths of
+    /// `load_project` / `save_project` are covered too.
+    #[test]
+    fn save_project_validates_imports_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("owb-gui-saveproj-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create the scratch dir");
+
+        // A missing import is a refusal, not a saved document the app cannot render.
+        let bad_path = dir.join("bad.json");
+        let err = save_project(
+            bad_path.to_str().unwrap().to_string(),
+            test_graph("import-svg", "/nonexistent/nope.svg"),
+        )
+        .expect_err("a graph whose import node cannot read its file must not save");
+        assert!(err.contains("Import node"), "unexpected error: {err}");
+        assert!(
+            !bad_path.exists(),
+            "no file may be written for a refused graph"
+        );
+
+        // Happy path: a valid graph saves, reads back through `load_project`, and parses.
+        let good_path = dir.join("good.json");
+        save_project(
+            good_path.to_str().unwrap().to_string(),
+            test_graph("text", "HI"),
+        )
+        .expect("a valid graph saves");
+        assert!(good_path.exists());
+        let text = load_project(good_path.to_str().unwrap().to_string())
+            .expect("load_project reads the saved file");
+        assert!(text.ends_with('\n'), "the saved graph ends with a newline");
+        let parsed = Graph::from_json(&text).expect("the saved file is graph JSON");
+        assert_eq!(parsed.nodes.len(), 4, "source, fit, xform, scan");
+        assert!(
+            !dir.join("good.json.tmp").exists(),
+            "the save must not leave a temp sibling"
+        );
+
+        // Invalid paths/inputs: a missing file, malformed JSON, a graph that cannot compile.
+        let missing = dir.join("missing.json");
+        let err = load_project(missing.to_str().unwrap().to_string())
+            .expect_err("loading a missing file is an error");
+        assert!(err.contains("read"), "{err}");
+
+        let not_graph = dir.join("notgraph.json");
+        let err = save_project(
+            not_graph.to_str().unwrap().to_string(),
+            "{ not json".to_string(),
+        )
+        .expect_err("malformed JSON must be refused");
+        assert!(err.contains("Project JSON"), "{err}");
+        assert!(!not_graph.exists());
+
+        let mut uncompilable = Graph::new();
+        uncompilable.add_node(Node::new("src", "no-such-module"));
+        let err = save_project(
+            not_graph.to_str().unwrap().to_string(),
+            uncompilable.to_json().unwrap(),
+        )
+        .expect_err("a graph that does not compile must be refused");
+        assert!(err.contains("Graph compile"), "{err}");
+        assert!(!not_graph.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R15: `downsample_energy` tiles the source rows/columns exactly for a non-integer
+    /// ratio, so a constant 1.0 buffer averages to exactly 1.0 in every cell (a boundary
+    /// row used to be counted in two cells).
+    #[test]
+    fn downsample_energy_tiles_non_integer_ratios_exactly() {
+        for (src, dst) in [(300usize, 256usize), (512, 384), (512, 256), (1024, 256)] {
+            let energy = vec![1.0f64; src * src];
+            let small = downsample_energy(&energy, src, dst);
+            assert_eq!(small.len(), dst * dst, "{src}->{dst} output size");
+            for (i, value) in small.iter().enumerate() {
+                assert!(
+                    (value - 1.0).abs() < 1e-12,
+                    "cell {i} of {src}->{dst} averaged {value}: a boundary row was double-counted"
+                );
+            }
+            let sum: f64 = small.iter().sum();
+            assert!(
+                (sum - (dst * dst) as f64).abs() < 1e-9,
+                "{src}->{dst}: total {sum} is not the source area"
+            );
+        }
+        // An equal raster is returned unchanged.
+        let same = vec![0.5f64; 16];
+        assert_eq!(downsample_energy(&same, 4, 4), same);
+    }
+
+    /// R16: `ProfileInfo` is camelCase on the wire (`phosphorTauMs`), like every other
+    /// payload struct, and `boot_info` serialises it that way.
+    #[test]
+    fn boot_info_profiles_serialise_camel_case() {
+        let info = boot_info();
+        assert!(!info.profiles.is_empty());
+        assert!(!info.modules.is_empty());
+        let json = serde_json::to_value(&info).expect("boot info serialises");
+        let profile = &json["profiles"][0];
+        assert!(
+            profile.get("phosphorTauMs").is_some(),
+            "missing phosphorTauMs: {profile}"
+        );
+        assert!(
+            profile.get("phosphor_tau_ms").is_none(),
+            "the snake_case field leaked: {profile}"
+        );
+        assert!(profile.get("name").is_some());
+        assert!(json.get("profileLog").is_some(), "BootInfo is camelCase");
+    }
+
+    /// R17: `ensure_extension` appends the requested extension only when the picked name
+    /// has none (GTK returns an extensionless name as typed).
+    #[test]
+    fn ensure_extension_appends_only_a_missing_extension() {
+        assert_eq!(ensure_extension("frame", "png"), "frame.png");
+        assert_eq!(
+            ensure_extension("/tmp/out/frame", "owb"),
+            "/tmp/out/frame.owb"
+        );
+        assert_eq!(ensure_extension("frame.png", "png"), "frame.png");
+        assert_eq!(
+            ensure_extension("frame.json", "png"),
+            "frame.json",
+            "an existing suffix is kept"
+        );
+        assert_eq!(
+            ensure_extension("frame", ""),
+            "frame",
+            "no extension requested"
+        );
+        assert_eq!(
+            ensure_extension("frame", ".png"),
+            "frame.png",
+            "a leading dot is not doubled"
+        );
+        assert_eq!(
+            ensure_extension("dir.v1/frame", "png"),
+            "dir.v1/frame.png",
+            "dots in the directory do not count"
+        );
+        assert_eq!(ensure_extension("", "png"), "");
+    }
+
+    // ---- missing coverage from the audit's coverage map -----------------------------------
+
+    /// `resolve_trigger` (the `project_trigger` wiring point): next/prev/goto with wrap and
+    /// loop, hold/resume, and the `scene`/`param` rows that are not playhead moves.
+    #[test]
+    fn resolve_trigger_wraps_loops_holds_and_rejects_scene_param() {
+        let text = fs::read_to_string(showcase_path()).expect("the showcase is readable");
+        let mut looping = parse_project(&text).expect("the showcase parses");
+        looping.looping = true;
+        let mut once = looping.clone();
+        once.looping = false;
+        let next = Trigger::new(TriggerOn::Note(60), TriggerAction::Next);
+        let prev = Trigger::new(TriggerOn::Note(59), TriggerAction::Prev);
+
+        // next: cue 0 -> cue 1 (starts at beat 4).
+        let out = resolve_trigger(&looping, 0.5, &next).unwrap();
+        assert_eq!(out.kind, "play");
+        assert_eq!(out.beat, Some(4.0));
+        assert_eq!(out.cue_index, Some(1));
+
+        // next from the last cue wraps to 0 when looping, holds the end otherwise.
+        let last_beat = looping.total_beats() - 0.5;
+        let wrapped = resolve_trigger(&looping, last_beat, &next).unwrap();
+        assert_eq!(wrapped.beat, Some(0.0));
+        assert_eq!(wrapped.cue_index, Some(0));
+        let held_end = resolve_trigger(&once, last_beat, &next).unwrap();
+        assert_eq!(held_end.beat, Some(once.total_beats()));
+        assert_eq!(held_end.cue_index, Some(once.cues.len() - 1));
+
+        // prev restarts the current cue when past its first beat, else goes to the previous.
+        let restart = resolve_trigger(&looping, 5.5, &prev).unwrap();
+        assert_eq!(restart.beat, Some(4.0));
+        assert_eq!(restart.cue_index, Some(1));
+        let back = resolve_trigger(&looping, 5.0, &prev).unwrap();
+        assert_eq!(back.beat, Some(0.0));
+        assert_eq!(back.cue_index, Some(0));
+        // prev from cue 0 wraps to the last cue when looping, stays at 0 otherwise.
+        let wrap_prev = resolve_trigger(&looping, 0.5, &prev).unwrap();
+        assert_eq!(wrap_prev.cue_index, Some(looping.cues.len() - 1));
+        assert_eq!(
+            wrap_prev.beat,
+            Some(looping.cue_start_beats(looping.cues.len() - 1))
+        );
+        let stay = resolve_trigger(&once, 0.5, &prev).unwrap();
+        assert_eq!(stay.cue_index, Some(0));
+        assert_eq!(stay.beat, Some(0.0));
+
+        // goto by index and by name; an unknown target is an error.
+        let goto = Trigger::new(TriggerOn::Cc(21), TriggerAction::Goto(CueRef::Index(5)));
+        let out = resolve_trigger(&looping, 0.0, &goto).unwrap();
+        assert_eq!(out.beat, Some(36.0));
+        assert_eq!(out.cue_index, Some(5));
+        let by_name = Trigger::new(
+            TriggerOn::Cc(22),
+            TriggerAction::Goto(CueRef::Name("crystal".into())),
+        );
+        let out = resolve_trigger(&looping, 0.0, &by_name).unwrap();
+        assert_eq!(out.cue_index, Some(4));
+        assert_eq!(out.beat, Some(28.0));
+        let bad = Trigger::new(TriggerOn::Cc(23), TriggerAction::Goto(CueRef::Index(99)));
+        let err = resolve_trigger(&looping, 0.0, &bad).expect_err("goto names no cue");
+        assert!(err.contains("cue"), "{err}");
+        let bad_name = Trigger::new(
+            TriggerOn::Cc(24),
+            TriggerAction::Goto(CueRef::Name("nope".into())),
+        );
+        assert!(resolve_trigger(&looping, 0.0, &bad_name).is_err());
+
+        // hold/resume freeze/continue at the beat, naming the cue there.
+        let hold = Trigger::new(TriggerOn::Cc(25), TriggerAction::Hold);
+        let out = resolve_trigger(&looping, 5.25, &hold).unwrap();
+        assert_eq!(out.kind, "hold");
+        assert_eq!(out.beat, Some(5.25));
+        assert_eq!(out.cue_index, Some(1));
+        let resume = Trigger::new(TriggerOn::Cc(26), TriggerAction::Resume);
+        let out = resolve_trigger(&looping, 5.25, &resume).unwrap();
+        assert_eq!(out.kind, "resume");
+        assert_eq!(out.beat, Some(5.25));
+
+        // scene/param rows are not playhead actions: the error says so.
+        let scene = Trigger::new(TriggerOn::Note(36), TriggerAction::Scene("intro".into()));
+        let err = resolve_trigger(&looping, 0.0, &scene).expect_err("scene is not a playhead move");
+        assert!(err.contains("not a playhead action"), "{err}");
+        let param = Trigger::new(
+            TriggerOn::Cc(22),
+            TriggerAction::Param(ParamAction::new("warp.amount")),
+        );
+        let err = resolve_trigger(&looping, 0.0, &param).expect_err("param is not a playhead move");
+        assert!(err.contains("not a playhead action"), "{err}");
+    }
+
+    /// `project_trigger` through the worker job: the open project resolves a trigger row,
+    /// and with no project open the job answers with an error.
+    #[test]
+    fn project_trigger_job_resolves_against_the_open_project() {
+        let handle = EngineHandle::start();
+        let err = roundtrip(handle.sender().unwrap(), Duration::from_secs(30), |reply| {
+            Job::ProjectTrigger {
+                beat: 0.0,
+                trigger: Trigger::new(TriggerOn::Note(60), TriggerAction::Next),
+                reply,
+            }
+        })
+        .expect("the worker answers")
+        .expect_err("no project is open yet");
+        assert!(err.contains("no project open"), "{err}");
+
+        roundtrip(handle.sender().unwrap(), Duration::from_secs(60), |reply| {
+            Job::ProjectOpen(live_path(), reply)
+        })
+        .expect("the worker answers")
+        .expect("the showcase opens");
+
+        let outcome = roundtrip(handle.sender().unwrap(), Duration::from_secs(30), |reply| {
+            Job::ProjectTrigger {
+                beat: 0.0,
+                trigger: Trigger::new(TriggerOn::Note(60), TriggerAction::Next),
+                reply,
+            }
+        })
+        .expect("the worker answers")
+        .expect("the trigger resolves against the open showcase");
+        assert_eq!(outcome.kind, "play");
+        assert_eq!(outcome.beat, Some(4.0));
+        assert_eq!(outcome.cue_index, Some(1));
+    }
+
+    /// A document whose trigger rows carry `quantise` / `scene` / `param` (R1, backend
+    /// half): resending the rows the document reported leaves them identical on disk.
+    const RICH_TRIGGER_PROJECT: &str = r#"{
+        "format": "owb.project/1",
+        "name": "rich-triggers",
+        "bpm": 120.0,
+        "loop": true,
+        "settings": { "resolution": 1600, "preview_resolution": 256 },
+        "oscillations": [
+            { "name": "a", "graph": {
+                "nodes": [{"id": "t", "kind": "text", "params": [], "text": "A"},
+                          {"id": "s", "kind": "scan", "params": [0.0]}],
+                "edges": [{"from": [0, 0], "to": [1, 0]}] } }
+        ],
+        "scenes": [ { "name": "intro", "params": { "look.exposure": 2.0 } } ],
+        "cues": [ { "oscillation": "a", "length_beats": 4.0 } ],
+        "triggers": [
+            { "on": {"note": 36}, "action": "scene", "scene": "intro", "quantise": "next_bar" },
+            { "on": {"cc": 22}, "action": "param", "id": "warp.amount", "value": 0.5, "quantise": "next_beat" },
+            { "on": {"note": 60}, "action": "next" },
+            { "on": {"note": 37}, "action": "goto", "cue": "a", "quantise": "now" }
+        ]
+    }"#;
+
+    #[test]
+    fn project_save_keeps_rich_trigger_rows() {
+        let dir = issue_90_dir("triggers");
+        let path = dir.join("rich.owb");
+        fs::write(&path, RICH_TRIGGER_PROJECT).expect("write the document");
+        let mut e = Engine::new();
+        let doc = e
+            .project_open(path.to_str().unwrap())
+            .expect("the document opens");
+        assert_eq!(doc.triggers.len(), 4);
+        assert_eq!(doc.triggers[0].action, TriggerAction::Scene("intro".into()));
+        assert_eq!(doc.triggers[0].quantise, Some(Quantise::NextBar));
+        assert!(
+            matches!(&doc.triggers[1].action, TriggerAction::Param(p) if p.id == "warp.amount"),
+            "the param row keeps its id: {:?}",
+            doc.triggers[1].action
+        );
+        assert_eq!(doc.triggers[1].quantise, Some(Quantise::NextBeat));
+        assert_eq!(doc.triggers[3].quantise, Some(Quantise::Now));
+
+        // Resend the rows exactly as the document reported them.
+        let edits = ProjectEdits {
+            triggers: Some(doc.triggers.clone()),
+            ..Default::default()
+        };
+        let saved = e
+            .project_save(path.to_str().unwrap(), &edits)
+            .expect("the rows save");
+        assert_eq!(
+            saved.triggers, doc.triggers,
+            "every trigger row must round-trip unchanged"
+        );
+
+        let text = fs::read_to_string(&path).expect("the saved file is readable");
+        let parsed = parse_project(&text).expect("the saved file parses");
+        assert_eq!(parsed.triggers, doc.triggers, "the file keeps the rows");
+        assert!(
+            text.contains("\"quantise\": \"next_bar\""),
+            "quantise kept on disk"
+        );
+        assert!(
+            text.contains("\"action\": \"scene\""),
+            "scene row kept on disk"
+        );
+        assert!(
+            text.contains("\"action\": \"param\""),
+            "param row kept on disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// R7 (C3 backend half): a project frame rendered through `project_frame_raw` becomes
+    /// the export raster with its own scanner frame index, so a Show export writes that
+    /// frame — not the Rack's last frame — and a pinned export of the old Rack index is
+    /// refused.
+    #[test]
+    fn project_frame_exports_the_show_frame() {
+        let mut e = Engine::new();
+        // A Rack frame first: the export slots hold frame 3 of the editor's graph.
+        let mut q = req(test_graph("text", "HI"));
+        q.frame = 3;
+        let rack = e.render(&q).unwrap();
+        assert_eq!(rack.frame_index, 3);
+
+        e.project_open(showcase_path().to_str().unwrap())
+            .expect("the showcase opens");
+        let payload = e
+            .project_frame_raw(&project_req(0.5))
+            .expect("the beat renders");
+        let (meta, pixels) = split_raw(&payload);
+        let beat_frame = meta["frameIndex"]
+            .as_u64()
+            .expect("meta carries frameIndex");
+        assert_eq!(meta["width"], 128u32);
+        assert_ne!(
+            beat_frame, 3,
+            "the project beat's scanner index differs from the Rack frame's"
+        );
+
+        let path =
+            std::env::temp_dir().join(format!("owb-gui-test-show-png-{}.png", std::process::id()));
+        let _ = fs::remove_file(&path);
+
+        // The Rack frame is no longer the held raster: exporting as frame 3 is refused and
+        // writes nothing.
+        let err = e
+            .save_last_png_for(path.to_str().unwrap(), Some(3))
+            .expect_err("the Show frame replaced the Rack's");
+        assert!(err.contains("frame 3"), "{err}");
+        assert!(!path.exists(), "the refused export wrote a file");
+
+        // Pinned to the Show frame's own index, the export writes exactly that frame.
+        e.save_last_png_for(path.to_str().unwrap(), Some(beat_frame))
+            .expect("the Show frame exports");
+        let png = fs::read(&path).expect("the exported PNG is readable");
+        assert_eq!(
+            png,
+            encode_png_rgb(128, &pixels).expect("the reference PNG encodes"),
+            "the exported PNG bytes must be the Show frame"
+        );
+        let _ = fs::remove_file(&path);
+    }
+}

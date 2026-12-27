@@ -1,0 +1,22 @@
+[package]
+name = "owb-plug"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLAP instrument: the oscilloscope workbench rendered to stereo XY audio"
+publish = false
+
+[lib]
+# cdylib for the host (`libowb_plug.so`), rlib so the unit tests link normally.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# Pinned to the commit this container was verified to build against. `nih_plug` is not on
+# crates.io, so the git dependency is the only route (see tasks/results/clap-plugin.md).
+# `default-features = false` drops the VST3 wrapper: this crate exports CLAP only, and the
+# VST3 path would drag in the vst3-sys C++ build for no benefit.
+nih_plug = { git = "https://github.com/xharl/nih-plug.git", rev = "41d4866f06a6608d9db44a3c27cd6bfd63e808a9", default-features = false }
+
+owb-graph = { workspace = true }

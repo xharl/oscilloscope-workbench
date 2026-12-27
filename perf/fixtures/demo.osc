@@ -1,0 +1,20 @@
+{
+  "format": "owb.osc/1",
+  "name": "perf-demo",
+  "profile": "ideal-dc",
+  "graph": {
+    "nodes": [
+      { "id": "src", "kind": "text", "params": [1.0], "text": "OWB" },
+      { "id": "reflect", "kind": "reflect", "params": [] },
+      { "id": "fit", "kind": "fit", "params": [0.08] },
+      { "id": "xform", "kind": "transform", "params": [0.0, 0.0, 0.0, 1.0, 1.0] },
+      { "id": "scan", "kind": "scan", "params": [0.0, 0.0, 0.0, 1.0, 2.0] }
+    ],
+    "edges": [
+      { "from": [0, 0], "to": [1, 0] },
+      { "from": [1, 0], "to": [2, 0] },
+      { "from": [2, 0], "to": [3, 0] },
+      { "from": [3, 0], "to": [4, 0] }
+    ]
+  }
+}

@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Oscilloscope Workbench</title>
+  <link rel="icon" href="favicon.ico" sizes="any" />
+  <link rel="icon" type="image/png" sizes="32x32" href="favicon-32x32.png" />
+  <link rel="icon" type="image/png" sizes="16x16" href="favicon-16x16.png" />
+  <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
+  <link rel="manifest" href="site.webmanifest" />
+  <meta name="theme-color" content="#050706" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+<div class="app" id="app">
+  <!-- ───────────────────────────── top bar ───────────────────────────── -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-word">OWB</span>
+    </div>
+
+    <button type="button" class="mode-switch" id="btnProjectView" role="switch" aria-checked="false" title="Switch surface — Rack (instrument) | Show (.owb timeline)">
+      <span class="mode-opts">
+        <span class="mode-opt" data-mode="rack">Rack</span>
+        <span class="mode-opt" data-mode="show">Show</span>
+      </span>
+    </button>
+
+    <span class="context-label" id="contextLabel" title="Text source">text — &quot;OWB&quot;</span>
+
+    <div class="topbar-actions">
+      <button class="btn ghost" id="btnOpen" title="Open an OWB project JSON">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.2h4.2l1.3 1.5h7.5v6.8h-13z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M1.5 6.2h13" stroke="currentColor" stroke-width="1.1"/></svg>
+        Open
+      </button>
+      <button class="btn ghost" id="btnSave" title="Save the current graph as an OWB project">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h8.6l2.4 2.4v8.6h-11z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5 2.5v3.4h5V2.5M5 13.5V9.2h6v4.3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+        Save
+      </button>
+      <div class="export-wrap">
+        <button class="btn accent" id="btnExport" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" title="Export — PNG frame, WAV clip, MP4 clip (E)">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.8 6.8 8 10l3.2-3.2M2.5 11.8v1.7h11v-1.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          Export <span class="caret" aria-hidden="true">▾</span>
+        </button>
+        <div class="menu" id="exportMenu" role="menu" aria-label="Export" hidden>
+          <button type="button" class="menu-item" id="btnExportPng" role="menuitem" title="Export the last rendered frame as PNG">PNG frame</button>
+          <button type="button" class="menu-item" id="btnExportWav" role="menuitem" disabled title="Not wired yet — WAV clip export lands with S7">WAV clip <span class="menu-note">not wired yet</span></button>
+          <button type="button" class="menu-item" id="btnExportMp4" role="menuitem" disabled title="Not wired yet — MP4 clip export lands with S7">MP4 clip <span class="menu-note">not wired yet</span></button>
+        </div>
+      </div>
+      <span class="run-state" id="statusPill" title="Render state"><i></i><span id="statusText">BOOTING</span></span>
+      <button class="btn ghost" id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsDialog" title="Settings — audio output, preview" aria-label="Settings">⚙</button>
+    </div>
+  </header>
+
+  <!-- ───────────────────────────── main grid ───────────────────────────── -->
+  <main class="workspace">
+    <!-- LEFT: RACK -->
+    <aside class="rack" aria-label="Signal rack">
+      <!-- SIGNAL master block: parameters that change the emitted XY audio -->
+      <section class="master" aria-labelledby="masterSignalName">
+        <div class="master-head">
+          <span class="master-name" id="masterSignalName">SIGNAL</span>
+          <span class="master-note">changes the audio</span>
+          <button type="button" class="btn ghost small" id="rackReset" title="Reset all parameters to their defaults">Reset</button>
+        </div>
+
+        <!-- SOURCE · scene state, not a registry parameter -->
+        <section class="rack-group">
+          <div class="group-head"><span class="group-name">Source</span></div>
+          <div class="segmented wide" id="sourceTabs" role="tablist" aria-label="Source type">
+            <button type="button" role="tab" aria-selected="true" class="active" data-src="text">Text</button>
+            <button type="button" role="tab" aria-selected="false" data-src="file">File</button>
+          </div>
+          <div id="textSource">
+            <label class="field-label" for="srcText">Text <span class="hint">single-stroke font</span></label>
+            <textarea id="srcText" rows="2" spellcheck="false" maxlength="80" placeholder="Type something">OWB</textarea>
+            <div class="row gap">
+              <label class="mini-label" for="pHeight">Height</label>
+              <input type="range" id="pHeight" min="0.01" max="64" step="0.05" value="1" />
+              <output class="val" id="vHeight">1.00</output>
+            </div>
+            <div class="file-hint" id="heightHint" hidden>Normalised by Fit — Height has no visible effect while Fit is in the graph (remove Fit in a custom graph to use it).</div>
+          </div>
+          <div id="fileSource" hidden>
+            <div class="file-drop" id="fileDrop">
+              <div class="file-icon" id="fileKindBadge">?</div>
+              <div class="file-meta">
+                <div class="file-path" id="filePath">No file selected</div>
+                <div class="file-hint">SVG · DXF · G-code · STL/OBJ/GLB · PNG/JPG · CSV</div>
+              </div>
+              <button type="button" class="btn small" id="btnPickSource">Choose…</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- SHAPE / MOTION / MORPH / SCAN rows are rendered from param_registry() -->
+        <div id="rackSignalGroups"></div>
+      </section>
+
+      <div class="rack-hairline" role="separator" aria-hidden="true"></div>
+
+      <!-- SCREEN master block: preview only, never in the audio -->
+      <section class="master" aria-labelledby="masterScreenName">
+        <div class="master-head">
+          <span class="master-name" id="masterScreenName">SCREEN</span>
+          <span class="master-note">preview only · never in the audio</span>
+        </div>
+        <div id="rackScreenGroups"></div>
+
+        <!-- ▸ Advanced (closed): registry rows + the legacy controls that still drive the renderer -->
+        <details class="disclosure" id="rackAdvanced">
+          <summary><span class="disclosure-arrow">▸</span><span>Advanced</span><span class="disclosure-hint">motion · warp · scan · blanking · profile · raster</span></summary>
+          <div class="disclosure-body">
+            <section class="rack-group" aria-label="Advanced signal parameters">
+              <div class="group-head"><span class="group-name">Signal</span></div>
+              <div id="rackAdvancedSignal"></div>
+              <div class="adv-block">
+                <div class="group-head"><span class="group-name">Warp</span></div>
+                <div class="field-row">
+                  <label class="mini-label" for="pWarp">Shape</label>
+                  <select id="pWarp" class="select">
+                    <option value="warp-bend">Bend</option>
+                    <option value="warp-twist">Twist</option>
+                    <option value="warp-taper">Taper</option>
+                    <option value="warp-spherize">Spherize</option>
+                  </select>
+                </div>
+                <div class="row gap" id="warpAmountRow">
+                  <label class="mini-label" for="pWarpAmt">Amount</label>
+                  <input type="range" id="pWarpAmt" min="-4" max="4" step="0.01" value="0" />
+                  <output class="val" id="vWarpAmt">0.00</output>
+                </div>
+                <div class="row gap" id="warpAxisRow" hidden>
+                  <span class="mini-label">Axis</span>
+                  <div class="segmented compact" id="warpAxis">
+                    <button type="button" class="active" data-axis="0">X</button>
+                    <button type="button" data-axis="1">Y</button>
+                    <button type="button" data-axis="2">Z</button>
+                  </div>
+                </div>
+              </div>
+              <div class="adv-block">
+                <div class="group-head"><span class="group-name">Animation</span></div>
+                <div class="field-row">
+                  <label class="mini-label" for="pAnim">Animation</label>
+                  <select id="pAnim" class="select" disabled title="Motion is the Rack's Motion group (motion.preset / motion.amp), rendered per frame by the backend">
+                    <option value="sway">Sway</option>
+                    <option value="spin">Spin</option>
+                    <option value="pulse">Pulse</option>
+                    <option value="off">Off (still)</option>
+                  </select>
+                </div>
+              </div>
+            </section>
+            <section class="rack-group" aria-label="Advanced screen parameters">
+              <div class="group-head"><span class="group-name">Screen</span></div>
+              <div id="rackAdvancedScreen"></div>
+              <div class="adv-block">
+                <div class="row gap">
+                  <span class="mini-label">Look type</span>
+                  <div class="segmented compact" id="lookTabs">
+                    <button type="button" class="active" data-look="scope">Scope</button>
+                    <button type="button" data-look="oracle">Oracle</button>
+                  </div>
+                </div>
+                <div class="field-row">
+                  <label class="mini-label" for="selProfile">Profile</label>
+                  <select id="selProfile" class="select dark"></select>
+                </div>
+                <div class="field-row">
+                  <label class="mini-label" for="selRes">Raster</label>
+                  <select id="selRes" class="select dark">
+                    <option value="256">256² · fast</option>
+                    <option value="384">384² · live</option>
+                    <option value="448">448²</option>
+                    <option value="512" selected>512² · fine</option>
+                    <option value="640">640²</option>
+                    <option value="768">768² · max</option>
+                  </select>
+                </div>
+                <div class="row gap">
+                  <label class="mini-label" for="selPlayFps">Preview fps</label>
+                  <input type="range" id="selPlayFps" min="1" max="60" step="1" value="10" />
+                  <output class="val" id="vSelPlayFps">10</output>
+                </div>
+                <button type="button" class="btn ghost small full" id="btnTubeReset">Reset tube defaults</button>
+              </div>
+            </section>
+          </div>
+        </details>
+      </section>
+
+    </aside>
+
+    <!-- CENTER: STAGE -->
+    <section class="stage" aria-label="Scope">
+      <div class="viewport mode-scope" id="viewport">
+        <div class="pane pane-scope">
+          <div class="scope-bezel">
+            <div class="scope-screen" id="scopeScreen">
+              <div class="screen-empty">
+                <div class="boot-ring"></div>
+                <span>NO SIGNAL</span>
+              </div>
+              <img id="scopeImg" alt="Virtual oscilloscope trace" draggable="false" />
+              <canvas id="scopeCanvas" width="512" height="512" aria-hidden="true"></canvas>
+              <div class="screen-scanlines"></div>
+              <div class="screen-glare"></div>
+              <div class="osd osd-tl"><span class="osd-dot"></span><span id="osdChannel">CH1 · XY</span></div>
+              <div class="osd osd-tr"><span id="osdRes">512²</span><span class="osd-sep">/</span><span id="osdFrame">F000</span></div>
+              <div class="osd osd-bl"><span id="osdProfile">IDEAL-DC</span></div>
+              <div class="osd osd-br"><span id="osdLook">P31 · 520 nm</span></div>
+              <div class="scope-corner tl"></div><div class="scope-corner tr"></div>
+              <div class="scope-corner bl"></div><div class="scope-corner br"></div>
+            </div>
+          </div>
+          <div class="scope-status">
+            <span class="scope-status-dot" aria-hidden="true"></span>
+            <span id="scopeStatus">512² · ideal-dc · frame 000 / 119 · — Hz scope</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="transport">
+        <div class="transport-buttons">
+          <button class="tbtn play" id="btnPlay" title="Play / pause (Space)">
+            <svg id="iconPlay" viewBox="0 0 20 20"><path d="M6 3.8 16 10 6 16.2z" fill="currentColor"/></svg>
+            <svg id="iconPause" viewBox="0 0 20 20" hidden><path d="M5.5 4h3v12h-3zM11.5 4h3v12h-3z" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div class="timeline-wrap">
+          <input type="range" id="timeline" min="0" max="119" step="1" value="0" aria-label="Frame index" />
+          <div class="timeline-meta">
+            <span id="frameReadout">FRAME 000 / 119</span>
+            <span id="timeReadout">0.000 s</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- ─────────────────── project workbench (issue #30) — Show surface ─────────────────── -->
+  <section class="workbench" id="workbench" hidden aria-label="Show — .owb timeline">
+    <div class="wb-head">
+      <div class="wb-title">
+        <div class="wb-path" id="wbHint">Open a .owb to list its cues, transitions and trigger map.</div>
+      </div>
+      <div class="wb-head-actions">
+        <button class="btn ghost small" id="wbStage" title="Stage — full-bleed output (F)">Stage</button>
+        <button class="btn ghost small" id="wbOpen" title="Open a .owb project">Open .owb</button>
+        <button class="btn ghost small" id="wbSave" title="Save bpm, loop, cue lengths and the trigger map into the .owb">Save</button>
+        <span class="wb-field">
+          <label class="mini-label" for="wbBpm">BPM</label>
+          <input type="number" class="inline-input" id="wbBpm" min="20" max="300" step="0.5" value="120" />
+        </span>
+        <span class="wb-field">
+          <label class="switch" for="wbLoop"><input type="checkbox" id="wbLoop" /><span>loop</span></label>
+        </span>
+      </div>
+    </div>
+
+    <div class="wb-grid">
+      <!-- LEFT: cue list (the only always-visible data) -->
+      <aside class="wb-cues" aria-label="Cue list">
+        <div class="section-head">
+          <span>CUES</span>
+          <span class="wb-cues-meta">
+            <span class="tag" id="wbCueCount">0 cues</span>
+            <button type="button" class="btn tiny ghost" id="wbAddCue" disabled title="Not wired yet — project_save has no cue add command">+ cue</button>
+          </span>
+        </div>
+        <div class="row-note wb-cue-note" id="wbAddCueNote">+ cue · reorder: not wired yet</div>
+        <div class="wb-table-wrap">
+          <table class="wb-table" id="wbCueTable">
+            <thead><tr><th>#</th><th>Scene</th><th>Start</th><th>Len</th><th>Transition</th><th></th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <div class="row-note wb-cue-note" id="wbCueEditNote" hidden>reorder / delete: not wired yet — project_save has no cue command</div>
+      </aside>
+
+      <!-- CENTER: preview scope + one beat readout line -->
+      <div class="wb-stage">
+        <div class="wb-screen-wrap">
+          <div class="scope-bezel">
+            <div class="scope-screen" id="wbScreen">
+              <div class="screen-empty" id="wbEmpty">
+                <div class="boot-ring"></div>
+                <span>NO PROJECT</span>
+              </div>
+              <canvas id="wbCanvas" width="256" height="256" aria-hidden="true"></canvas>
+              <div class="screen-scanlines"></div>
+              <div class="screen-glare"></div>
+              <div class="osd osd-tl"><span class="osd-dot"></span><span id="wbOsdCue">—</span></div>
+              <div class="osd osd-tr"><span id="wbOsdRes">256²</span><span class="osd-sep">/</span><span id="wbOsdBeat">B0.00</span></div>
+              <div class="osd osd-bl"><span id="wbOsdProfile">—</span></div>
+              <div class="osd osd-br"><span id="wbOsdMs">—</span></div>
+              <div class="scope-corner tl"></div><div class="scope-corner tr"></div>
+              <div class="scope-corner bl"></div><div class="scope-corner br"></div>
+            </div>
+          </div>
+        </div>
+        <div class="wb-beat-line" id="wbBeatLine">beat 0.00 / 0.00 · cue — · transition 0%</div>
+      </div>
+
+      <!-- RIGHT: scene panel -->
+      <aside class="wb-side wb-scene" aria-label="Scene">
+        <div class="section-head wb-scene-head">
+          <span>SCENE <b id="wbSceneName">—</b></span>
+          <span class="wb-class-key"><i class="class-dot signal"></i>signal <i class="class-dot screen"></i>screen</span>
+        </div>
+        <div id="wbSceneForm"></div>
+
+        <details class="disclosure disclosure-sub" id="wbSceneEdit">
+          <summary><span class="disclosure-arrow">▸</span><span>Edit scene</span><span class="class-chip signal">signal</span><span class="disclosure-hint">sweep · target · mode · ease</span></summary>
+          <div class="disclosure-body" id="wbSceneEditBody"></div>
+        </details>
+
+        <details class="disclosure" id="wbTriggers">
+          <summary><span class="disclosure-arrow">▸</span><span>Triggers</span><span class="tag" id="wbTrigTag">0 rows</span></summary>
+          <div class="disclosure-body">
+            <table class="wb-table" id="wbTrigTable">
+              <thead><tr><th>On</th><th>Value</th><th>Action</th><th>Target</th><th></th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <div class="wb-actions">
+              <button class="btn small ghost" id="wbAddTrigger">+ row</button>
+              <button class="btn small accent" id="wbSaveTrig">Save map</button>
+            </div>
+            <p class="insp-note">Rows are written in the document's own shape (<code>{"on":{"note":60},"action":"next"}</code>) and validated by <code>owb-project</code> before the file is touched. <b>Fire</b> runs a row against the current beat from the developer drawer (<b>D</b>); a live run applies the same map from MIDI notes/CCs and the OSC session path.</p>
+          </div>
+        </details>
+
+        <details class="disclosure" id="wbShowAdvanced">
+          <summary><span class="disclosure-arrow">▸</span><span>Advanced</span><span class="disclosure-hint">live input · clock · MIDI · OSC · quantise</span></summary>
+          <div class="disclosure-body">
+            <div class="wb-live wb-live-config">
+              <label class="switch" for="wbDry" title="Device-free: step the transport and the OSC listener with no audio device"><input type="checkbox" id="wbDry" /><span>dry</span></label>
+              <span class="wb-field">
+                <label class="mini-label" for="wbClock">CLOCK</label>
+                <select class="select dark compact" id="wbClock">
+                  <option value="internal">internal</option>
+                  <option value="midi">MIDI</option>
+                </select>
+              </span>
+              <span class="wb-field">
+                <label class="mini-label" for="wbMidiPort">PORT</label>
+                <select class="select dark compact" id="wbMidiPort"><option value="">first</option></select>
+              </span>
+              <button class="btn tiny ghost" id="wbRefreshPorts" title="List the host's MIDI input ports and audio outputs" aria-label="Refresh MIDI ports and audio outputs">↻</button>
+              <span class="wb-field">
+                <label class="mini-label" for="wbOscPort">OSC</label>
+                <input type="number" class="inline-input" id="wbOscPort" min="0" max="65535" step="1" value="0" title="UDP port on 127.0.0.1 for the /owb/session verbs (0 = off)" />
+              </span>
+              <span class="wb-field">
+                <label class="mini-label" for="wbQuantise">Q</label>
+                <select class="select dark compact" id="wbQuantise">
+                  <option value="now">now</option>
+                  <option value="beat" selected>beat</option>
+                  <option value="bar">bar</option>
+                </select>
+              </span>
+              <span class="wb-field">
+                <label class="mini-label" for="wbDevice">DEVICE</label>
+                <select class="select dark compact" id="wbDevice"><option value="">default</option></select>
+              </span>
+              <span class="wb-live-read" id="wbLiveRead">no live run</span>
+            </div>
+          </div>
+        </details>
+      </aside>
+    </div>
+
+    <div class="wb-transport">
+      <button class="tbtn play" id="wbPlay" title="Play / pause the project beat clock (Space)">
+        <svg id="wbIconPlay" viewBox="0 0 20 20"><path d="M6 3.8 16 10 6 16.2z" fill="currentColor"/></svg>
+        <svg id="wbIconPause" viewBox="0 0 20 20" hidden><path d="M5.5 4h3v12h-3zM11.5 4h3v12h-3z" fill="currentColor"/></svg>
+      </button>
+      <button class="tbtn" id="wbRewind" title="Back to beat 0 (Home)">
+        <svg viewBox="0 0 20 20"><path d="M4 4v12M16 4.5 7.5 10 16 15.5z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+      </button>
+      <div class="wb-scrub">
+        <input type="range" id="wbBeat" min="0" max="68" step="0.25" value="0" aria-label="Beat" />
+        <div class="timeline-meta">
+          <span id="wbBeatRead">BEAT 0.00</span>
+          <span id="wbCueRead">—</span>
+          <span id="wbTransRead">—</span>
+        </div>
+      </div>
+      <div class="wb-live-ctl">
+        <span class="wb-live-status" id="wbLiveState">off</span>
+        <button class="btn small accent" id="wbLiveStart" title="Play the project live: the audio device (or dry), the internal or a MIDI clock, and the OSC session listener">Go live</button>
+        <button class="btn small ghost" id="wbLiveStop" disabled title="Stop the live transport">Stop</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ──────────────── Stage surface — full-bleed, canvas only ──────────────── -->
+  <section class="stageview" id="stageView" hidden aria-label="Stage — full-bleed output">
+    <canvas id="stageCanvas" aria-label="Stage scope output"></canvas>
+    <div class="stage-hud" id="stageHud">
+      <span class="stage-live" id="stageLive">●</span>
+      <span id="stageCue">— → —</span>
+      <span id="stageBar">bar 0.0 / 0</span>
+      <span id="stageQuant">Q beat</span>
+      <span id="stageFps">— fps</span>
+    </div>
+    <div class="stage-err" id="stageErr" role="alert" hidden></div>
+  </section>
+
+  <footer class="statusbar">
+    <div class="status-left">
+      <span class="status-dot" id="footDot"></span>
+      <span id="footMsg">Initialising core…</span>
+    </div>
+    <div class="status-center">
+      <span class="status-context" id="ctxValue">512² · ideal-dc</span>
+    </div>
+    <div class="status-right">
+      <button type="button" class="dev-toggle" id="devToggle" aria-controls="devDrawer" aria-expanded="false" title="Developer drawer (D)"><span aria-hidden="true">▸</span> Developer</button>
+      <span id="footVersion">OWB GUI</span>
+    </div>
+  </footer>
+
+  <!-- shared error banner (Rack · Show · Stage) — fixed above the status bar -->
+  <div class="error-banner" id="errorBanner" role="alert" hidden>
+    <div class="error-icon">!</div>
+    <div class="error-body">
+      <div class="error-title">RENDER FAILED</div>
+      <div class="error-msg" id="errorMsg"></div>
+    </div>
+    <button type="button" class="error-close" id="errorClose" aria-label="Dismiss">×</button>
+  </div>
+
+  <!-- ──────────────── developer drawer (D, ) — every dev-only panel lives here ──────────────── -->
+  <aside class="devdrawer" id="devDrawer" hidden aria-label="Developer drawer">
+    <div class="devdrawer-head">
+      <span class="devdrawer-title">DEVELOPER</span>
+      <button type="button" class="overlay-close" id="devClose" aria-label="Close developer drawer">×</button>
+    </div>
+
+    <!-- TIMINGS — frame timing rows (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecTimings">
+      <summary><span class="disclosure-arrow">▸</span><span>Timings</span><span class="disclosure-hint">frame render · eval · crt · advance</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="timing-hero">
+          <div class="timing-line">
+            <div>
+              <div class="eyebrow">FRAME RENDER</div>
+              <div class="big-value"><span id="mTotalMs">—</span><span class="unit">ms</span></div>
+            </div>
+            <div class="timing-side">
+              <div class="metric-mini"><span>EVAL</span><b id="mEvalMs">—</b></div>
+              <div class="metric-mini"><span>CRT</span><b id="mCrtMs">—</b></div>
+              <div class="metric-mini"><span>ADVANCE</span><b id="mAdvanceMs">—</b></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- BUDGET — samples/stroke budget bar (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecBudget">
+      <summary><span class="disclosure-arrow">▸</span><span>Budget</span><span class="disclosure-hint">16.7 ms builder budget · eval only</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="budget">
+          <div class="budget-head"><span>16.7 ms BUILDER BUDGET · EVAL ONLY</span><b id="mBudgetPct">—</b></div>
+          <div class="budget-track"><div class="budget-fill" id="budgetFill"></div><div class="budget-marker"></div></div>
+        </div>
+      </div>
+    </details>
+
+    <!-- CLIENT — client strip (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecClient">
+      <summary><span class="disclosure-arrow">▸</span><span>Client</span><span class="disclosure-hint">ipc · apply · decode · live fps</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="client-strip">
+          <span class="cs-label">CLIENT</span>
+          <span>IPC <b id="mIpcMs">—</b></span>
+          <span>APPLY <b id="mApplyMs">—</b></span>
+          <span>DECODE <b id="mDecodeMs">—</b></span>
+          <span>LIVE <b id="mLiveFps">—</b></span>
+        </div>
+      </div>
+    </details>
+
+    <!-- METRICS — metric grid (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecMetrics">
+      <summary><span class="disclosure-arrow">▸</span><span>Metrics</span><span class="disclosure-hint">samples · scope rate · seam · nodes · peak · lit</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="metric-grid">
+          <div class="metric"><span>FRAME SAMPLES</span><b id="mSamples">—</b></div>
+          <div class="metric"><span>SCOPE RATE</span><b id="mScopeFps">—</b></div>
+          <div class="metric"><span>SEAM JUMP</span><b id="mSeam">—</b></div>
+          <div class="metric"><span>NODES</span><b id="mNodes">—</b></div>
+          <div class="metric"><span>PEAK ENERGY</span><b id="mPeak">—</b></div>
+          <div class="metric"><span>LIT PIXELS</span><b id="mLit">—</b></div>
+        </div>
+      </div>
+    </details>
+
+    <!-- PIPELINE — the pipeline stage list (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecPipeline">
+      <summary><span class="disclosure-arrow">▸</span><span>Pipeline</span><span class="disclosure-hint">graph node order</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="section-head"><span>PIPELINE</span><span class="tag" id="pipelineCount">— nodes</span></div>
+        <div class="pipeline" id="pipeline"></div>
+      </div>
+    </details>
+
+    <!-- PROFILE — the device profile card (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecProfile">
+      <summary><span class="disclosure-arrow">▸</span><span>Profile</span><span class="disclosure-hint">device profile card</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="section-head"><span>DEVICE PROFILE</span><span class="tag" id="profileTag">—</span></div>
+        <div class="profile-card">
+          <div class="profile-title" id="profileName">ideal-dc</div>
+          <div class="profile-desc" id="profileDesc">—</div>
+          <div class="profile-specs">
+            <div><span>STREAM</span><b id="profileFs">—</b></div>
+            <div><span>COUPLING</span><b id="profileCoupling">—</b></div>
+            <div><span>PHOSPHOR τ</span><b id="profileTau">—</b></div>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- SESSION LOG — the session log list (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecSession">
+      <summary><span class="disclosure-arrow">▸</span><span>Session log</span><span class="disclosure-hint">local · renders and errors</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="section-head"><span>SESSION</span><span class="tag">LOCAL</span></div>
+        <div class="session-log" id="sessionLog">
+          <div class="log-line"><span class="log-time">—</span><span>No renders yet</span></div>
+        </div>
+      </div>
+    </details>
+
+    <!-- READING GUIDE — the reading guide text (Analyze pane) -->
+    <details class="disclosure dev-sec" id="devSecGuide">
+      <summary><span class="disclosure-arrow">▸</span><span>Reading guide</span><span class="disclosure-hint">how to read scope · debug · budget</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="section-head"><span>READING THE DISPLAY</span><span class="tag">GUIDE</span></div>
+        <div class="guide">
+          <div class="guide-row"><i class="guide-dot scope"></i><span><b>Scope</b> — photoreal P31 tube composite from the linear beam-energy buffer.</span></div>
+          <div class="guide-row"><i class="guide-dot debug"></i><span><b>Debug</b> — scanned samples; colour is step speed, amber dashes mark the closing seam.</span></div>
+          <div class="guide-row"><i class="guide-dot amber"></i><span><b>Budget</b> — 16.7 ms covers graph/scanner eval only; playback previews at 256².</span></div>
+        </div>
+      </div>
+    </details>
+
+    <!-- DEBUG TRACE — debug canvas + legend + tooltip (in the drawer since ) -->
+    <details class="disclosure dev-sec" id="devSecDebug" open>
+      <summary><span class="disclosure-arrow">▸</span><span>Debug trace</span><span class="disclosure-hint">scope · split · debug</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="dev-head-row">
+          <span class="dev-section-title">FRAME TRACE</span>
+          <div class="view-tabs" id="viewTabs">
+            <button type="button" data-view="scope">Scope</button>
+            <button type="button" data-view="split" class="active">Split</button>
+            <button type="button" data-view="debug">Debug</button>
+          </div>
+        </div>
+        <div class="pane pane-debug" id="paneDebug">
+          <div class="pane-label">
+            <span>DEBUG <i>FRAME TRACE</i></span>
+            <span class="pane-label-right"><span class="mini-led"></span><span id="debugSamples">— samples</span></span>
+          </div>
+          <div class="debug-wrap">
+            <canvas id="debugCanvas" width="600" height="600" aria-label="Frame debug trace"></canvas>
+            <div class="debug-empty" id="debugEmpty">Acquiring trace…</div>
+            <div class="debug-tooltip" id="debugTooltip" hidden></div>
+          </div>
+          <div class="debug-legend">
+            <div class="legend-item"><span class="legend-line slow"></span>slow</div>
+            <div class="legend-item"><span class="legend-line mid"></span>slew</div>
+            <div class="legend-item"><span class="legend-line fast"></span>fast</div>
+            <div class="legend-item seam"><span class="legend-dash"></span>seam <b id="legendSeam">—</b></div>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- GRAPH JSON — the Rack graph JSON editor (Project pane) + the Show .owb cue graph -->
+    <details class="disclosure dev-sec" id="devSecGraphJson">
+      <summary><span class="disclosure-arrow">▸</span><span>Graph JSON</span><span class="disclosure-hint">rack graph · show .owb graph</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="project-head">
+          <div>
+            <div class="eyebrow">GRAPH JSON</div>
+            <div class="project-name-lg" id="projectNameSide">untitled.owbproj</div>
+          </div>
+          <button class="btn small ghost" id="btnCopyJson">Copy</button>
+        </div>
+        <textarea id="projectJson" class="json-editor" spellcheck="false" aria-label="Project graph JSON"></textarea>
+        <div class="project-actions">
+          <button class="btn small accent" id="btnApplyJson">Apply JSON</button>
+          <button class="btn small ghost" id="btnRebuildRack">Rebuild from rack</button>
+        </div>
+        <p class="insp-note">The graph is the project. Rack edits rewrite this JSON; applied or loaded JSON runs as a custom graph until a rack control changes.</p>
+        <div class="section-head"><span>PROJECT FILE</span><span class="tag" id="projectModeTag">RACK</span></div>
+        <div class="facts">
+          <div><span>Format</span><b>Graph JSON</b></div>
+          <div><span>Nodes</span><b id="factNodes">—</b></div>
+          <div><span>Sink</span><b id="factSink">—</b></div>
+          <div><span>Path</span><b class="path-val" id="factPath">not saved</b></div>
+        </div>
+        <div class="section-head"><span>SHOW · .OWB CUE GRAPH</span><span class="tag">READ-ONLY</span></div>
+        <textarea id="wbCueGraph" class="json-editor" readonly spellcheck="false" aria-label="Selected cue's oscillation graph JSON"></textarea>
+      </div>
+    </details>
+
+    <!-- RAW CAMERA — raw cam.eye_* / target_* / up_* vectors (moved out of the Rack, ) -->
+    <details class="disclosure dev-sec" id="devSecRawCam">
+      <summary><span class="disclosure-arrow">▸</span><span>Raw camera</span><span class="disclosure-hint">eye · target · up vectors</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <p class="insp-note">Raw <code>cam.eye_*</code> / <code>cam.target_*</code> / <code>cam.up_*</code> scene-state vectors. Not wired yet: no command exposes them.</p>
+        <div data-dev-camera></div>
+      </div>
+    </details>
+
+    <!-- SHOW — cue facts + trigger Fire buttons and the tube/look facts (Tube pane) -->
+    <details class="disclosure dev-sec" id="devSecShow" open>
+      <summary><span class="disclosure-arrow">▸</span><span>Show</span><span class="disclosure-hint">cue facts · trigger fire · tube facts</span></summary>
+      <div class="disclosure-body dev-sec-body">
+        <div class="dev-head-row">
+          <span class="dev-section-title">SHOW · CUE FACTS</span>
+          <span class="tag" id="wbCueTag">—</span>
+        </div>
+        <div class="facts">
+          <div><span>Oscillation</span><b id="wbCueOsc">—</b></div>
+          <div><span>Profile</span><b id="wbCueProfile">—</b></div>
+          <div><span>Motion</span><b id="wbCueMotion">—</b></div>
+          <div><span>Look</span><b id="wbCueLook">—</b></div>
+          <div><span>Beats</span><b id="wbCueBeats">—</b></div>
+          <div><span>Transition</span><b id="wbCueTrans">—</b></div>
+          <div><span>Graph nodes</span><b id="wbCueNodes">—</b></div>
+        </div>
+
+        <div class="dev-head-row wb-dev-fire-head">
+          <span class="dev-section-title">TRIGGER FIRE</span>
+          <span class="tag" id="wbTrigFireTag">0 rows</span>
+        </div>
+        <div class="wb-dev-fire" id="wbDevFire"></div>
+        <p class="insp-note">Fire runs a row against the current beat; a live run applies the same trigger map from MIDI notes/CCs and the OSC session path.</p>
+
+        <div class="dev-head-row wb-dev-tube-head">
+          <span class="dev-section-title">TUBE · LOOK FACTS</span>
+          <span class="tag" id="lookTag">SCOPE</span>
+        </div>
+        <div class="tube-swatch">
+          <div class="tube-orb"></div>
+          <div>
+            <div class="eyebrow">PHOSPHOR</div>
+            <div class="tube-name">P31 GH <span>ZnS:Cu</span></div>
+            <div class="tube-meta">CIE <b>x 0.287</b> · <b>y 0.521</b> · peak 520 nm</div>
+          </div>
+        </div>
+        <div class="facts">
+          <div><span>Composite</span><b id="factComposite">photoreal RGB</b></div>
+          <div><span>Graticule</span><b>10 × 8 div</b></div>
+          <div><span>Vignette</span><b>0.25</b></div>
+          <div><span>Curvature</span><b>0.015</b></div>
+          <div><span>Bloom σ</span><b>0.35 %</b></div>
+          <div><span>Halo σ</span><b>2.0 %</b></div>
+        </div>
+        <p class="insp-note">The photoreal CRT composite sits on top of the physical beam energy buffer. Exposure, bloom, halation and persistence live in the Rack's <b>SCREEN · Look</b> group; the Oracle look stays the calibration raster. The tube reset button lives in the Rack's <b>▸ Advanced</b>.</p>
+        <p class="insp-note subtle">In Live playback the preview raster is capped at 256² for responsiveness and returns to the chosen raster on pause.</p>
+      </div>
+    </details>
+  </aside>
+
+  <!-- ─────────────────────────── settings dialog (⚙) ─────────────────────────── -->
+  <div class="overlay" id="settingsDialog" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
+    <div class="overlay-card settings-card">
+      <div class="overlay-head">
+        <span class="overlay-title" id="settingsTitle">Settings</span>
+        <button type="button" class="overlay-close" id="settingsCloseX" aria-label="Close settings">×</button>
+      </div>
+      <section class="settings-section" aria-labelledby="settingsAudioHeading">
+        <div class="section-head"><span id="settingsAudioHeading">AUDIO</span></div>
+        <div class="field-row">
+          <label class="mini-label" for="settingsAudioDevice">Output device</label>
+          <select id="settingsAudioDevice" class="select dark">
+            <option value="">System default</option>
+          </select>
+        </div>
+        <div class="row gap settings-audio-row">
+          <button type="button" class="btn ghost small" id="settingsAudioRefresh">Refresh</button>
+          <span class="row-note" id="settingsAudioNote"></span>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="settingsPlaybackHeading">
+        <div class="section-head"><span id="settingsPlaybackHeading">PLAYBACK</span></div>
+        <div class="field-row">
+          <label class="mini-label" for="settingsPreviewRes">Preview raster</label>
+          <select id="settingsPreviewRes" class="select dark">
+            <option value="256">256² · fast</option>
+            <option value="384">384² · live</option>
+            <option value="448">448²</option>
+            <option value="512">512² · fine</option>
+            <option value="640">640²</option>
+            <option value="768">768² · max</option>
+          </select>
+        </div>
+        <div class="row gap">
+          <label class="mini-label" for="settingsPreviewFps">Preview fps</label>
+          <input type="range" id="settingsPreviewFps" min="1" max="60" step="1" value="10" />
+          <output class="val" id="settingsPreviewFpsValue">10</output>
+        </div>
+      </section>
+      <div class="settings-foot">
+        <button type="button" class="btn accent small" id="settingsSave">Save</button>
+        <button type="button" class="btn ghost small" id="settingsReset">Reset to defaults</button>
+        <button type="button" class="btn ghost small" id="settingsClose">Close</button>
+        <span class="settings-status" id="settingsStatus"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─────────────────────────── keyboard map overlay (?) ─────────────────────────── -->
+  <div class="overlay" id="helpOverlay" role="dialog" aria-modal="true" aria-labelledby="helpTitle" hidden>
+    <div class="overlay-card">
+      <div class="overlay-head">
+        <span class="overlay-title" id="helpTitle">Keyboard</span>
+        <button type="button" class="overlay-close" id="helpClose" aria-label="Close keyboard map">×</button>
+      </div>
+      <table class="keys-table">
+        <thead><tr><th>Key</th><th>Rack</th><th>Show</th><th>Stage</th></tr></thead>
+        <tbody>
+          <tr><td><kbd>Space</kbd></td><td>play / pause</td><td>play / pause preview</td><td>play / pause</td></tr>
+          <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>step frame ±1</td><td>step beat ±1</td><td>prev / next cue</td></tr>
+          <tr><td><kbd>Home</kbd></td><td>frame 0</td><td>beat 0</td><td>beat 0</td></tr>
+          <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td><kbd>1</kbd> Rack · <kbd>2</kbd> Show</td><td><kbd>1</kbd> Rack · <kbd>2</kbd> Show</td><td>jump to cue</td></tr>
+          <tr><td><kbd>E</kbd></td><td>Export menu</td><td>Export menu</td><td>—</td></tr>
+          <tr><td><kbd>F</kbd></td><td>enter Stage</td><td>enter Stage</td><td>OS fullscreen</td></tr>
+          <tr><td><kbd>G</kbd></td><td>—</td><td>Go live / Stop</td><td>Go live / Stop</td></tr>
+          <tr><td><kbd>H</kbd></td><td>—</td><td>—</td><td>toggle HUD</td></tr>
+          <tr><td><kbd>?</kbd></td><td>this overlay</td><td>this overlay</td><td>this overlay</td></tr>
+          <tr><td><kbd>D</kbd></td><td>developer drawer</td><td>developer drawer</td><td>developer drawer</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td>close overlay / menu / drawer</td><td>close overlay / menu / drawer / exit Stage</td><td>exit Stage</td></tr>
+        </tbody>
+      </table>
+      <div class="overlay-foot">owb-core · deterministic</div>
+    </div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

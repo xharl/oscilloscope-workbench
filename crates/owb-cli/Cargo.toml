@@ -1,0 +1,25 @@
+[package]
+name = "owb-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "owb"
+path = "src/main.rs"
+
+[dependencies]
+hound = "3.5.1"
+image = { version = "0.25.6", default-features = false, features = ["jpeg"] }
+owb-audio = { workspace = true }
+owb-control = { workspace = true }
+owb-core = { workspace = true }
+owb-geom = { workspace = true }
+owb-graph = { workspace = true }
+owb-import = { workspace = true }
+owb-project = { workspace = true }
+owb-react = { workspace = true }
+owb-scan = { workspace = true }
+owb-sim = { workspace = true }

@@ -1,0 +1,1416 @@
+{
+  "format": "owb.project/1",
+  "name": "cold-start-showcase",
+  "bpm": 120.0,
+  "meter": [
+    4,
+    4
+  ],
+  "clock": "internal",
+  "loop": true,
+  "settings": {
+    "resolution": 1600,
+    "preview_resolution": 256
+  },
+  "oscillations": [
+    {
+      "name": "boot-title",
+      "profile": "ideal-dc",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "text",
+            "params": [
+              1.0
+            ],
+            "text": "SIGNAL / OWB"
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.1
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              2.0
+            ]
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "sway",
+        "period_beats": 4.0,
+        "amp": 0.12,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 3.6,
+        "bloom": 0.35,
+        "halo": 0.06,
+        "slow_frac": 0.04,
+        "slow_tau_ms": 50.0
+      },
+      "notes": "Cold open title card - Hershey text with beat-synced sway"
+    },
+    {
+      "name": "badge",
+      "profile": "tek-2205-like",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-svg",
+            "params": [],
+            "text": "tests/data/showcase/assets/logo.svg"
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.08
+            ]
+          },
+          {
+            "id": "pick",
+            "kind": "select-group",
+            "params": [
+              1.0
+            ]
+          },
+          {
+            "id": "twist",
+            "kind": "warp-twist",
+            "params": [
+              0.35,
+              0.0
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              1.0,
+              0.0,
+              1.0,
+              2.0
+            ]
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              6,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              4,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              6,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "spin",
+        "period_beats": 8.0,
+        "amp": 0.1,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 3.2,
+        "bloom": 0.45,
+        "halo": 0.08,
+        "slow_frac": 0.04,
+        "slow_tau_ms": 50.0
+      },
+      "notes": "SVG logo: select-group picks the sine element (group 1), twist warp, spin"
+    },
+    {
+      "name": "blueprint",
+      "profile": "ac-soundcard-15.9hz",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-dxf",
+            "params": [],
+            "text": "tests/data/showcase/assets/board.dxf"
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.06
+            ]
+          },
+          {
+            "id": "pick",
+            "kind": "select-group",
+            "params": [
+              1.0
+            ]
+          },
+          {
+            "id": "resample",
+            "kind": "resample",
+            "params": [
+              0.004
+            ]
+          },
+          {
+            "id": "taper",
+            "kind": "warp-taper",
+            "params": [
+              0.35,
+              0.0
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              0.0,
+              1.0,
+              1.0,
+              3.0
+            ]
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              7,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              4,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              5,
+              0
+            ],
+            "to": [
+              6,
+              0
+            ]
+          },
+          {
+            "from": [
+              7,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "off",
+        "period_beats": 2.0,
+        "amp": 0.1,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 2.8,
+        "bloom": 0.25,
+        "halo": 0.05,
+        "slow_frac": 0.02,
+        "slow_tau_ms": 30.0
+      },
+      "notes": "DXF board outline layer, resampled, tapered, AC-coupled tube"
+    },
+    {
+      "name": "machining",
+      "profile": "vectrex-like",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-gcode",
+            "params": [],
+            "text": "tests/data/showcase/assets/toolpath.gcode"
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.08
+            ]
+          },
+          {
+            "id": "pick",
+            "kind": "select-group",
+            "params": [
+              1.0
+            ]
+          },
+          {
+            "id": "bend",
+            "kind": "warp-bend",
+            "params": [
+              0.25,
+              0.0
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              1.0,
+              1.0,
+              1.0,
+              4.0
+            ]
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              6,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              4,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              6,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "off",
+        "period_beats": 2.0,
+        "amp": 0.1,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 4.2,
+        "bloom": 0.15,
+        "halo": 0.03,
+        "slow_frac": 0.01,
+        "slow_tau_ms": 20.0
+      },
+      "notes": "G-code toolpath, second tool (M6 group 1), time-weighted scan, bend warp"
+    },
+    {
+      "name": "crystal",
+      "profile": "dso-xy-like",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-mesh",
+            "params": [],
+            "text": "tests/data/showcase/assets/gem.obj"
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.1
+            ]
+          },
+          {
+            "id": "spherize",
+            "kind": "warp-spherize",
+            "params": [
+              0.2
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              0.0,
+              2.0,
+              0.0,
+              2.0
+            ]
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              5,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "spin",
+        "period_beats": 6.0,
+        "amp": 0.1,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 3.4,
+        "bloom": 0.3,
+        "halo": 0.07,
+        "slow_frac": 0.05,
+        "slow_tau_ms": 60.0
+      },
+      "notes": "OBJ gem wireframe (feature edges), spherize warp, spin, uniform allocation"
+    },
+    {
+      "name": "raster-scan",
+      "profile": "ideal-dc",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-raster",
+            "params": [],
+            "text": "tests/data/showcase/assets/wave.png"
+          },
+          {
+            "id": "fit_r",
+            "kind": "fit",
+            "params": [
+              0.05
+            ]
+          },
+          {
+            "id": "txt",
+            "kind": "text",
+            "params": [
+              1.0
+            ],
+            "text": "OSC"
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          },
+          {
+            "id": "fit_t",
+            "kind": "fit",
+            "params": [
+              0.05
+            ]
+          },
+          {
+            "id": "merge",
+            "kind": "merge",
+            "params": []
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              2.0
+            ]
+          },
+          {
+            "id": "reflect-file",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              8,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              4,
+              0
+            ],
+            "to": [
+              5,
+              1
+            ]
+          },
+          {
+            "from": [
+              5,
+              0
+            ],
+            "to": [
+              6,
+              0
+            ]
+          },
+          {
+            "from": [
+              6,
+              0
+            ],
+            "to": [
+              7,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              8,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "pulse",
+        "period_beats": 3.0,
+        "amp": 0.18,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 3.9,
+        "bloom": 0.5,
+        "halo": 0.1,
+        "slow_frac": 0.06,
+        "slow_tau_ms": 80.0
+      },
+      "notes": "PNG raster contour + text merged, pulse motion, ideal-dc"
+    },
+    {
+      "name": "waypoints",
+      "profile": "ac-soundcard-15.9hz",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-csv",
+            "params": [],
+            "text": "tests/data/showcase/assets/path.csv"
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.06
+            ]
+          },
+          {
+            "id": "resample",
+            "kind": "resample",
+            "params": [
+              0.002
+            ]
+          },
+          {
+            "id": "twist",
+            "kind": "warp-twist",
+            "params": [
+              0.3,
+              1.0
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              1.0,
+              0.0,
+              1.0,
+              2.0
+            ]
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              6,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              4,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              6,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "sway",
+        "period_beats": 2.0,
+        "amp": 0.1,
+        "phase": 0.25
+      },
+      "look": {
+        "exposure": 2.4,
+        "bloom": 0.2,
+        "halo": 0.04,
+        "slow_frac": 0.03,
+        "slow_tau_ms": 40.0
+      },
+      "notes": "CSV waypoint flower, resampled, twist about Y, sway with phase offset"
+    },
+    {
+      "name": "morph-lab",
+      "profile": "tek-2205-like",
+      "graph": {
+        "nodes": [
+          {
+            "id": "ta",
+            "kind": "text",
+            "params": [
+              1.0
+            ],
+            "text": "OWB"
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          },
+          {
+            "id": "fa",
+            "kind": "fit",
+            "params": [
+              0.1
+            ]
+          },
+          {
+            "id": "sb",
+            "kind": "import-svg",
+            "params": [],
+            "text": "tests/data/showcase/assets/logo.svg"
+          },
+          {
+            "id": "fb",
+            "kind": "fit",
+            "params": [
+              0.1
+            ]
+          },
+          {
+            "id": "pickb",
+            "kind": "select-group",
+            "params": [
+              2.0
+            ]
+          },
+          {
+            "id": "morph",
+            "kind": "morph",
+            "params": [
+              0.5,
+              1.0
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              1.0,
+              0.0,
+              1.0,
+              2.0
+            ]
+          },
+          {
+            "id": "reflect-file",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              9,
+              0
+            ]
+          },
+          {
+            "from": [
+              4,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              6,
+              0
+            ]
+          },
+          {
+            "from": [
+              5,
+              0
+            ],
+            "to": [
+              6,
+              1
+            ]
+          },
+          {
+            "from": [
+              6,
+              0
+            ],
+            "to": [
+              7,
+              0
+            ]
+          },
+          {
+            "from": [
+              7,
+              0
+            ],
+            "to": [
+              8,
+              0
+            ]
+          },
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              9,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "off",
+        "period_beats": 2.0,
+        "amp": 0.1,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 3.6,
+        "bloom": 0.35,
+        "halo": 0.06,
+        "slow_frac": 0.04,
+        "slow_tau_ms": 50.0
+      },
+      "notes": "Graph-level morph: text OWB to SVG triangle at t=0.5 (Auto correspondence)"
+    },
+    {
+      "name": "hatch-plate",
+      "profile": "dso-xy-like",
+      "graph": {
+        "nodes": [
+          {
+            "id": "src",
+            "kind": "import-svg",
+            "params": [],
+            "text": "tests/data/showcase/assets/plate.svg"
+          },
+          {
+            "id": "fit",
+            "kind": "fit",
+            "params": [
+              0.08
+            ]
+          },
+          {
+            "id": "hatch",
+            "kind": "hatch",
+            "params": [
+              0.08,
+              35.0
+            ]
+          },
+          {
+            "id": "xform",
+            "kind": "transform",
+            "params": [
+              0.0,
+              0.0,
+              0.0,
+              1.0,
+              1.0
+            ]
+          },
+          {
+            "id": "scan",
+            "kind": "scan",
+            "params": [
+              0.0,
+              0.0,
+              2.0,
+              1.0,
+              2.0
+            ]
+          },
+          {
+            "id": "reflect",
+            "kind": "reflect",
+            "params": []
+          }
+        ],
+        "edges": [
+          {
+            "from": [
+              0,
+              0
+            ],
+            "to": [
+              5,
+              0
+            ]
+          },
+          {
+            "from": [
+              1,
+              0
+            ],
+            "to": [
+              2,
+              0
+            ]
+          },
+          {
+            "from": [
+              2,
+              0
+            ],
+            "to": [
+              3,
+              0
+            ]
+          },
+          {
+            "from": [
+              3,
+              0
+            ],
+            "to": [
+              4,
+              0
+            ]
+          },
+          {
+            "from": [
+              5,
+              0
+            ],
+            "to": [
+              1,
+              0
+            ]
+          }
+        ]
+      },
+      "motion": {
+        "mode": "pulse",
+        "period_beats": 4.0,
+        "amp": 0.12,
+        "phase": 0.0
+      },
+      "look": {
+        "exposure": 4.0,
+        "bloom": 0.25,
+        "halo": 0.05,
+        "slow_frac": 0.03,
+        "slow_tau_ms": 40.0
+      },
+      "notes": "SVG plate outlines hatched at 35 degrees, uniform allocation"
+    }
+  ],
+  "cues": [
+    {
+      "oscillation": "boot-title",
+      "length_beats": 4.0,
+      "transition": {
+        "kind": "cut"
+      }
+    },
+    {
+      "oscillation": "badge",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "blend",
+        "beats": 2.0,
+        "ease": "in_out"
+      }
+    },
+    {
+      "oscillation": "blueprint",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "morph",
+        "beats": 4.0,
+        "ease": "linear"
+      }
+    },
+    {
+      "oscillation": "machining",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "blend",
+        "beats": 2.0,
+        "ease": "in"
+      }
+    },
+    {
+      "oscillation": "crystal",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "morph",
+        "beats": 2.0,
+        "ease": "out"
+      }
+    },
+    {
+      "oscillation": "raster-scan",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "cut"
+      }
+    },
+    {
+      "oscillation": "waypoints",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "blend",
+        "beats": 4.0,
+        "ease": "out"
+      }
+    },
+    {
+      "oscillation": "morph-lab",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "morph",
+        "beats": 4.0,
+        "ease": "in_out"
+      }
+    },
+    {
+      "oscillation": "hatch-plate",
+      "length_beats": 8.0,
+      "transition": {
+        "kind": "blend",
+        "beats": 2.0,
+        "ease": "linear"
+      }
+    }
+  ],
+  "triggers": [
+    {
+      "on": {
+        "note": 60
+      },
+      "action": "next"
+    },
+    {
+      "on": {
+        "note": 59
+      },
+      "action": "prev"
+    },
+    {
+      "on": {
+        "cc": 21
+      },
+      "action": "goto",
+      "cue": 0
+    },
+    {
+      "on": {
+        "cc": 22
+      },
+      "action": "goto",
+      "cue": "crystal"
+    },
+    {
+      "on": {
+        "note": 61
+      },
+      "action": "hold"
+    },
+    {
+      "on": {
+        "note": 62
+      },
+      "action": "resume"
+    }
+  ]
+}

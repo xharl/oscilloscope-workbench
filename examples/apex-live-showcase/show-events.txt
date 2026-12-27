@@ -1,0 +1,27 @@
+# APEX live showcase — scripted MIDI notes for `owb show --events`
+# <beat> <note> [velocity]  note 60=next 59=prev 61=hold 62=resume 63=goto crystal 64=scene fusion
+0 60 110
+2 60 110
+6 60 110
+8 63 95
+10 60 110
+12 62 90
+14 61 90
+16 62 90
+18 64 100
+20 60 110
+24 60 110
+28 63 95
+30 59 90
+32 60 110
+36 64 100
+40 60 110
+44 60 110
+48 63 95
+52 61 90
+54 62 90
+56 60 110
+60 64 100
+64 60 110
+68 63 95
+72 60 110

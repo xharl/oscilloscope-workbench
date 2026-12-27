@@ -1,0 +1,167 @@
+name: ci
+
+# Speed notes (2026-12-25):
+# - one run per ref: a new push cancels the superseded in-flight run (concurrency);
+# - docs-only pushes run no CI at all (paths-ignore);
+# - both cargo workspaces are cached (Swatinem/rust-cache), including app/src-tauri whose
+#   cold release build was the 7-11 min long pole of the windows job;
+# - the gates run on the debug profile: selftest 0.04 s, crt_profile --quick ~5 s, CLI smoke
+#   ~2 s. The release profile (codegen-units = 1, thin LTO) only made those builds ~45 s
+#   slower per job and checks nothing extra; the only release builds left are the GUI exes
+#   (windows and app-linux, both cached);
+# - `app-linux` (#102) is the third job: the app is its own excluded workspace, so it must
+#   be built once per OS it ships on. ubuntu-22.04 + the release.yml apt list, as proven there.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: ALSA headers (owb-audio -> cpal)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      # `cargo test` also builds every bin and example (crt_profile included): no separate
+      # `cargo build --all-targets` step.
+      - name: Tests
+        run: cargo test --workspace
+      # The optional Ableton Link backend (issue #40): ablink is pure Rust, so it builds on the
+      # runner too. The multicast interop test is `#[ignore]`d; the unit tests run here.
+      - name: Link feature builds and its tests pass
+        run: cargo test -p owb-control --features link
+      - name: Simulator self-test (the acceptance gate)
+        run: cargo run -q -p owb-cli -- selftest
+      - name: CRT profile harness compiles and matches the library
+        run: cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
+      - name: CLI smoke (render a frame in the photoreal look)
+        run: |
+          cargo run -q -p owb-cli -- render --text HI --out /tmp/hi.png --wav /tmp/hi.wav
+          cargo run -q -p owb-cli -- sim /tmp/hi.wav --out /tmp/hi-sim.png
+
+  # The same gate on the Windows platform: MSVC, WebView2, WASAPI and WinMM instead of
+  # ALSA/apt. `shell: bash` is Git Bash on the Windows runner, so the `run:` lines stay
+  # Linux-shaped; only the scratch dir changes ($RUNNER_TEMP instead of /tmp) and no
+  # step may call `apt`, `file` or `ffprobe` (none of them exist there).
+  windows:
+    runs-on: windows-latest
+    # Cold: ~11 min Tauri release build + ~4 min gate; warm cache: a few minutes.
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      # stable-x86_64-pc-windows-msvc; rustfmt/clippy stay on the ubuntu job.
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The app is its own workspace with its own Cargo.lock: cache its target dir too.
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+      - name: Tests
+        run: cargo test --workspace
+      - name: Simulator self-test (the acceptance gate)
+        run: cargo run -q -p owb-cli -- selftest
+      - name: CRT profile harness compiles and matches the library
+        run: cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
+      - name: CLI smoke (render a frame in the photoreal look)
+        # No `file`/`ffprobe` on the runner: the check is "exists and is non-empty".
+        run: |
+          cargo run -q -p owb-cli -- render --text HI --out "$RUNNER_TEMP/hi.png" --wav "$RUNNER_TEMP/hi.wav"
+          cargo run -q -p owb-cli -- sim "$RUNNER_TEMP/hi.wav" --out "$RUNNER_TEMP/hi-sim.png"
+          for f in hi.png hi.wav hi-sim.png; do
+            test -s "$RUNNER_TEMP/$f" || { echo "::error::missing or empty: $f"; exit 1; }
+            ls -l "$RUNNER_TEMP/$f"
+          done
+      # The app's own workspace is excluded from the root one, so `cargo test --workspace`
+      # above never builds these 9 parity/engine tests (direct vs sequential, fresh vs
+      # paused, graph eval). Debug profile on purpose: the lib tests link no GUI exe, so
+      # this is a compile + run of the test harness, minutes cheaper than the release
+      # link; Swatinem/rust-cache already warms `app/src-tauri -> target`.
+      # Runs before the release build so a red test fails the job before the ~11 min link.
+      - name: GUI lib tests (app/src-tauri)
+        run: |
+          cd app/src-tauri
+          cargo test --no-fail-fast
+      # `bundle.active` is false in app/src-tauri/tauri.conf.json, so this links
+      # owb-gui.exe against the runner's WebView2 — it builds no installer. The app is
+      # outside the root workspace and carries its own committed Cargo.lock.
+      #
+      # 2026-12-26 (Xavier): the release link is the 11 min long pole of this job and is
+      # not what a per-wave gate needs — it runs only on a manual dispatch (and in
+      # release.yml on tags). The per-push Windows signal is `cargo test --workspace` +
+      # the GUI lib tests above; the link is exercised before a release.
+      - name: GUI release build (owb-gui.exe, no bundle) — dispatch only
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          cd app/src-tauri
+          cargo build --release
+          ls -l target/release/owb-gui.exe
+
+  # Issue #102: the root workspace excludes the app (`Cargo.toml`: `exclude = ["app"]`), so
+  # the ubuntu `test` job above never touches app/src-tauri — the GUI used to be built only
+  # on Windows. A Linux-only break therefore reached main: at 25d1ed0 the brand icon
+  # icons/32x32.png was an indexed-palette PNG, and Tauri's `generate_context!` proc macro
+  # aborted a Linux build with "icon ... is not RGBA" while Windows stayed green (fixed in
+  # b1920c2 by exporting the PNGs as RGBA). `cargo test` compiles the lib, so the check runs
+  # there; the release build below additionally catches Linux-only link failures (webkit2gtk
+  # /libsoup symbols) that Windows cannot see.
+  app-linux:
+    # ubuntu-22.04, not ubuntu-latest: it is the distro release.yml has proven for the Tauri
+    # Linux build (glibc 2.35 floor) and its webkit2gtk-4.1 is the one Tauri v2 wants.
+    runs-on: ubuntu-22.04
+    # Cold: ~10 min webkit2gtk/tauri release link (the windows job's long pole) + apt; warm:
+    # a few minutes with `app/src-tauri -> target` cached.
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # Verbatim from release.yml's linux job, which builds owb-gui on this runner.
+      - name: System dependencies (GTK/WebKitGTK for the GUI, ALSA for the workspace)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libasound2-dev \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libsoup-3.0-dev
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Same two workspaces as the windows job and release.yml: the app has its own
+          # Cargo.lock/target, the root one is here for parity with the proven config.
+          workspaces: |
+            . -> target
+            app/src-tauri -> target
+      # Tests first, mirroring the windows job: a red parity/engine test fails the job before
+      # the expensive release link. `--no-fail-fast` reports every failing test in one run.
+      - name: GUI lib tests (app/src-tauri)
+        run: |
+          cd app/src-tauri
+          cargo test --no-fail-fast
+      # `bundle.active` is false in app/src-tauri/tauri.conf.json, so this links the owb-gui
+      # binary only — no installer, no bundling tooling.
+      - name: GUI release build (owb-gui, no bundle)
+        run: |
+          cd app/src-tauri
+          cargo build --release
+          test -x target/release/owb-gui
+          ls -l target/release/owb-gui
