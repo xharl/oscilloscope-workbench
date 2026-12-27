@@ -436,8 +436,8 @@ mod tests {
     #[test]
     fn project_render_refuses_nothing_to_render() {
         let opts = RenderOptions::default();
-        let err = render_project_file(&showcase(), &opts, &mut |_| true)
-            .expect_err("no output named");
+        let err =
+            render_project_file(&showcase(), &opts, &mut |_| true).expect_err("no output named");
         assert!(err.contains("nothing to render"), "{err}");
     }
 
@@ -495,7 +495,10 @@ mod tests {
         };
         let err = render_rack(&opts, &mut |p| p.done < 2).expect_err("cancelled on frame 2");
         assert_eq!(err, "cancelled");
-        assert!(!wav.exists(), "a cancelled rack render leaves no partial wav");
+        assert!(
+            !wav.exists(),
+            "a cancelled rack render leaves no partial wav"
+        );
     }
 
     #[test]
