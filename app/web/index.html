@@ -39,19 +39,16 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h8.6l2.4 2.4v8.6h-11z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5 2.5v3.4h5V2.5M5 13.5V9.2h6v4.3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
         Save
       </button>
-      <div class="export-wrap">
-        <button class="btn accent" id="btnExport" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" title="Export — PNG frame, WAV clip, MP4 clip (E)">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.8 6.8 8 10l3.2-3.2M2.5 11.8v1.7h11v-1.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          Export <span class="caret" aria-hidden="true">▾</span>
-        </button>
-        <div class="menu" id="exportMenu" role="menu" aria-label="Export" hidden>
-          <button type="button" class="menu-item" id="btnExportPng" role="menuitem" title="Export the last rendered frame as PNG">PNG frame</button>
-          <button type="button" class="menu-item" id="btnExportWav" role="menuitem" disabled title="Not wired yet — WAV clip export lands with S7">WAV clip <span class="menu-note">not wired yet</span></button>
-          <button type="button" class="menu-item" id="btnExportMp4" role="menuitem" disabled title="Not wired yet — MP4 clip export lands with S7">MP4 clip <span class="menu-note">not wired yet</span></button>
-        </div>
-      </div>
+      <button class="btn ghost" id="btnExport" type="button" title="Export the last rendered frame as PNG (E)">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.8 6.8 8 10l3.2-3.2M2.5 11.8v1.7h11v-1.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        Export PNG
+      </button>
+      <button class="btn accent" id="btnRender" type="button" aria-haspopup="dialog" aria-controls="renderDialog" title="Render audio + video (R)">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.8h11v8.4h-11zM6.4 6v4l3.6-2z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>
+        Render…
+      </button>
       <span class="run-state" id="statusPill" title="Render state"><i></i><span id="statusText">BOOTING</span></span>
-      <button class="btn ghost" id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsDialog" title="Settings — audio output, preview" aria-label="Settings">⚙</button>
+      <button class="btn ghost" id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsDialog" title="Settings — audio output, preview, screen" aria-label="Settings">⚙</button>
     </div>
   </header>
 
@@ -77,12 +74,11 @@
           <div id="textSource">
             <label class="field-label" for="srcText">Text <span class="hint">single-stroke font</span></label>
             <textarea id="srcText" rows="2" spellcheck="false" maxlength="80" placeholder="Type something">OWB</textarea>
-            <div class="row gap">
+            <div class="row gap" id="heightRow" hidden>
               <label class="mini-label" for="pHeight">Height</label>
               <input type="range" id="pHeight" min="0.01" max="64" step="0.05" value="1" />
               <output class="val" id="vHeight">1.00</output>
             </div>
-            <div class="file-hint" id="heightHint" hidden>Normalised by Fit — Height has no visible effect while Fit is in the graph (remove Fit in a custom graph to use it).</div>
           </div>
           <div id="fileSource" hidden>
             <div class="file-drop" id="fileDrop">
@@ -102,96 +98,17 @@
 
       <div class="rack-hairline" role="separator" aria-hidden="true"></div>
 
-      <!-- SCREEN master block: preview only, never in the audio -->
-      <section class="master" aria-labelledby="masterScreenName">
-        <div class="master-head">
-          <span class="master-name" id="masterScreenName">SCREEN</span>
-          <span class="master-note">preview only · never in the audio</span>
+      <!-- ▸ Advanced (closed): registry rows for the signal class only; the screen
+           class (look, look type, profile) lives in ⚙ Settings -->
+      <details class="disclosure" id="rackAdvanced">
+        <summary><span class="disclosure-arrow">▸</span><span>Advanced</span><span class="disclosure-hint">motion · scan · blanking</span></summary>
+        <div class="disclosure-body">
+          <section class="rack-group" aria-label="Advanced signal parameters">
+            <div class="group-head"><span class="group-name">Signal</span></div>
+            <div id="rackAdvancedSignal"></div>
+          </section>
         </div>
-        <div id="rackScreenGroups"></div>
-
-        <!-- ▸ Advanced (closed): registry rows + the legacy controls that still drive the renderer -->
-        <details class="disclosure" id="rackAdvanced">
-          <summary><span class="disclosure-arrow">▸</span><span>Advanced</span><span class="disclosure-hint">motion · warp · scan · blanking · profile · raster</span></summary>
-          <div class="disclosure-body">
-            <section class="rack-group" aria-label="Advanced signal parameters">
-              <div class="group-head"><span class="group-name">Signal</span></div>
-              <div id="rackAdvancedSignal"></div>
-              <div class="adv-block">
-                <div class="group-head"><span class="group-name">Warp</span></div>
-                <div class="field-row">
-                  <label class="mini-label" for="pWarp">Shape</label>
-                  <select id="pWarp" class="select">
-                    <option value="warp-bend">Bend</option>
-                    <option value="warp-twist">Twist</option>
-                    <option value="warp-taper">Taper</option>
-                    <option value="warp-spherize">Spherize</option>
-                  </select>
-                </div>
-                <div class="row gap" id="warpAmountRow">
-                  <label class="mini-label" for="pWarpAmt">Amount</label>
-                  <input type="range" id="pWarpAmt" min="-4" max="4" step="0.01" value="0" />
-                  <output class="val" id="vWarpAmt">0.00</output>
-                </div>
-                <div class="row gap" id="warpAxisRow" hidden>
-                  <span class="mini-label">Axis</span>
-                  <div class="segmented compact" id="warpAxis">
-                    <button type="button" class="active" data-axis="0">X</button>
-                    <button type="button" data-axis="1">Y</button>
-                    <button type="button" data-axis="2">Z</button>
-                  </div>
-                </div>
-              </div>
-              <div class="adv-block">
-                <div class="group-head"><span class="group-name">Animation</span></div>
-                <div class="field-row">
-                  <label class="mini-label" for="pAnim">Animation</label>
-                  <select id="pAnim" class="select" disabled title="Motion is the Rack's Motion group (motion.preset / motion.amp), rendered per frame by the backend">
-                    <option value="sway">Sway</option>
-                    <option value="spin">Spin</option>
-                    <option value="pulse">Pulse</option>
-                    <option value="off">Off (still)</option>
-                  </select>
-                </div>
-              </div>
-            </section>
-            <section class="rack-group" aria-label="Advanced screen parameters">
-              <div class="group-head"><span class="group-name">Screen</span></div>
-              <div id="rackAdvancedScreen"></div>
-              <div class="adv-block">
-                <div class="row gap">
-                  <span class="mini-label">Look type</span>
-                  <div class="segmented compact" id="lookTabs">
-                    <button type="button" class="active" data-look="scope">Scope</button>
-                    <button type="button" data-look="oracle">Oracle</button>
-                  </div>
-                </div>
-                <div class="field-row">
-                  <label class="mini-label" for="selProfile">Profile</label>
-                  <select id="selProfile" class="select dark"></select>
-                </div>
-                <div class="field-row">
-                  <label class="mini-label" for="selRes">Raster</label>
-                  <select id="selRes" class="select dark">
-                    <option value="256">256² · fast</option>
-                    <option value="384">384² · live</option>
-                    <option value="448">448²</option>
-                    <option value="512" selected>512² · fine</option>
-                    <option value="640">640²</option>
-                    <option value="768">768² · max</option>
-                  </select>
-                </div>
-                <div class="row gap">
-                  <label class="mini-label" for="selPlayFps">Preview fps</label>
-                  <input type="range" id="selPlayFps" min="1" max="60" step="1" value="10" />
-                  <output class="val" id="vSelPlayFps">10</output>
-                </div>
-                <button type="button" class="btn ghost small full" id="btnTubeReset">Reset tube defaults</button>
-              </div>
-            </section>
-          </div>
-        </details>
-      </section>
+      </details>
 
     </aside>
 
@@ -251,8 +168,6 @@
       </div>
       <div class="wb-head-actions">
         <button class="btn ghost small" id="wbStage" title="Stage — full-bleed output (F)">Stage</button>
-        <button class="btn ghost small" id="wbOpen" title="Open a .owb project">Open .owb</button>
-        <button class="btn ghost small" id="wbSave" title="Save bpm, loop, cue lengths and the trigger map into the .owb">Save</button>
         <span class="wb-field">
           <label class="mini-label" for="wbBpm">BPM</label>
           <input type="number" class="inline-input" id="wbBpm" min="20" max="300" step="0.5" value="120" />
@@ -270,17 +185,14 @@
           <span>CUES</span>
           <span class="wb-cues-meta">
             <span class="tag" id="wbCueCount">0 cues</span>
-            <button type="button" class="btn tiny ghost" id="wbAddCue" disabled title="Not wired yet — project_save has no cue add command">+ cue</button>
           </span>
         </div>
-        <div class="row-note wb-cue-note" id="wbAddCueNote">+ cue · reorder: not wired yet</div>
         <div class="wb-table-wrap">
           <table class="wb-table" id="wbCueTable">
-            <thead><tr><th>#</th><th>Scene</th><th>Start</th><th>Len</th><th>Transition</th><th></th></tr></thead>
+            <thead><tr><th>#</th><th>Scene</th><th>Start</th><th>Len</th><th>Transition</th></tr></thead>
             <tbody></tbody>
           </table>
         </div>
-        <div class="row-note wb-cue-note" id="wbCueEditNote" hidden>reorder / delete: not wired yet — project_save has no cue command</div>
       </aside>
 
       <!-- CENTER: preview scope + one beat readout line -->
@@ -311,14 +223,8 @@
       <aside class="wb-side wb-scene" aria-label="Scene">
         <div class="section-head wb-scene-head">
           <span>SCENE <b id="wbSceneName">—</b></span>
-          <span class="wb-class-key"><i class="class-dot signal"></i>signal <i class="class-dot screen"></i>screen</span>
         </div>
         <div id="wbSceneForm"></div>
-
-        <details class="disclosure disclosure-sub" id="wbSceneEdit">
-          <summary><span class="disclosure-arrow">▸</span><span>Edit scene</span><span class="class-chip signal">signal</span><span class="disclosure-hint">sweep · target · mode · ease</span></summary>
-          <div class="disclosure-body" id="wbSceneEditBody"></div>
-        </details>
 
         <details class="disclosure" id="wbTriggers">
           <summary><span class="disclosure-arrow">▸</span><span>Triggers</span><span class="tag" id="wbTrigTag">0 rows</span></summary>
@@ -626,15 +532,6 @@
       </div>
     </details>
 
-    <!-- RAW CAMERA — raw cam.eye_* / target_* / up_* vectors (moved out of the Rack, ) -->
-    <details class="disclosure dev-sec" id="devSecRawCam">
-      <summary><span class="disclosure-arrow">▸</span><span>Raw camera</span><span class="disclosure-hint">eye · target · up vectors</span></summary>
-      <div class="disclosure-body dev-sec-body">
-        <p class="insp-note">Raw <code>cam.eye_*</code> / <code>cam.target_*</code> / <code>cam.up_*</code> scene-state vectors. Not wired yet: no command exposes them.</p>
-        <div data-dev-camera></div>
-      </div>
-    </details>
-
     <!-- SHOW — cue facts + trigger Fire buttons and the tube/look facts (Tube pane) -->
     <details class="disclosure dev-sec" id="devSecShow" open>
       <summary><span class="disclosure-arrow">▸</span><span>Show</span><span class="disclosure-hint">cue facts · trigger fire · tube facts</span></summary>
@@ -680,7 +577,7 @@
           <div><span>Bloom σ</span><b>0.35 %</b></div>
           <div><span>Halo σ</span><b>2.0 %</b></div>
         </div>
-        <p class="insp-note">The photoreal CRT composite sits on top of the physical beam energy buffer. Exposure, bloom, halation and persistence live in the Rack's <b>SCREEN · Look</b> group; the Oracle look stays the calibration raster. The tube reset button lives in the Rack's <b>▸ Advanced</b>.</p>
+        <p class="insp-note">The photoreal CRT composite sits on top of the physical beam energy buffer. Exposure, bloom, halation and persistence live in <b>⚙ Settings → SCREEN</b> (preview only, never in the audio), with the look type, the tube profile and the look reset; the Oracle look stays the calibration raster.</p>
         <p class="insp-note subtle">In Live playback the preview raster is capped at 256² for responsiveness and returns to the chosen raster on pause.</p>
       </div>
     </details>
@@ -725,11 +622,127 @@
           <output class="val" id="settingsPreviewFpsValue">10</output>
         </div>
       </section>
+      <section class="settings-section" aria-labelledby="settingsScreenHeading">
+        <div class="section-head">
+          <span id="settingsScreenHeading">SCREEN</span>
+          <span class="master-note">preview only · never in the audio</span>
+        </div>
+        <div id="rackScreenGroups"></div>
+        <div id="rackAdvancedScreen"></div>
+        <div class="adv-block">
+          <div class="row gap">
+            <span class="mini-label">Look type</span>
+            <div class="segmented compact" id="lookTabs">
+              <button type="button" class="active" data-look="scope">Scope</button>
+              <button type="button" data-look="oracle">Oracle</button>
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="mini-label" for="selProfile">Profile</label>
+            <select id="selProfile" class="select dark"></select>
+          </div>
+          <button type="button" class="btn ghost small full" id="btnTubeReset">Reset Look defaults</button>
+        </div>
+      </section>
       <div class="settings-foot">
         <button type="button" class="btn accent small" id="settingsSave">Save</button>
         <button type="button" class="btn ghost small" id="settingsReset">Reset to defaults</button>
-        <button type="button" class="btn ghost small" id="settingsClose">Close</button>
         <span class="settings-status" id="settingsStatus"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─────────────────────────── render dialog (R) ─────────────────────────── -->
+  <div class="overlay" id="renderDialog" role="dialog" aria-modal="true" aria-labelledby="renderTitle" hidden>
+    <div class="overlay-card settings-card render-card">
+      <div class="overlay-head">
+        <span class="overlay-title" id="renderTitle">Render</span>
+        <button type="button" class="overlay-close" id="renderCloseX" aria-label="Close render">×</button>
+      </div>
+      <section class="settings-section" aria-labelledby="renderSourceHeading">
+        <div class="section-head"><span id="renderSourceHeading">SOURCE</span></div>
+        <div class="segmented wide" id="renderSourceTabs" role="tablist" aria-label="Render source">
+          <button type="button" role="tab" aria-selected="false" data-src="project">Show timeline (.owb)</button>
+          <button type="button" role="tab" aria-selected="true" data-src="rack" class="active">Rack loop</button>
+        </div>
+        <p class="insp-note subtle" id="renderSourceNote" hidden></p>
+      </section>
+      <section class="settings-section" aria-labelledby="renderOutHeading">
+        <div class="section-head"><span id="renderOutHeading">OUTPUT</span></div>
+        <div class="segmented wide" id="renderOutTabs" role="tablist" aria-label="Render output">
+          <button type="button" role="tab" aria-selected="true" data-out="av" class="active">Audio + video (WAV + MP4)</button>
+          <button type="button" role="tab" aria-selected="false" data-out="audio">Audio only (WAV)</button>
+        </div>
+        <p class="insp-note subtle" id="renderOutNote" hidden></p>
+      </section>
+      <section class="settings-section" aria-labelledby="renderRasterHeading">
+        <div class="section-head"><span id="renderRasterHeading">RASTER</span></div>
+        <div class="field-row">
+          <select id="renderRes" class="select dark" aria-label="Raster edge">
+            <option value="512">512²</option>
+            <option value="1024" selected>1024² · HD</option>
+            <option value="2048">2048²</option>
+            <option value="4096">4096²</option>
+          </select>
+        </div>
+        <p class="insp-note subtle">2048² and 4096² are slow — video frames render one at a time on the CPU.</p>
+      </section>
+      <section class="settings-section" aria-labelledby="renderFpsHeading">
+        <div class="section-head"><span id="renderFpsHeading">FRAME RATE</span></div>
+        <div class="field-row">
+          <select id="renderFps" class="select dark" aria-label="Frame rate">
+            <option value="30">30 fps</option>
+            <option value="60" selected>60 fps</option>
+            <option value="120">120 fps</option>
+          </select>
+        </div>
+        <p class="insp-note subtle">Stream rate = fps × samples per frame (96 kHz at 60 fps, 1600 samples).</p>
+      </section>
+      <section class="settings-section" id="renderShowBlock" aria-labelledby="renderShowHeading">
+        <div class="section-head"><span id="renderShowHeading">MUSIC BED</span><span class="master-note">optional</span></div>
+        <div class="field-row">
+          <label class="mini-label" for="renderMusic">Music WAV</label>
+          <div class="row gap render-path-row">
+            <input type="text" class="inline-input render-path" id="renderMusic" readonly placeholder="none" />
+            <button type="button" class="btn ghost small" id="renderMusicPick">Choose…</button>
+            <button type="button" class="btn ghost small" id="renderMusicClear">Clear</button>
+          </div>
+        </div>
+      </section>
+      <section class="settings-section" id="renderRackBlock" aria-labelledby="renderRackHeading">
+        <div class="section-head"><span id="renderRackHeading">LOOP</span></div>
+        <div class="field-row">
+          <label class="mini-label" for="renderLoops">Repeats</label>
+          <input type="number" class="inline-input" id="renderLoops" min="1" max="8" step="1" value="1" />
+        </div>
+        <p class="insp-note subtle" id="renderLoopRead">—</p>
+        <p class="insp-note subtle" id="renderMotionNote" hidden>Motion preset is off — the loop is static, but it can still be rendered.</p>
+      </section>
+      <section class="settings-section" aria-labelledby="renderDestHeading">
+        <div class="section-head"><span id="renderDestHeading">DESTINATION</span></div>
+        <div class="field-row">
+          <label class="mini-label" for="renderDest">Base path</label>
+          <div class="row gap render-path-row">
+            <input type="text" class="inline-input render-path" id="renderDest" readonly placeholder="choose a destination…" />
+            <button type="button" class="btn ghost small" id="renderDestPick">Choose…</button>
+          </div>
+        </div>
+        <div class="render-files" id="renderOutFiles"></div>
+      </section>
+      <section class="settings-section" aria-labelledby="renderProgressHeading">
+        <div class="section-head"><span id="renderProgressHeading">PROGRESS</span><span class="tag" id="renderStateTag">IDLE</span></div>
+        <div class="render-track" id="renderBarTrack"><div class="render-fill" id="renderBarFill"></div></div>
+        <div class="render-line">
+          <span id="renderStage">Idle</span>
+          <span class="render-meta"><span id="renderElapsed">0.0 s</span><span id="renderEta"></span></span>
+        </div>
+        <div class="render-result" id="renderResult" hidden></div>
+        <div class="render-outputs" id="renderOutputs" hidden></div>
+      </section>
+      <div class="settings-foot">
+        <button type="button" class="btn accent small" id="renderGo" disabled>Render</button>
+        <button type="button" class="btn ghost small" id="renderCancel" hidden disabled>Cancel</button>
+        <button type="button" class="btn ghost small" id="renderClose">Close</button>
       </div>
     </div>
   </div>
@@ -748,7 +761,8 @@
           <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>step frame ±1</td><td>step beat ±1</td><td>prev / next cue</td></tr>
           <tr><td><kbd>Home</kbd></td><td>frame 0</td><td>beat 0</td><td>beat 0</td></tr>
           <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td><kbd>1</kbd> Rack · <kbd>2</kbd> Show</td><td><kbd>1</kbd> Rack · <kbd>2</kbd> Show</td><td>jump to cue</td></tr>
-          <tr><td><kbd>E</kbd></td><td>Export menu</td><td>Export menu</td><td>—</td></tr>
+          <tr><td><kbd>E</kbd></td><td>Export PNG</td><td>Export PNG</td><td>—</td></tr>
+          <tr><td><kbd>R</kbd></td><td>Render…</td><td>Render…</td><td>—</td></tr>
           <tr><td><kbd>F</kbd></td><td>enter Stage</td><td>enter Stage</td><td>OS fullscreen</td></tr>
           <tr><td><kbd>G</kbd></td><td>—</td><td>Go live / Stop</td><td>Go live / Stop</td></tr>
           <tr><td><kbd>H</kbd></td><td>—</td><td>—</td><td>toggle HUD</td></tr>

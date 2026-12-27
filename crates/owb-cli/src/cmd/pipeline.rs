@@ -649,6 +649,27 @@ pub(crate) struct Outcome {
     pub(crate) frame_index: u64,
 }
 
+/// Which pass a render is in, for [`Progress`] reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressStage {
+    /// The WAV pass: one `engine.frame_at` per frame, then the writer.
+    Audio,
+    /// The MP4 pass: one `frame_at` + one CRT exposure per frame.
+    Video,
+    /// The single `--out` frame.
+    Frame,
+}
+
+/// One progress report: the stage, frames done in that stage, and the units the whole
+/// render will do (`wav frames + video frames + 1 for --out`; zero-total when nothing was
+/// asked for).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Progress {
+    pub stage: ProgressStage,
+    pub done: u64,
+    pub total: u64,
+}
+
 /// Render `project` end to end: WAV, then MP4, then the PNG at `--beat`.
 ///
 /// `origin` is the file the user named, for the error messages; `subject` is the command,
@@ -661,6 +682,19 @@ pub(crate) fn render(
     origin: &Path,
     req: &Request,
     subject: Subject,
+) -> Result<Outcome, Fail> {
+    render_with(project, origin, req, subject, &mut |_| true)
+}
+
+/// [`render`] with a progress hook: after every frame the hook gets a [`Progress`] and
+/// returns `false` to stop the render (`Err` with [`Fail::cancelled`]; the caller removes
+/// the partial outputs). The CLI passes a hook that never stops.
+pub(crate) fn render_with(
+    project: &Project,
+    origin: &Path,
+    req: &Request,
+    subject: Subject,
+    hook: &mut dyn FnMut(&Progress) -> bool,
 ) -> Result<Outcome, Fail> {
     // 0. The document's own directory is what its import paths mean (issue #90):
     // `import-svg` reads `assets/logo.svg` against the process CWD, so a project opened
@@ -706,6 +740,25 @@ pub(crate) fn render(
     let plan = frame_plan(n, req.fs, project.bpm, project.total_beats(), subject)?;
     let frame_index = plan.frame_of(req.beat);
 
+    // 2c. Progress: one unit per frame of every requested pass (WAV, video, then the
+    // single `--out` frame). `hook` sees one report per unit and returns `false` to stop.
+    let mut progress = Progress {
+        stage: ProgressStage::Audio,
+        done: 0,
+        total: u64::from(req.wav.is_some()) * plan.frames
+            + u64::from(req.video.is_some()) * plan.frames
+            + u64::from(req.out.is_some()),
+    };
+    let mut tick = |progress: &mut Progress, stage: ProgressStage| -> Result<(), Fail> {
+        progress.stage = stage;
+        progress.done += 1;
+        if hook(progress) {
+            Ok(())
+        } else {
+            Err(Fail::cancelled())
+        }
+    };
+
     // 2b. `--music`: read and convert the bed once, before any output is written — a
     // missing or unreadable file fails cleanly, and the WAV, the MP4 and the PNG all
     // play the same mixed sample stream (the preview draws the post-mix signal). Frame
@@ -740,6 +793,7 @@ pub(crate) fn render(
                 .map_err(|e| Fail::failed(format!("cannot render frame {k} (beat {beat}): {e}")))?;
             mix_frame(k, &mut frame);
             frames.push(frame);
+            tick(&mut progress, ProgressStage::Audio)?;
         }
         write_wav(wav, &frames, req.fs)
             .map_err(|e| Fail::failed(format!("cannot write {}: {e}", wav.display())))?;
@@ -768,6 +822,7 @@ pub(crate) fn render(
             let image = render_frame(&mut sim, &frame, req.look);
             check_image(&image, req.res, req.look)?;
             pipe.write_frame(&image)?;
+            tick(&mut progress, ProgressStage::Video)?;
         }
         pipe.finish()?;
     }
@@ -793,6 +848,7 @@ pub(crate) fn render(
             Look::Oracle => save_png(out, req.res, &image),
         };
         written.map_err(|e| Fail::failed(format!("cannot write {}: {e}", out.display())))?;
+        tick(&mut progress, ProgressStage::Frame)?;
     }
 
     Ok(Outcome {

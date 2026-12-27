@@ -176,12 +176,12 @@ async def main():
             ("03_text_edit", "(() => { const e = document.querySelector('#srcText'); e.value='ABCD'; e.dispatchEvent(new Event('input', {bubbles:true})); })()", 1.3),
             ("04_margin_slider", "(() => { const e = document.querySelector('#pMargin'); e.value='0.2'; e.dispatchEvent(new Event('input', {bubbles:true})); })()", 1.3),
             ("05_rotate_slider", "(() => { const e = document.querySelector('#pRot'); e.value='45'; e.dispatchEvent(new Event('input', {bubbles:true})); })()", 1.3),
-            ("06_warp_bend", "(() => { const e = document.querySelector('#pWarp'); e.value='warp-bend'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 1.3),
-            ("07_anim_spin", "(() => { const e = document.querySelector('#pAnim'); e.value='spin'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 1.3),
-            ("08_look_oracle", "document.querySelectorAll('#lookTabs button')[1].click()", 1.3),
-            ("09_profile_tek", "(() => { const e = document.querySelector('#selProfile'); e.value='tek-2205-like'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 1.3),
-            ("10_raster_256", "(() => { const e = document.querySelector('#selRes'); e.value='256'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 1.6),
-            ("11_raster_768", "(() => { const e = document.querySelector('#selRes'); e.value='768'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 2.6),
+            ("06_warp_bend", "(() => { document.querySelector('#rackAdvanced').open = true; document.querySelector('#rack3d').open = true; const e = document.querySelector('#param-warp-kind'); e.value='0'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 1.3),
+            ("07_motion_spin", "(() => { const e = document.querySelector('#motionPreset'); e.value='2'; e.dispatchEvent(new Event('change', {bubbles:true})); })()", 1.3),
+            ("08_look_oracle", "(() => { document.querySelector('#btnSettings').click(); document.querySelectorAll('#lookTabs button')[1].click(); document.querySelector('#settingsCloseX').click(); })()", 1.3),
+            ("09_profile_tek", "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#selProfile'); e.value='tek-2205-like'; e.dispatchEvent(new Event('change', {bubbles:true})); document.querySelector('#settingsCloseX').click(); })()", 1.3),
+            ("10_raster_256", "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#settingsPreviewRes'); e.value='256'; document.querySelector('#settingsSave').click(); document.querySelector('#settingsCloseX').click(); })()", 1.6),
+            ("11_raster_768", "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#settingsPreviewRes'); e.value='768'; document.querySelector('#settingsSave').click(); document.querySelector('#settingsCloseX').click(); })()", 2.6),
         ]
         for tag, expr, settle in steps:
             await c.ev(expr)
@@ -189,7 +189,7 @@ async def main():
             await state(tag)
 
         # back to defaults for the save test
-        await c.ev("(() => { const e = document.querySelector('#selRes'); e.value='512'; e.dispatchEvent(new Event('change', {bubbles:true})); })()")
+        await c.ev("(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#settingsPreviewRes'); e.value='512'; document.querySelector('#settingsSave').click(); document.querySelector('#settingsCloseX').click(); })()")
         await asyncio.sleep(2.0)
         await state("12_back_512")
 

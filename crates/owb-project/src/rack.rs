@@ -199,12 +199,7 @@ pub fn rack_graph(req: &RackRequest) -> Result<Graph, String> {
     }
 
     // Rule 3: motion at the frame's beat.
-    let scan_samples = registry_value(&req.values, "scan.samples");
-    let n = if scan_samples >= 1.0 {
-        scan_samples.round() as u32
-    } else {
-        req.samples
-    };
+    let n = frame_samples(req);
     let beats_per_frame = (f64::from(n) / req.fs) * (req.bpm / 60.0);
     let beat = req.frame as f64 * beats_per_frame;
 
@@ -224,6 +219,18 @@ pub fn rack_graph(req: &RackRequest) -> Result<Graph, String> {
     }
 
     Ok(graph)
+}
+
+/// Samples per frame for `req`: `scan.samples` (resolved through its registry spec)
+/// when it is at least 1, else `req.samples`. The rule the graph, the live engine and
+/// [`crate::rack::rack_graph`]'s frame clock all share.
+pub fn frame_samples(req: &RackRequest) -> u32 {
+    let scan_samples = registry_value(&req.values, "scan.samples");
+    if scan_samples >= 1.0 {
+        scan_samples.round() as u32
+    } else {
+        req.samples
+    }
 }
 
 /// A registry id's value resolved through its spec (the entry in `values`, or the spec

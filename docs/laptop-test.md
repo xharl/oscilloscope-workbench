@@ -117,8 +117,8 @@ DOM steps (real DOM events through the devtools/CDP port, not synthetic API call
 2. **Open** the showcase: `tests/data/showcase/showcase.owb` (9 cues, 68 beats; the file
    dialog can be filled with `WM_SETTEXT` or the CDP file input). The top-bar `Open`
    dialog asks for graph JSON; a picked `.owb` routes to the Show loader and switches the
-   surface to Show (Show's own `Open .owb` does the same). The cue list shows 9
-   rows and the status strip reports the loaded project.
+   surface to Show. The cue list shows 9 rows and the status strip reports the loaded
+   project.
 3. **Rack — SIGNAL.** The groups are built from the `owb-params` registry
    (`buildRackControls()`), not hand-written:
    - `Shape`: `fit.margin`, `xform.rz`, `xform.sx`, `xform.sy`, `xform.tx`, `xform.ty`.
@@ -137,13 +137,13 @@ DOM steps (real DOM events through the devtools/CDP port, not synthetic API call
    - `Motion`: `motion.preset` is enabled. Pick `sway` then `spin_z` and press play:
      the trace animates (the backend renders the motion in each frame's beat) and the
      loop length is `motion.loop` (`Rack ▸ Advanced ▸ Signal`, default 120 frames).
-     Set the preset back to `off` → the trace is static and identical to before.
+     Set the preset back to `off` → the trace is static and identical to before, and the
+     `motion.amp` / `motion.period_beats` / `motion.phase` rows are disabled (nothing
+     drives them while the preset is `off`).
      `motion.amp` scales the chosen preset and clamps through `set_param`.
-   - `Morph`: `morph.t` is enabled, clamps through `set_param` and logs "stored; not
-     wired to the renderer yet" (the Rack has no morph node, so the picture does not
-     change). The `Target` (`#morphTarget`) and `▸ mode · sweep` rows are still
-     **expected disabled** with a "not wired yet" note. An *enabled* control that does
-     nothing is a bug — except `morph.t`, which is stored only.
+   - There is no **Morph** group: the Rack SIGNAL groups are Shape, Motion and Scan (the
+     Rack graph has no morph node — morph is a Show cue transition). An enabled control
+     that does nothing is a bug.
    - `▸ 3D transform` disclosure: every row is now enabled.
      - `xform.rx` / `xform.ry` tilt the flat shape (it goes edge-on near 90°).
      - `xform.tz` / `xform.sz` do nothing visible or audible while the camera is
@@ -154,8 +154,9 @@ DOM steps (real DOM events through the devtools/CDP port, not synthetic API call
 4. **Rack `Reset`** (`#rackReset`): change a handful of rows (e.g. `xform.tx`,
    `motion.preset` = `spin_z`, `warp.amount`), press `Reset` → every row returns to
    its registry default and the picture re-renders. `render.raster` / `render.preview_fps`
-   are registry params too, so the `⚙` PLAYBACK values and the legacy Warp controls
-   follow the reset; the audio device and `settings.json` are untouched.
+   are registry params too, so the `⚙` PLAYBACK values (`#settingsPreviewRes`,
+   `#settingsPreviewFps`) and the Rack `▸ Advanced` `#lookTabs` / `#selProfile` follow the
+   reset; the audio device and `settings.json` are untouched.
 5. **Settings** (`⚙`, `#btnSettings` → `#settingsDialog`):
    - `Output device` (`#settingsAudioDevice`) lists the host devices returned by
      `live_devices()` plus `System default` (always present); `Refresh` re-lists the
@@ -164,36 +165,39 @@ DOM steps (real DOM events through the devtools/CDP port, not synthetic API call
      (quit the app, relaunch, reopen `⚙`: the device is still selected).
    - `Preview raster` (`#settingsPreviewRes`) is the registry `render.raster` list —
      256 / 384 / 448 / 512 / 640 / 768 — and `Preview fps` (`#settingsPreviewFps`) is a
-     range 1–60; they hold the same values as the Rack's `#selRes` / `#selPlayFps` (and
-     the same params as the Look/Profile selects). Saving applies them through
-     `set_param` and the visible surface re-renders at the new raster/rate.
+     range 1–60; these dialog controls are the only ones for `render.raster` /
+     `render.preview_fps`. Saving applies them through `set_param` and the visible surface
+     re-renders at the new raster/rate.
    - `Reset to defaults` restores `{System default, 512, 10}` and saves them.
    - An old `settings.json` with `previewRes: 1024` loads as 768 (the nearest allowed
      raster).
    - The workbench live-strip device select (`#wbDevice`, Show `▸ Advanced`) defaults
      to the saved device on open/refresh.
-6. **Rack — SCREEN.** `look.exposure`, `look.bloom`, `look.halo`, `look.persistence`:
-   the trace's glow changes; nothing in the audio changes (these are screen-class).
-   `exposure`/`bloom`/`halo` change the paused frame 0; `persistence` does not at frame 0
-   (multiplying one frame's energy is the same for every value) — compare from frame 1
-   on (e.g. frame 5: 0.04 / 0.10 / 0.25 give three distinct previews), and the Rack
-   rail scrolls when the window is short (SCREEN · Look starts at the bottom edge at
-   1440×880; the `▸ Advanced` rows sit below).
-7. **Source.** Type in the text box → preview follows; `Height` (`#pHeight`) clamps
-   0.01–64 (the `source.height` registry spec). Switch the source tab to File,
-   pick a file → the filename shows and the geometry changes.
-8. **Show surface.** Flip the `Rack │ Show` switch (or press `2`) to Show: cue table (click a
-   row to seek; the `Len` cell is an editable number input — `<= 0` reverts; `✎` reveals the
-   disabled reorder/delete actions), preview and beat readout line, `SCENE` panel (Look rows
-   are enabled preview-only overrides; signal rows are disabled with a "not wired yet" note),
-   `▸ Edit scene` / `▸ Triggers` / `▸ Advanced`, transport with `Go live` / `Stop` (`G` toggles
-   them too) and the one-line live status. In `▸ Triggers`, rows the table cannot edit (a
-   `scene`/`param` action, an `osc`/`audio` source, `cc` thresholds, `quantise`, other extra
-   keys) show as read-only `read-only · kept as-is on save` rows and must survive Save
-   verbatim. Change a cue length / bpm / a trigger → the top-bar context label ends in ` •`;
-   leaving Show, opening another `.owb` or loading graph JSON asks before discarding; Go live
-   saves first. Scrub across a cue boundary → the selected cue follows. Switch back to the Rack
-   with `1` (confirm if dirty).
+6. **Settings — SCREEN.** Open `⚙` Settings → **SCREEN**: `look.exposure`, `look.bloom`,
+   `look.halo`, `look.persistence`: the trace's glow changes; nothing in the audio changes
+   (these are screen-class). `exposure`/`bloom`/`halo` change the paused frame 0;
+   `persistence` does not at frame 0 (multiplying one frame's energy is the same for every
+   value) — compare from frame 1 on (e.g. frame 5: 0.04 / 0.10 / 0.25 give three distinct
+   previews). The Rack rail itself no longer shows a SCREEN block — it is
+   Source / Shape / Motion / Scan plus `▸ Advanced`; the look type (Scope │ Oracle), the
+   profile select and `Reset Look defaults` are in the same SCREEN section.
+7. **Source.** Type in the text box → preview follows. The `Height` row (`#heightRow`,
+   `#pHeight`) is hidden while the Rack graph has a `fit` node (it normalises `source.height`
+   away); load a custom graph without Fit and it shows, clamping 0.01–64 (the `source.height`
+   registry spec). Switch the source tab to File, pick a file → the filename shows and the
+   geometry changes.
+8. **Show surface.** Flip the `Rack │ Show` switch (or press `2`) to Show: 5-column cue table
+   `# / Scene / Start / Len / Transition` (click a row to seek; the `Len` cell is an editable
+   number input — `<= 0` reverts; there is no `+ cue`, reorder or delete button), preview and
+   beat readout line, `SCENE` panel (only the Look rows exist, as preview-only overrides; the
+   signal rows and `▸ Edit scene` were removed), `▸ Triggers` / `▸ Advanced`, transport with
+   `Go live` / `Stop` (`G` toggles them too) and the one-line live status. In `▸ Triggers`,
+   rows the table cannot edit (a `scene`/`param` action, an `osc`/`audio` source, `cc`
+   thresholds, `quantise`, other extra keys) show as read-only `read-only · kept as-is on
+   save` rows and must survive Save verbatim. Change a cue length / bpm / a trigger → the
+   top-bar context label ends in ` •`; leaving Show, opening another `.owb` or loading graph
+   JSON asks before discarding; Go live saves first. Scrub across a cue boundary → the
+   selected cue follows. Switch back to the Rack with `1` (confirm if dirty).
 9. **Live control.** `dry` checked, OSC port 9123, quantise select in Show `▸ Advanced`;
    `Go live` → the beat advances at the project tempo and the cue follows the beat;
    `Stop` ends cleanly. Send one OSC verb to the port (`/owb/session/next`) and watch the
@@ -201,11 +205,19 @@ DOM steps (real DOM events through the devtools/CDP port, not synthetic API call
 10. **Save / Export.** Save routes by surface: on Show (or a Show Stage) it writes the `.owb`
     (bpm, loop, cue lengths, trigger map) — the cue lengths and `Start`/`Transition` cells
     refresh from the reply; on Rack it writes the graph JSON and refuses an `.owb` path.
-    `Export ▾` → `PNG frame` exports what the surface shows: the shown project frame on
-    Show/Show-Stage, the Rack frame on Rack/Rack-Stage (`WAV clip` / `MP4 clip` are visibly
-    disabled).
-11. **Console.** No uncaught JS error, no failed Tauri command in the WebView console
-    during 1–10. Record any that appear, with the step number.
+    `Export PNG` (`#btnExport`, `E`) exports what the surface shows: the shown project frame
+    on Show/Show-Stage, the Rack frame on Rack/Rack-Stage.
+11. **Render…** (`#btnRender`, `R`): on Rack with `Audio only (WAV)` and destination
+    `<dir>/clip` → progress walks `Audio · n / total frames`, the summary reads
+    `N frames · clip s · 60 fps · 1024² · ideal-dc`, and `<dir>/clip.wav` plays the loop
+    (24-bit stereo at 60 fps × samples per frame). With `Audio + video` (ffmpeg on PATH) the
+    same run writes `<dir>/clip.mp4`; without ffmpeg the AV option is disabled and the note
+    says so. On Show with a saved `.owb` the SOURCE defaults to `Show timeline (.owb)` and
+    the music bed block appears; `Cancel` mid-video stops within a frame and leaves no
+    partial file (`Cancelled — no files written`). `Render` refuses to start a second job
+    while one runs, and Esc/Close are inert while running.
+12. **Console.** No uncaught JS error, no failed Tauri command in the WebView console
+    during 1–11. Record any that appear, with the step number.
 
 Human checks:
 
@@ -226,8 +238,9 @@ Run inside the same real WebView (layout, key routing and the drawer scroll are 
 by synthetic DOM calls). Record pass/fail per line in §7.
 
 1. **Three surfaces at both viewports.** With the window at 1440×880 and 1120×720, visit
-   Rack (`Rack │ Show` switch on Rack: scope + one 44 px transport, SIGNAL / SCREEN rail
-   with `▸ 3D transform` and `▸ Advanced` closed, one `#scopeStatus` line under the bezel),
+   Rack (`Rack │ Show` switch on Rack: scope + one 44 px transport, Source / Shape /
+   Scan rail with `▸ 3D transform` and `▸ Advanced` closed, no SCREEN block, one
+   `#scopeStatus` line under the bezel),
    Show (open `tests/data/showcase/showcase.owb`: cue list, preview + beat readout line,
    `SCENE` panel — the 3-column grid still holds at 1120×720) and Stage (`F` from either
    surface: full-bleed canvas + HUD — from Rack it shows the Rack frame, from Show the project
@@ -238,10 +251,10 @@ by synthetic DOM calls). Record pass/fail per line in §7.
    `owb-core · deterministic`; `Esc`, the `×` button and a backdrop click close it; while it
    is open `Space`, arrows and `D` do nothing.
 3. **`D` drawer (closed ⇒ clean).** Closed: nothing developer-only on screen (no timings,
-   profile card, debug canvas, graph JSON, raw camera or Show facts). `D` opens the 392 px
-   right drawer with the 12 collapsible sections (`Debug trace` and `Show` open, the rest
+   profile card, debug canvas, graph JSON or Show facts). `D` opens the 392 px
+   right drawer with the 11 collapsible sections (`Debug trace` and `Show` open, the rest
    closed); reopening `Debug trace` re-measures and redraws the canvas, reopening `Graph
-   JSON` refreshes the textarea; `Esc` and `×` close it.
+   JSON` refreshes the textarea, reopening `Session log` redraws the log; `Esc` and `×` close it.
 4. **Stage keys + HUD fade.** On the showcase in Stage (playing or live): `Space` toggles
    play/pause, `←` / `→` step cues, `1`–`9` jump to a cue, `G` starts/stops live, `F`
    toggles browser fullscreen, `H` toggles the HUD; any other key or pointer move brings
@@ -258,7 +271,7 @@ by synthetic DOM calls). Record pass/fail per line in §7.
 
    | File | Surface / state | Viewport |
    |---|---|---|
-   | `docs/images/owb-gui.png` | Rack, default project (`OWB` text, `ideal-dc`, paused frame, SCREEN · Look header at the rail's bottom edge) — refreshes the existing file | 1440×880 |
+   | `docs/images/owb-gui.png` | Rack, default project (`OWB` text, `ideal-dc`, paused frame; Source / Shape / Motion / Scan rail — no SCREEN block) — refreshes the existing file | 1440×880 |
    | `docs/images/owb-gui-rack-1120.png` | Rack at the smaller breakpoint | 1120×720 |
    | `docs/images/owb-gui-show.png` | Show, `tests/data/showcase/showcase.owb` open (cue list, preview, SCENE panel, transport) | 1440×880 |
    | `docs/images/owb-gui-stage.png` | Stage full-bleed with the HUD visible (play or live on showcase) | 1440×880 |
@@ -281,19 +294,19 @@ by synthetic DOM calls). Record pass/fail per line in §7.
 ## 6. What is NOT expected to work yet — do not file these
 
 - Show cue editing is limited: cue lengths are editable (the `Len` cell) and saved with the
-  project, but `+ cue` (`#wbAddCue`), `◀ ▶` reorder and `×` delete are visibly disabled, as
-  are the `SCENE` signal rows and `▸ Edit scene` (target/mode/sweep/ease); the Look rows are
-  preview-only overrides. Trigger rows the table cannot edit are read-only pass-through rows
-  (kept as-is on save) — that is not a bug.
-- Rack Morph row: `morph.mode`, `morphTarget` (`Target`) and `morphSweep` (`Sweep`)
-  render disabled with a `not wired yet` note; `morph.t` stores through `set_param` and
-  reports "stored; not wired to the renderer yet". The Rack has no morph node —
-  `morph.t` is stored but a single-oscillation morph is only rendered by the
-  CLI/project path (`--param morph.t=…`).
-- The drawer's Raw camera rows render disabled (`not wired yet`).
+  project, but there is no control in the UI for `+ cue`, `◀ ▶` reorder or `×` delete
+  (`project_save` has no cue add/reorder/delete command). The `SCENE` form shows only the
+  Look rows (preview-only overrides); Show scene signal overrides and `▸ Edit scene`
+  (target/mode/sweep/ease) have no engine command yet and were removed rather than shown
+  disabled. Trigger rows the table cannot edit are read-only pass-through rows (kept as-is on
+  save) — that is not a bug.
+- The Rack has no Morph group: morph is a Show cue transition, not an instrument operator,
+  and the Rack graph has no morph node (`rack_graph` ignores `morph.*` ids).
 - The embedded in-plugin editor windows are deferred (decisions D7/D9): the plugins ship
   the host-free editor preview core plus `owb scope` as the standalone preview window.
-- Export `WAV clip` / `MP4 clip` are visibly disabled (`PNG frame` works).
+- Export: `Export PNG` writes the shown preview frame; the **Render…** dialog writes the
+  full-definition WAV (and with ffmpeg on PATH the MP4 of the same frames) for the saved
+  `.owb` or the Rack loop. Without `ffmpeg` on PATH the dialog offers audio only.
 - `--clock midi` together with `--dry` is a usage error by design.
 - Windows with no MIDI interface reports no ports — expected.
 - `owb show --dry` without `--events` writes an empty control log (no triggers fired):
@@ -324,17 +337,17 @@ commit:             <git log -1 --oneline>
 | 4.4 | `motion.preset` pick `sway`/`spin_z` + play animates (loop = `motion.loop`); `off` static; `motion.amp` scales | ✔ | | |
 | 4.5 | `▸ 3D transform`: `xform.rx`/`ry` tilt, `tz`/`sz` inert under ortho, `cam.mode = persp` + yaw/pitch orbit, `warp.kind` + `warp.amount` deform | ✔ | | |
 | 4.6 | Offset X/Y (`xform.tx`/`ty`) translate only — width and height unchanged | ✔ | | |
-| 4.7 | `⚙ Settings`: device list + Refresh + `System default`, Save persists to `settings.json` across restart, raster 256/384/448/512/640/768 + fps 1–60 apply (same values as Rack `#selRes`/`#selPlayFps`), Reset → `{System default, 512, 10}`, old `previewRes: 1024` loads as 768, live-strip `#wbDevice` defaults to saved device | ✔ | | |
+| 4.7 | `⚙ Settings`: device list + Refresh + `System default`, Save persists to `settings.json` across restart, raster 256/384/448/512/640/768 + fps 1–60 apply (the only controls for `render.raster`/`render.preview_fps`), Reset → `{System default, 512, 10}`, old `previewRes: 1024` loads as 768, live-strip `#wbDevice` defaults to saved device | ✔ | | |
 | 4.8 | Rack `Reset` (`#rackReset`) restores every registry row to its default (incl. `render.raster`/`render.preview_fps`, so the `⚙` PLAYBACK values follow), re-renders, leaves the audio device / `settings.json` untouched | ✔ | | |
 | 4.9 | Look rows change display only | ✔ | | |
 | 4.10 | text source edits update preview | ✔ | | |
-| 4.11 | Show surface: cue table, cue `Len` editing, scrub, play/pause, SCENE panel, pass-through trigger rows kept verbatim on Save, ` •` dirty marker + discard confirm, Go live saves first | ✔ | | |
+| 4.11 | Show surface: 5-column cue table, cue `Len` editing, scrub, play/pause, Look-only SCENE panel, pass-through trigger rows kept verbatim on Save, ` •` dirty marker + discard confirm, Go live saves first | ✔ | | |
 | 4.12 | live control: Go live/Stop, beat advances, OSC verb counts | ✔ | | |
-| 4.13 | Save routes by surface (`.owb` on Show, graph JSON on Rack) / `Export ▾` → PNG frame exports the shown frame (project frame on Show/Stage, Rack frame on Rack) | ✔ | | |
+| 4.13 | Save routes by surface (`.owb` on Show, graph JSON on Rack) / `Export PNG` exports the shown frame (project frame on Show/Stage, Rack frame on Rack) | ✔ | | |
 | 4.14 | no JS/Tauri errors in console | ✔ | | |
 | 4.15 | UI pass: Rack / Show / Stage at 1440×880 and 1120×720 | layout holds, no clipping | | |
 | 4.16 | UI pass: `?` overlay opens/closes, surface keys swallowed | ✔ | | |
-| 4.17 | UI pass: `D` drawer closed ⇒ no developer panel visible; 12 sections on open | ✔ | | |
+| 4.17 | UI pass: `D` drawer closed ⇒ no developer panel visible; 11 sections on open | ✔ | | |
 | 4.18 | UI pass: Stage keys (`Esc F G H Space ←/→ 1..9 D ?`; Rack Stage mirrors Rack transport; `G` in Show too) + HUD fade | ✔ | | |
 | 4.19 | UI pass: `Rack │ Show` switch + `1`/`2` keys + context label (` •` when dirty) | ✔ | | |
 | 4.20 | UI pass: six screenshots under `docs/images/` (names per §4) | files present | | |
@@ -342,6 +355,8 @@ commit:             <git log -1 --oneline>
 | 4.22 | Stage from Rack (`F`): shows the Rack frame, HUD source + frame, empty Rack / no `.owb` shows a hint; `Esc` returns to Rack | ✔ | | |
 | 4.23 | error banner visible over Rack, Show and Stage; a Show/live/trigger/param failure shows it | ✔ | | |
 | 4.24 | top-bar `Open`: picks `.json`/`.owbproj` as graph or routes a picked `.owb` to Show | ✔ | | |
+| 4.25 | Render… (`R`): source Show/Rack, audio-only vs audio+video (ffmpeg probe), raster + fps choices, Rack loop readout, music bed on Show, destination → `.wav`/`.mp4`, progress + ETA + Cancel, summary line, no partial files after Cancel | | | |
+| 4.26 | `⚙ Settings → SCREEN`: Look rows, blanking, Look type, profile, `Reset Look defaults`; the Rack rail has no SCREEN block | | | |
 | 5.1 | audible output (human) | sound, no clicks | | |
 | 5.2 | MIDI clock (human, if a device) | follows the controller | | |
 

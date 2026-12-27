@@ -123,6 +123,72 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   plugin has no in-DAW observable and qtractor feeds MIDI only to MIDI-track chains;
   `docs/gui.md` dry mode (samples the frame start; the CLI/render/plugin sample the centre).
 
+### Added (desktop app, Render dialog)
+
+- **Full-definition render from the GUI** — `Render…` (top bar, key `R`) opens a dialog that
+  renders **audio only (24-bit stereo WAV)** or **audio + video (WAV + H.264 MP4)** of either
+  the open `.owb` timeline (whole set, one pass, optional music bed) or the Rack's own loop
+  (`motion.loop` frames × loops), at 512² / 1024² / 2048² / 4096² and 30 / 60 / 120 fps
+  (stream rate = fps × samples per frame), with a progress bar, frame counter, elapsed/ETA
+  and Cancel. Video needs `ffmpeg` on PATH — the dialog probes it (`render_capabilities`) and
+  offers audio only when it is missing.
+  - **One implementation**: `owb-cli` is now a lib + bin (`owb_cli::api`):
+    `render_project_file` runs the exact pipeline `owb project render` drives
+    (`pipeline::render_with` — engine, cue looks/transitions, music bed, WAV writer, CRT
+    simulator, ffmpeg pipe) and `render_rack` loops the Rack's live graph (`rack_graph` at
+    the frame's beat, `frame_samples` for the budget, one simulator across the clip) so the
+    render matches what the preview draws frame for frame. `ffmpeg_available()` is the PATH
+    probe. A stop or failure removes the partial outputs.
+  - `pipeline::render_with` / `Progress` / `ProgressStage` / `Fail::cancelled` — the progress
+    hook (`&mut dyn FnMut(&Progress) -> bool`, `false` cancels between frames) the CLI does
+    not use (`render` passes a hook that never stops). `owb-project::rack::frame_samples`
+    is the one rule for the Rack's samples-per-frame (graph, live engine — and now the
+    render).
+  - Tauri commands `render_capabilities`, `render_start`, `render_status`, `render_cancel`
+    (`app/src-tauri/src/render.rs`): one job at a time on its own thread, progress polled by
+    the dialog, stop flag checked per frame; `fps` is resolved to the stream rate from the
+    document's (or the scanner's) frame budget before the thread starts.
+
+### Changed (desktop app, UI cleanup)
+
+- **SCREEN moved out of the Rack** — the screen class is preview only, never in the audio, so
+  it is no longer the Rack column's second master block: the look params
+  (`look.exposure`/`bloom`/`halo`/`persistence`), `scan.blanking`, the Look type
+  (Scope │ Oracle), the profile select and `Reset Look defaults` now live in the
+  `⚙ Settings` dialog's **SCREEN** section (`#rackScreenGroups`, `#rackAdvancedScreen`,
+  `#lookTabs`, `#selProfile`, `#btnTubeReset`). The Rack rail is Source / Shape / Motion /
+  Scan plus the closed `▸ Advanced` disclosure (signal-class rows only).
+- **Dead controls removed from the GUI** — every control that only rendered disabled with a
+  `not wired yet` note is gone instead of shown: the Export menu's WAV/MP4 items (a single
+  `Export PNG` button now runs `save_rendered_png` directly; WAV and MP4 are the Render…
+  dialog above), the `▸ Advanced` legacy Warp
+  block (the registry `warp.kind` / `warp.amount` / `warp.axis` rows in `▸ 3D transform` were
+  the same three parameters), the disabled Animation select (`#pAnim`), the Rack **Morph**
+  group (`morph.t`, disabled Target and `mode · sweep` — the Rack graph has no `morph` node;
+  morph is a Show cue transition, not an instrument operator), the disabled Source **Height**
+  row (hidden while a Fit node normalises it away), the Show header `Open .owb` / `Save`
+  buttons (the top-bar `Open` / `Save` already load and write `.owb` on Show), `+ cue` and the
+  per-row `✎` / `◀ ▶ ×` cue buttons with their notes, the Show scene form's disabled Signal
+  rows and the whole `▸ Edit scene` disclosure (only the screen-class Look rows have a
+  command), the developer drawer's Raw camera section, and the Settings dialog's redundant
+  footer `Close` button.
+- **Duplicate controls unified** — preview raster and preview fps live only in the ⚙ Settings
+  dialog (`render.raster`, `render.preview_fps`; the dialog also persists them); the Rack's
+  `#selRes` / `#selPlayFps` copies were removed, as was `syncLegacyWarp`. `btnTubeReset` reads
+  `Reset Look defaults`.
+- **Less work per frame / per edit** — the session log no longer rebuilds its DOM rows on
+  every 4th playback frame (it redraws when its drawer section opens), the Graph JSON
+  textarea is only pretty-printed while its section is open, slider drags keep one `set_param`
+  in flight per parameter (the newest value waits behind it), and paused renders ask for the
+  debug trace only while the developer drawer's debug section is open (opening it requests one
+  refresh render).
+- `perf/gui_profile.py` steps point at the surviving controls (`#param-warp-kind`,
+  `#param-motion-preset`, `#settingsPreviewRes`), and the look/profile steps open the Settings
+  dialog first (their controls live in `⚙ Settings → SCREEN` now).
+- **State-gated Motion rows** — with `motion.preset = off` (the registry default) the
+  `motion.amp`, `motion.period_beats` and `motion.phase` rows render disabled with a title,
+  since nothing drives them until a preset is picked.
+
 ## [v0.2.0-beta.1] - 2026-12-26
 
 First public beta release: `owb` CLI, `owb-gui` desktop app, `owb-instrument` and

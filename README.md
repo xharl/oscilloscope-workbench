@@ -371,12 +371,15 @@ The docs map — every file in `docs/`:
 - GUI live playback (audio device, MIDI clock, OSC verbs) is wired behind **Go live** in the
   project workbench; WASAPI output and the OSC verbs were verified on Windows (2026-12-26,
   `docs/windows.md` §11). The DAW MIDI-clock path awaits a host with a MIDI port.
-- **GUI Rack** — one oscillation: there is no `morph` node in the Rack graph, so the morph rows
-  (`morph.mode`, target, sweep) and the Show scene signal rows still render disabled with a
-  `not wired yet` note (`morph.t` stores to the registry only); the legacy `▸ Advanced`
-  Animation select, WAV/MP4 clip export and cue reorder/delete also await commands. The
-  embedded plugin editor windows (Stage in the show plugin, the instrument scope preview) are
-  deferred.
+- **GUI Rack** — one oscillation: there is no `morph` node in the Rack graph (morph is a Show
+  cue transition, so the Rack has no morph controls). The Show scene form shows the
+  screen-class Look rows only (cue-local signal overrides await an engine command), and cue
+  add / reorder / delete await `project_save` commands. `Export PNG` writes the preview frame;
+  the **Render…** dialog writes a full-definition WAV, and with **Render + video** an MP4 of
+  the same frames — that needs an `ffmpeg` on `PATH` (the dialog says so and offers audio
+  only when it is missing), the same requirement as `owb project render --video`. The
+  embedded plugin editor windows (Stage in the show plugin, the instrument scope preview)
+  are deferred.
 - No installers yet (plain binaries; see [ROADMAP.md](ROADMAP.md)); Windows binaries are unsigned.
 - Ableton Link is an optional `owb-control` feature (`--features link`: `LinkPeer` over the
   pure-Rust `ablink` backend, MIT) — the CLI and GUI transports do not switch to a Link session

@@ -50,6 +50,7 @@ use owb_project::{
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
 pub mod params;
+pub mod render;
 pub mod settings;
 
 use settings::AppSettings;
@@ -4089,6 +4090,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineHandle::start())
         .manage(LiveHandle::new())
+        .manage(render::RenderHandle::default())
         .invoke_handler(tauri::generate_handler![
             boot,
             render,
@@ -4114,7 +4116,11 @@ pub fn run() {
             reset_params,
             rack_graph,
             get_settings,
-            save_settings
+            save_settings,
+            render::render_capabilities,
+            render::render_start,
+            render::render_status,
+            render::render_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error while running Oscilloscope Workbench");

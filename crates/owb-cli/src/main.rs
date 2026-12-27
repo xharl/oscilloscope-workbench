@@ -1,7 +1,6 @@
 //! owb — headless command line for the oscilloscope workbench.
 
-mod cmd;
-mod wav;
+use owb_cli::cmd;
 
 use std::process::ExitCode;
 

@@ -2988,6 +2988,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "owb-cli"
+version = "0.2.0-beta.1"
+dependencies = [
+ "hound",
+ "image",
+ "owb-audio",
+ "owb-control",
+ "owb-core",
+ "owb-dsp",
+ "owb-geom",
+ "owb-graph",
+ "owb-import",
+ "owb-project",
+ "owb-react",
+ "owb-scan",
+ "owb-sim",
+]
+
+[[package]]
 name = "owb-control"
 version = "0.2.0-beta.1"
 dependencies = [
@@ -3039,6 +3058,7 @@ dependencies = [
  "base64 0.22.1",
  "hound",
  "owb-audio",
+ "owb-cli",
  "owb-control",
  "owb-core",
  "owb-dsp",
@@ -3088,6 +3108,13 @@ dependencies = [
  "owb-sim",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "owb-react"
+version = "0.2.0-beta.1"
+dependencies = [
+ "owb-project",
 ]
 
 [[package]]

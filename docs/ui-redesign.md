@@ -5,6 +5,8 @@
 *proposal* — layout, control inventory, states, keys, implementation order. `U*` decisions are
 recorded in §8. Existing element ids and labels are quoted so implementers can map the diff.
 
+**Status note (2026-12-27):** the Rack Morph group (U13) was dropped because morph is a Show cue transition, and the dead/unwired controls have been removed from the app (see CHANGELOG).
+
 **[`images/mockup-sheet.png`](images/mockup-sheet.png)** — contact sheet of all three surfaces (mockup v0.1):
 
 ![Rack surface](images/mockup-rack.png)

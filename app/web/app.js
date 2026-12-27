@@ -192,24 +192,19 @@
           ids: ['motion.preset', 'motion.amp'],
         },
         {
-          title: 'Morph',
-          ids: ['morph.t'],
-          morphExtras: true,
-        },
-        {
           title: 'Scan',
           ids: ['scan.samples', 'scan.order'],
         },
       ],
     },
+  ];
+
+  // The screen class is preview only (never in the audio) and not part of the
+  // instrument, so its groups live in the ⚙ Settings dialog, not the Rack column.
+  const SCREEN_LAYOUT = [
     {
-      block: 'screen',
-      groups: [
-        {
-          title: 'Look',
-          ids: ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence'],
-        },
-      ],
+      title: 'Look',
+      ids: ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence'],
     },
   ];
 
@@ -221,12 +216,6 @@
     'xform.sh_yz', 'warp.kind', 'warp.amount', 'warp.axis',
     'cam.mode', 'cam.yaw', 'cam.pitch', 'cam.dist', 'cam.fov', 'cam.ortho_h',
   ];
-
-  // Registry rows whose id is Scene state rather than a rendered Rack parameter:
-  // rendered disabled with a visible `not wired yet` note (buildParamRow adds it).
-  const RACK_ROW_DISABLED = {
-    'morph.mode': 'morph target/mode/sweep are Scene state; no cue-local command yet.',
-  };
 
   // `▸ Advanced` registry rows: signal first, then the screen-class blanking row.
   const RACK_ADVANCED_IDS = {
@@ -251,27 +240,17 @@
     'motion.preset': 'motionPreset',
     'motion.amp': 'pAnimAmt',
     'motion.loop': 'pLoop',
-    'morph.t': 'morphT',
-    'morph.mode': 'morphMode',
     'look.exposure': 'pExposure',
     'look.bloom': 'pBloom',
     'look.halo': 'pHalo',
     'look.persistence': 'pPersist',
   };
 
-  // Scene panel layout (Show, ): the selected cue's parameters in the same
-  // registry row builder as the Rack. Screen-class look rows edit the preview only;
-  // signal-class rows have no cue-local engine command yet, so they render disabled.
+  // Scene panel layout (Show): the selected cue's preview parameters, rendered by the same
+  // registry row builder as the Rack. Only the screen-class Look rows have an engine
+  // command (they re-render the preview for the cue the playhead is in); the signal rows
+  // were removed from the form until a cue-local override command exists.
   const SCENE_LAYOUT = [
-    {
-      block: 'signal',
-      title: 'Signal',
-      note: 'changes audio if the show emits any',
-      ids: [
-        'fit.margin', 'xform.rz', 'xform.sx', 'xform.sy', 'xform.tx', 'xform.ty',
-        'motion.amp', 'morph.t', 'scan.samples', 'scan.order',
-      ],
-    },
     {
       block: 'screen',
       title: 'Look',
@@ -279,11 +258,6 @@
       ids: ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence'],
     },
   ];
-
-  const SCENE_SIGNAL_DISABLED = 'cue-local signal overrides await an engine command.';
-  const SCENE_ROW_DISABLED = {
-    'morph.t': 'cue-local morph.t awaits the engine command (s2b-07 gives the CLI path only).',
-  };
 
   // Short Rack labels where the registry label is the long-form spec name.
   const RACK_LABELS = {
@@ -293,8 +267,6 @@
     'motion.preset': 'Preset',
     'motion.amp': 'Amount',
     'motion.loop': 'Loop',
-    'morph.t': 't',
-    'morph.mode': 'Mode',
     'scan.budget': 'Budget',
     'scan.blanking': 'Blanking',
   };
@@ -438,7 +410,10 @@
       // graph: the Rack graph is rebuilt from the store every frame (motion included).
       seedParams: Boolean(state.customGraph),
       reset: false,
-      debug: true,
+      // The debug trace (1600 samples → ~26 kB of JSON) and the energy stats are
+      // developer-drawer reads: a paused render only asks for them while the drawer's
+      // debug section is open (opening it requests one refresh render).
+      debug: debugTraceWanted(),
       preview: state.playing,
       previewResolution: state.playing ? Math.min(state.preview.res, 256) : null,
       // Issue #46, opt-in: a live edit may replay only the phosphor's visible tail.
@@ -446,6 +421,11 @@
       // byte-identical full replay.
       fastSeek,
     };
+  }
+
+  function debugTraceWanted() {
+    const sec = $('#devSecDebug');
+    return Boolean(drawerOpen && sec && sec.open);
   }
 
   async function renderNow() {
@@ -1030,6 +1010,12 @@
 
   function renderLogs() {
     const box = $('#sessionLog');
+    if (!box) return;
+    // The log lives in a closed section of the hidden developer drawer: rebuilding its
+    // rows on every 4th playback frame was pure DOM churn. The section's toggle redraws
+    // it when it opens.
+    const sec = $('#devSecSession');
+    if (!drawerOpen || !sec || !sec.open) return;
     box.innerHTML = '';
     if (!state.logs.length) {
       const d = document.createElement('div');
@@ -1485,21 +1471,6 @@
     }
   }
 
-  // Export menu: `PNG frame` is the existing export_png path; `WAV clip` / `MP4 clip`
-  // stay disabled (no invoke yet — they belong to S7).
-  function exportMenuOpen() {
-    const menu = $('#exportMenu');
-    return Boolean(menu && !menu.hidden);
-  }
-
-  function setExportMenu(open) {
-    const menu = $('#exportMenu');
-    const btn = $('#btnExport');
-    if (!menu) return;
-    menu.hidden = !open;
-    if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-  }
-
   // `?` overlay: the keys that work today plus `?` / `D` / `Esc`, and the tagline.
   function helpOpen() {
     const ov = $('#helpOverlay');
@@ -1531,6 +1502,11 @@
       debugVis.rectCssW = 0;
       debugVis.rectCssH = 0;
       requestAnimationFrame(() => drawDebug());
+      // The paused render that produced the last frame skipped the debug payload while
+      // this drawer was closed: one refresh render fills the trace and the stats.
+      if (state.booted && !state.playing && !(state.lastResp && state.lastResp.debug)) {
+        scheduleRender(10);
+      }
     }
   }
 
@@ -1566,27 +1542,29 @@
   async function updateJsonPreview(force = false) {
     const el = $('#projectJson');
     if (!el) return;
-    if (!force && document.activeElement === el) return;
+    if (!force) {
+      // The editor lives in a closed section of the hidden developer drawer: skip the
+      // pretty-print + textarea write on every rack edit (the section's toggle refreshes
+      // it on open, and the user may be typing into it).
+      const sec = $('#devSecGraphJson');
+      if (!drawerOpen || !sec || !sec.open) return;
+      if (document.activeElement === el) return;
+    }
     await refreshRackGraph();
     const g = state.customGraph || state.rackGraphObj;
     if (g) el.value = JSON.stringify(g, null, 2);
   }
 
   // Source Height is normalised away by a Fit node — Fit rescales the geometry into its
-  // margin box whatever Height is, so the rendered frame does not change (#100). Disable
-  // the slider with a visible reason instead of leaving a dead control.
+  // margin box whatever Height is, so the rendered frame does not change (#100). The
+  // Height row is hidden while Fit is in the graph instead of showing a dead slider.
   async function syncHeightControl() {
-    const el = $('#pHeight');
-    if (!el) return;
+    const row = $('#heightRow');
+    if (!row) return;
     await refreshRackGraph();
     const g = state.customGraph || state.rackGraphObj;
     const hasFit = Boolean(g && Array.isArray(g.nodes) && g.nodes.some((n) => n.kind === 'fit'));
-    el.disabled = hasFit;
-    el.title = hasFit
-      ? 'Normalised by Fit — remove Fit from a custom graph to make Height visible'
-      : '';
-    const hint = $('#heightHint');
-    if (hint) hint.hidden = !hasFit;
+    row.hidden = hasFit;
   }
 
   // One scope status line under the bezel: resolution · profile · frame · rate.
@@ -1754,7 +1732,6 @@
         const name = (spec.discrete && spec.discrete[idx]) || '512';
         const res = Number(name) || 512;
         state.preview.res = res;
-        setSelectValue($('#selRes'), String(res));
         setSelectValue($('#settingsPreviewRes'), String(res));
         updateScopeStatus();
         updateStatusContext();
@@ -1764,55 +1741,34 @@
         const fps = Number(value);
         const shown = Number.isFinite(fps) ? Math.round(fps) : 10;
         state.preview.playFps = shown;
-        const rack = $('#selPlayFps');
-        if (rack && document.activeElement !== rack) rack.value = String(shown);
-        setText('#vSelPlayFps', String(shown));
         const dlg = $('#settingsPreviewFps');
         if (dlg && document.activeElement !== dlg) dlg.value = String(shown);
         setText('#settingsPreviewFpsValue', String(shown));
         break;
       }
-      case 'warp.kind':
-      case 'warp.amount':
-      case 'warp.axis':
-        syncLegacyWarp();
+      case 'motion.preset':
+        syncMotionRows();
         break;
       default:
         break;
     }
   }
 
-  // Legacy Warp block in Advanced: aliases over the registry `warp.kind` /
-  // `warp.amount` / `warp.axis` rows. Mirrored from the store after every apply/reset
-  // so both controls always read the same value, with the registry's own bounds (J6).
-  function syncLegacyWarp() {
-    const kindSpec = paramSpecs.get('warp.kind');
-    const amtSpec = paramSpecs.get('warp.amount');
-    const kindIdx = discreteIndex(kindSpec, state.paramValues['warp.kind']);
-    const kindName = (kindSpec && kindSpec.discrete && kindSpec.discrete[kindIdx]) || 'bend';
-    const kindSel = $('#pWarp');
-    if (kindSel) {
-      setSelectOption(kindSel, `warp-${kindName}`, discreteLabel(kindName));
-    }
-    const amt = Number(state.paramValues['warp.amount']);
-    const amtVal = Number.isFinite(amt) ? amt : 0;
-    const amtEl = $('#pWarpAmt');
-    if (amtEl) {
-      if (amtSpec) {
-        amtEl.min = String(amtSpec.min);
-        amtEl.max = String(amtSpec.max);
-        amtEl.step = String(amtSpec.step);
+  // `motion.preset = off` (the registry default) makes the motion amplitude, period and
+  // phase inert: disable those rows while no preset is driving them instead of leaving
+  // sliders that change nothing.
+  function syncMotionRows() {
+    const spec = paramSpecs.get('motion.preset');
+    const idx = discreteIndex(spec, state.paramValues['motion.preset']);
+    const name = (spec && spec.discrete && spec.discrete[idx]) || 'off';
+    const off = name === 'off';
+    for (const id of ['motion.amp', 'motion.period_beats', 'motion.phase']) {
+      for (const { el } of paramControls.get(id) || []) {
+        el.disabled = off;
+        const row = el.closest('.param-row');
+        if (row) row.title = off ? 'Motion preset is Off — pick a preset to use this' : '';
       }
-      amtEl.disabled = false;
-      if (document.activeElement !== amtEl) amtEl.value = String(amtVal);
     }
-    setText('#vWarpAmt', amtVal.toFixed(2));
-    const amtRow = $('#warpAmountRow');
-    if (amtRow) amtRow.style.opacity = '1';
-    const axisRow = $('#warpAxisRow');
-    if (axisRow) axisRow.hidden = kindName === 'spherize';
-    const axisVal = discreteIndex(paramSpecs.get('warp.axis'), state.paramValues['warp.axis']);
-    $$('#warpAxis button').forEach((b) => b.classList.toggle('active', Number(b.dataset.axis) === axisVal));
   }
 
   // Bounds and option lists for the static controls come from the registry specs.
@@ -1824,30 +1780,19 @@
       heightEl.max = String(heightSpec.max);
       heightEl.step = String(heightSpec.step);
     }
-    const amtSpec = paramSpecs.get('warp.amount');
-    const amtEl = $('#pWarpAmt');
-    if (amtSpec && amtEl) {
-      amtEl.min = String(amtSpec.min);
-      amtEl.max = String(amtSpec.max);
-      amtEl.step = String(amtSpec.step);
-    }
     const fpsSpec = paramSpecs.get('render.preview_fps');
-    if (fpsSpec) {
-      for (const sel of ['#selPlayFps', '#settingsPreviewFps']) {
-        const el = $(sel);
-        if (!el) continue;
-        el.min = String(fpsSpec.min);
-        el.max = String(fpsSpec.max);
-        el.step = String(fpsSpec.step);
-      }
+    const fpsEl = $('#settingsPreviewFps');
+    if (fpsSpec && fpsEl) {
+      fpsEl.min = String(fpsSpec.min);
+      fpsEl.max = String(fpsSpec.max);
+      fpsEl.step = String(fpsSpec.step);
     }
     const rasterSpec = paramSpecs.get('render.raster');
     const names = rasterSpec && Array.isArray(rasterSpec.discrete) && rasterSpec.discrete.length
       ? rasterSpec.discrete
       : ['256', '384', '448', '512', '640', '768'];
-    for (const sel of ['#selRes', '#settingsPreviewRes']) {
-      const el = $(sel);
-      if (!el) continue;
+    const el = $('#settingsPreviewRes');
+    if (el) {
       el.innerHTML = '';
       for (const name of names) {
         const opt = document.createElement('option');
@@ -1897,17 +1842,12 @@
     return Math.max(b.min, Math.min(b.max, stepped));
   }
 
-  function buildParamRow(spec, disabledReason = '', opts = {}) {
+  function buildParamRow(spec, opts = {}) {
     const dom = paramDomId(spec, opts.prefix || '');
     const row = document.createElement('div');
     row.className = 'row gap param-row';
     row.dataset.paramId = spec.id;
     row.dataset.paramClass = spec.class;
-    if (disabledReason) {
-      row.classList.add('is-disabled');
-      row.dataset.notWired = 'true';
-      row.title = `Not yet wired — ${disabledReason}`;
-    }
 
     const label = document.createElement('label');
     label.className = 'mini-label';
@@ -1939,18 +1879,8 @@
       out.id = dom.output;
       out.htmlFor = dom.input;
     }
-    if (disabledReason) {
-      el.disabled = true;
-      el.title = `Not yet wired — ${disabledReason}`;
-    }
     row.appendChild(el);
     if (out) row.appendChild(out);
-    if (disabledReason) {
-      const note = document.createElement('span');
-      note.className = 'row-note';
-      note.textContent = 'not wired yet';
-      row.appendChild(note);
-    }
 
     if (opts.register === false) {
       // Show scene rows: not part of the Rack's `paramControls` set (a `set_param`
@@ -1963,103 +1893,14 @@
       paramControls.get(spec.id).push(entry);
       setParamUiValue(spec, spec.default); // start at the spec default; get_params overrides
     }
-    if (!disabledReason) {
-      if (typeof opts.onInput === 'function') {
-        el.addEventListener(spec.discrete ? 'change' : 'input', () => {
-          opts.onInput(spec, Number(el.value), el, out);
-        });
-      } else {
-        bindParamControl(spec, el);
-      }
-    }
-    return row;
-  }
-
-  // Scene-state rows that are not registry parameters (morph target, raw camera):
-  // they render disabled with the visible `not wired yet` note until a command exists.
-  function buildSceneRow(labelText, el, noteText = 'not wired yet') {
-    const row = document.createElement('div');
-    row.className = 'row gap param-row is-disabled';
-    row.dataset.notWired = 'true';
-    const label = document.createElement('label');
-    label.className = 'mini-label';
-    label.htmlFor = el.id;
-    label.textContent = labelText;
-    row.appendChild(label);
-    el.disabled = true;
-    row.appendChild(el);
-    const note = document.createElement('span');
-    note.className = 'row-note';
-    note.textContent = noteText;
-    row.appendChild(note);
-    return row;
-  }
-
-  function buildMorphTargetRow() {
-    const select = document.createElement('select');
-    select.className = 'select';
-    select.id = 'morphTarget';
-    const opt = document.createElement('option');
-    opt.value = 'variant';
-    opt.textContent = 'variant';
-    select.appendChild(opt);
-    select.title = 'Not yet wired — morph target is Scene state (no cue-local command yet)';
-    return buildSceneRow('Target', select);
-  }
-
-  function buildMorphModeSweepDetails(byId) {
-    const details = document.createElement('details');
-    details.className = 'disclosure disclosure-sub';
-    details.id = 'morphModeSweep';
-    const summary = document.createElement('summary');
-    const arrow = document.createElement('span');
-    arrow.className = 'disclosure-arrow';
-    arrow.textContent = '▸';
-    const name = document.createElement('span');
-    name.textContent = 'mode · sweep';
-    summary.append(arrow, name);
-    details.appendChild(summary);
-
-    const body = document.createElement('div');
-    body.className = 'disclosure-body';
-    const spec = byId.get('morph.mode');
-    if (spec) {
-      body.appendChild(buildParamRow(spec, RACK_ROW_DISABLED['morph.mode']));
+    if (typeof opts.onInput === 'function') {
+      el.addEventListener(spec.discrete ? 'change' : 'input', () => {
+        opts.onInput(spec, Number(el.value), el, out);
+      });
     } else {
-      console.warn('rack: registry has no morph.mode');
+      bindParamControl(spec, el);
     }
-    const sweep = document.createElement('input');
-    sweep.type = 'range';
-    sweep.id = 'morphSweep';
-    sweep.min = '0';
-    sweep.max = '1';
-    sweep.step = '0.01';
-    sweep.value = '0';
-    sweep.title = 'Not yet wired — morph sweep is Scene state (no cue-local command yet)';
-    body.appendChild(buildSceneRow('Sweep', sweep));
-    details.appendChild(body);
-    return details;
-  }
-
-  function buildCameraRows() {
-    const out = [];
-    const axes = ['X', 'Y', 'Z'];
-    for (const part of ['eye', 'target', 'up']) {
-      for (const axis of axes) {
-        const input = document.createElement('input');
-        input.type = 'number';
-        input.id = `cam${part.charAt(0).toUpperCase()}${part.slice(1)}${axis}`;
-        input.className = 'inline-input';
-        input.value = '0';
-        input.step = '0.01';
-        input.title = 'Not yet wired — raw camera vectors are Scene state';
-        const label = `${part.charAt(0).toUpperCase()}${part.slice(1)} ${axis}`;
-        const row = buildSceneRow(label, input);
-        row.dataset.sceneRow = `cam.${part}_${axis.toLowerCase()}`;
-        out.push(row);
-      }
-    }
-    return out;
+    return row;
   }
 
   function build3dDisclosure(byId) {
@@ -2086,7 +1927,7 @@
         console.warn(`rack: registry has no ${id}`);
         continue;
       }
-      body.appendChild(buildParamRow(spec, RACK_ROW_DISABLED[id] || ''));
+      body.appendChild(buildParamRow(spec));
     }
     details.appendChild(body);
     return details;
@@ -2103,17 +1944,8 @@
           console.warn(`rack: registry has no ${id}`);
           continue;
         }
-        signalRoot.appendChild(buildParamRow(spec, RACK_ROW_DISABLED[id] || ''));
+        signalRoot.appendChild(buildParamRow(spec));
       }
-    }
-    // Raw camera vectors: the `cam.eye_*` / `target_*` / `up_*` rows are
-    // developer-only, so they mount in the drawer's Raw camera section, not the Rack.
-    const camRoot = $('#devSecRawCam [data-dev-camera]');
-    if (camRoot) {
-      camRoot.innerHTML = '';
-      for (const row of buildCameraRows()) camRoot.appendChild(row);
-    } else {
-      console.warn('rack: no Raw camera section for the camera rows');
     }
     if (screenRoot) {
       screenRoot.innerHTML = '';
@@ -2123,7 +1955,7 @@
           console.warn(`rack: registry has no ${id}`);
           continue;
         }
-        screenRoot.appendChild(buildParamRow(spec, RACK_ROW_DISABLED[id] || ''));
+        screenRoot.appendChild(buildParamRow(spec));
       }
     }
   }
@@ -2134,47 +1966,55 @@
     for (const spec of registry) paramSpecs.set(spec.id, spec);
     const byId = paramSpecs;
     const signalRoot = $('#rackSignalGroups');
+    // The screen class renders into the ⚙ Settings dialog now; a host without the
+    // dialog (the mock harness, a headless page) simply has no screen rows.
     const screenRoot = $('#rackScreenGroups');
     signalRoot.innerHTML = '';
-    screenRoot.innerHTML = '';
+    if (screenRoot) screenRoot.innerHTML = '';
 
     for (const block of RACK_LAYOUT) {
-      const root = block.block === 'signal' ? signalRoot : screenRoot;
       for (const group of block.groups) {
-        const section = document.createElement('section');
-        section.className = 'rack-group';
-        section.dataset.rackGroup = group.title.toLowerCase();
-        const head = document.createElement('div');
-        head.className = 'group-head';
-        const name = document.createElement('span');
-        name.className = 'group-name';
-        name.textContent = group.title;
-        head.appendChild(name);
-        section.appendChild(head);
-        for (const id of group.ids) {
-          const spec = byId.get(id);
-          if (!spec) {
-            console.warn(`rack: registry has no ${id}`);
-            continue;
-          }
-          const reason = RACK_ROW_DISABLED[id] || group.disabled || '';
-          section.appendChild(buildParamRow(spec, reason));
-        }
-        if (group.morphExtras) {
-          section.appendChild(buildMorphTargetRow());
-          section.appendChild(buildMorphModeSweepDetails(byId));
-        }
-        if (group.disclosure === '3d') section.appendChild(build3dDisclosure(byId));
-        root.appendChild(section);
+        signalRoot.appendChild(buildRackGroup(group, byId));
+      }
+    }
+    if (screenRoot) {
+      for (const group of SCREEN_LAYOUT) {
+        screenRoot.appendChild(buildRackGroup(group, byId));
       }
     }
     buildAdvancedRows(byId);
   }
 
-  // Show scene panel: the selected cue's parameters, rendered by the same
+  /// One registry-driven group (its head + one row per id, in order), the section
+  /// element `buildRackControls` places in the Rack column or the Settings dialog.
+  function buildRackGroup(group, byId) {
+    const section = document.createElement('section');
+    section.className = 'rack-group';
+    section.dataset.rackGroup = group.title.toLowerCase();
+    const head = document.createElement('div');
+    head.className = 'group-head';
+    const name = document.createElement('span');
+    name.className = 'group-name';
+    name.textContent = group.title;
+    head.appendChild(name);
+    section.appendChild(head);
+    for (const id of group.ids) {
+      const spec = byId.get(id);
+      if (!spec) {
+        console.warn(`rack: registry has no ${id}`);
+        continue;
+      }
+      section.appendChild(buildParamRow(spec));
+    }
+    if (group.disclosure === '3d') section.appendChild(build3dDisclosure(byId));
+    return section;
+  }
+
+  // Show scene panel: the selected cue's preview parameters, rendered by the same
   // registry row builder as the Rack (`buildParamRow` with a `wb` prefix so the DOM
-  // ids stay unique). Screen-class Look rows edit the preview only; signal rows are
-  // disabled until a cue-local scene/override command exists.
+  // ids stay unique). The screen-class Look rows edit the preview for the cue the
+  // playhead is in; the signal rows are not shown until a cue-local override command
+  // exists.
   function onSceneLookInput(spec, value, el, out) {
     // Target the cue the frame is rendered from (same rule as `projectRequest`), not the
     // last clicked cue: after a seek/playback the form may show a different cue (J4).
@@ -2192,8 +2032,6 @@
     const p = wbp();
     if (p.sceneUiCue === index) return;
     p.sceneUiCue = index;
-    const ease = $('#wbSceneEase');
-    if (ease) ease.value = cue.transitionEase || 'linear';
     const lookValues = {
       'look.exposure': osc ? osc.exposure : undefined,
       'look.bloom': osc ? osc.bloom : undefined,
@@ -2209,10 +2047,6 @@
         ? Number(ov[key])
         : (Number.isFinite(Number(raw)) ? Number(raw) : entry.spec.default);
       setControlValue(entry.spec, entry.el, entry.out, value);
-    }
-    const motionAmp = sceneControls.get('motion.amp');
-    if (motionAmp && osc && Number.isFinite(Number(osc.motionAmp))) {
-      setControlValue(motionAmp.spec, motionAmp.el, motionAmp.out, Number(osc.motionAmp));
     }
   }
 
@@ -2241,13 +2075,10 @@
           console.warn(`scene: registry has no ${id}`);
           continue;
         }
-        const disabledReason = block.block === 'signal'
-          ? (SCENE_ROW_DISABLED[id] || SCENE_SIGNAL_DISABLED)
-          : '';
-        const row = buildParamRow(spec, disabledReason, {
+        const row = buildParamRow(spec, {
           prefix: 'wb',
           register: false,
-          onInput: block.block === 'screen' ? onSceneLookInput : undefined,
+          onInput: onSceneLookInput,
           value: spec.default,
         });
         row.dataset.sceneClass = block.block;
@@ -2261,52 +2092,6 @@
       root.appendChild(section);
     }
 
-    const editBody = $('#wbSceneEditBody');
-    if (editBody) {
-      editBody.innerHTML = '';
-      const target = document.createElement('select');
-      target.className = 'select';
-      target.id = 'wbSceneMorphTarget';
-      const variant = document.createElement('option');
-      variant.value = 'variant';
-      variant.textContent = 'variant';
-      target.appendChild(variant);
-      target.title = 'Not yet wired — morph target for a cue awaits an engine command';
-      editBody.appendChild(buildSceneRow('Target', target));
-
-      const modeSpec = byId.get('morph.mode');
-      if (modeSpec) {
-        editBody.appendChild(buildParamRow(modeSpec, SCENE_SIGNAL_DISABLED, {
-          prefix: 'wb',
-          register: false,
-        }));
-      } else {
-        console.warn('scene: registry has no morph.mode');
-      }
-
-      const sweep = document.createElement('input');
-      sweep.type = 'range';
-      sweep.id = 'wbSceneMorphSweep';
-      sweep.min = '0';
-      sweep.max = '1';
-      sweep.step = '0.01';
-      sweep.value = '0';
-      sweep.title = 'Not yet wired — cue-local morph sweep awaits an engine command';
-      editBody.appendChild(buildSceneRow('Sweep', sweep));
-
-      const ease = document.createElement('select');
-      ease.className = 'select';
-      ease.id = 'wbSceneEase';
-      for (const e of ['linear', 'in', 'out', 'in_out']) {
-        const opt = document.createElement('option');
-        opt.value = e;
-        opt.textContent = e;
-        ease.appendChild(opt);
-      }
-      ease.title = 'Not yet wired — project_save has no cue transition edit';
-      editBody.appendChild(buildSceneRow('Ease', ease));
-    }
-
     // If a document is already open when the registry arrives, fill the rows now.
     const p = wbp();
     const doc = p.doc;
@@ -2318,9 +2103,25 @@
     }
   }
 
+  // One `set_param` round trip per edit, and one in flight per parameter: a slider drag
+  // emits an `input` event per animation frame, so only the oldest in-flight write is
+  // awaited and the newest value waits behind it (intermediate values are dropped).
   function bindParamControl(spec, el) {
+    let inflight = false;
+    let latest = null;
+    const pump = async () => {
+      if (inflight) return;
+      inflight = true;
+      while (latest !== null) {
+        const raw = latest;
+        latest = null;
+        await writeParam(spec, raw);
+      }
+      inflight = false;
+    };
     el.addEventListener(spec.discrete ? 'change' : 'input', () => {
-      writeParam(spec, Number(el.value));
+      latest = Number(el.value);
+      pump();
     });
   }
 
@@ -2335,11 +2136,6 @@
       if (paramSeq.get(spec.id) !== seq) return null;
       state.paramValues[spec.id] = clamped;
       setParamUiValue(spec, clamped);
-      if (spec.id === 'morph.t' || spec.id === 'morph.mode') {
-        // Scene-state rows: stored in the registry but not part of the Rack graph.
-        logUi(`${spec.id} = ${formatParamValue(spec, clamped)} (stored; not wired to the renderer yet)`);
-        return clamped;
-      }
       applyParamToRenderState(spec.id, clamped);
       if (spec.id === 'render.preview_fps') {
         // Playback rate only: reschedule the running transports, no frame render.
@@ -2687,6 +2483,592 @@
     }
   }
 
+  // ───────────────────────────── render dialog (R) ─────────────────────────────
+  // The dialog drives the backend's background render job: `render_start` takes a
+  // tagged `RenderJob` (a saved `.owb` timeline, or the Rack's live loop), the dialog
+  // polls `render_status` every 120 ms and can stop the job with `render_cancel`.
+  // Video needs ffmpeg on PATH (`render_capabilities.ffmpeg`); audio only is always
+  // available. Files land on disk (WAV and optionally MP4), nothing comes back over IPC.
+  const RENDER_STAGE_LABELS = {
+    idle: 'Idle',
+    prepare: 'Preparing…',
+    audio: 'Audio',
+    video: 'Video',
+    frame: 'Frame',
+    done: 'Done',
+    cancelled: 'Cancelled',
+    failed: 'Failed',
+  };
+
+  const RENDER_LOOP_MAX = 8;
+
+  const renderUi = {
+    source: 'rack',   // 'project' (saved .owb) | 'rack' (live loop)
+    output: 'av',     // 'av' (WAV + MP4) | 'audio' (WAV only)
+    res: 1024,
+    fps: 60,
+    music: '',        // Show-only music bed path ('' = none)
+    loops: 1,         // Rack-only repeat count for `motion.loop`
+    dest: '',         // picked WAV path; the MP4 path swaps its extension
+    ffmpeg: true,     // last `render_capabilities.ffmpeg`
+    jobId: 0,         // id the running job returned from `render_start`
+    running: false,
+    timer: null,      // render_status poll timeout
+    last: null,       // last render_status reply applied
+  };
+
+  function renderOpen() {
+    const dlg = $('#renderDialog');
+    return Boolean(dlg && !dlg.hidden);
+  }
+
+  // The Show doc's saved path — the project render reads the file from disk, so an
+  // unsaved doc (no path) cannot be rendered from the timeline option.
+  function renderProjectPath() {
+    const doc = wbp().doc;
+    return doc && doc.path ? String(doc.path) : '';
+  }
+
+  function renderLook() {
+    return state.preview.look === 'oracle' ? 'oracle' : 'scope';
+  }
+
+  function paramNumber(id, fallback) {
+    const raw = state.paramValues[id];
+    if (raw !== undefined && raw !== null && raw !== '') {
+      const v = Number(raw);
+      if (Number.isFinite(v)) return v;
+    }
+    const spec = paramSpecs.get(id);
+    return spec && Number.isFinite(Number(spec.default)) ? Number(spec.default) : fallback;
+  }
+
+  function renderProfileName() {
+    const spec = paramSpecs.get('profile.kind');
+    const idx = discreteIndex(spec, state.paramValues['profile.kind']);
+    const name = spec && spec.discrete && spec.discrete[idx];
+    return name || state.preview.profile || 'ideal-dc';
+  }
+
+  function renderBaseFrames() {
+    const loop = Math.round(Number(state.paramValues['motion.loop']));
+    if (Number.isFinite(loop) && loop > 0) return loop;
+    return state.motion.loop || 120;
+  }
+
+  function renderTotalFrames() {
+    return renderBaseFrames() * renderUi.loops;
+  }
+
+  function renderMotionOff() {
+    const spec = paramSpecs.get('motion.preset');
+    const idx = discreteIndex(spec, state.paramValues['motion.preset']);
+    return ((spec && spec.discrete && spec.discrete[idx]) || 'off') === 'off';
+  }
+
+  // Replace the file name's extension (or add one when there is none).
+  function renderSwapExt(path, ext) {
+    const s = String(path || '');
+    if (!s) return '';
+    const slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    const dot = s.lastIndexOf('.');
+    const stem = dot > slash ? s.slice(0, dot) : s;
+    return `${stem}.${ext}`;
+  }
+
+  function renderOutputs() {
+    const dest = renderUi.dest || '';
+    // The picker names the WAV; an extensionless pick (or another extension) still
+    // renders <stem>.wav + <stem>.mp4, so show that instead of the raw pick.
+    const wav = dest ? renderSwapExt(dest, 'wav') : '';
+    return {
+      wav: wav || null,
+      video: dest && renderUi.output === 'av' ? renderSwapExt(dest, 'mp4') : null,
+    };
+  }
+
+  function setNote(sel, text) {
+    const el = $(sel);
+    if (!el) return;
+    const s = String(text || '');
+    if (el.textContent !== s) el.textContent = s;
+    el.hidden = !s;
+  }
+
+  function syncRenderLoopReadout() {
+    const base = renderBaseFrames();
+    const loops = renderUi.loops;
+    const total = base * loops;
+    const fps = renderUi.fps || 60;
+    setText('#renderLoopRead', `${base} frames × ${loops} loop${loops === 1 ? '' : 's'} = ${total} frames · ${(total / fps).toFixed(2)} s at ${fps} fps`);
+    const offNote = $('#renderMotionNote');
+    if (offNote) offNote.hidden = !renderMotionOff();
+  }
+
+  function syncRenderOutputFiles() {
+    const box = $('#renderOutFiles');
+    if (!box) return;
+    box.innerHTML = '';
+    if (!renderUi.dest) {
+      const hint = document.createElement('p');
+      hint.className = 'insp-note subtle';
+      hint.textContent = 'Choose a destination to enable Render.';
+      box.appendChild(hint);
+      return;
+    }
+    const outs = renderOutputs();
+    for (const path of [outs.wav, outs.video].filter(Boolean)) {
+      const line = document.createElement('div');
+      line.className = 'render-file';
+      line.textContent = path;
+      line.title = path;
+      box.appendChild(line);
+    }
+  }
+
+  function syncRenderDialog() {
+    const dlg = $('#renderDialog');
+    if (!dlg) return;
+    const projectPath = renderProjectPath();
+    const projectOk = Boolean(projectPath);
+    const src = renderUi.source === 'project' && projectOk ? 'project' : 'rack';
+    renderUi.source = src;
+
+    $$('#renderSourceTabs button').forEach((b) => {
+      const on = b.dataset.src === src;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      if (b.dataset.src === 'project') {
+        b.disabled = !projectOk || renderUi.running;
+        b.title = projectOk ? 'Render the saved .owb whole set' : 'no saved .owb open — open a Show project first';
+      } else {
+        b.disabled = renderUi.running;
+      }
+    });
+    let sourceNote = '';
+    if (!projectOk) {
+      sourceNote = wbp().doc
+        ? 'Save the Show first — the timeline render reads the saved .owb file'
+        : 'No Show project open — open a .owb to render its timeline';
+    } else if (wbp().dirty) {
+      sourceNote = 'Renders the saved .owb — unsaved Show edits are not included';
+    }
+    setNote('#renderSourceNote', sourceNote);
+
+    const avOk = Boolean(renderUi.ffmpeg);
+    const out = renderUi.output === 'av' && avOk ? 'av' : 'audio';
+    renderUi.output = out;
+    $$('#renderOutTabs button').forEach((b) => {
+      const on = b.dataset.out === out;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      if (b.dataset.out === 'av') {
+        b.disabled = !avOk || renderUi.running;
+        b.title = avOk ? '' : 'ffmpeg not found on PATH — video export unavailable';
+      } else {
+        b.disabled = renderUi.running;
+      }
+    });
+    setNote('#renderOutNote', avOk ? '' : 'ffmpeg not found on PATH — video export unavailable');
+
+    const resSel = $('#renderRes');
+    if (resSel) {
+      setSelectValue(resSel, String(renderUi.res));
+      resSel.disabled = renderUi.running;
+    }
+    const fpsSel = $('#renderFps');
+    if (fpsSel) {
+      setSelectValue(fpsSel, String(renderUi.fps));
+      fpsSel.disabled = renderUi.running;
+    }
+
+    const showBlock = $('#renderShowBlock');
+    if (showBlock) showBlock.hidden = src !== 'project';
+    const rackBlock = $('#renderRackBlock');
+    if (rackBlock) rackBlock.hidden = src !== 'rack';
+
+    const musicIn = $('#renderMusic');
+    if (musicIn) {
+      musicIn.value = renderUi.music || '';
+      musicIn.title = renderUi.music || '';
+    }
+    for (const id of ['#renderMusicPick', '#renderMusicClear']) {
+      const el = $(id);
+      if (el) el.disabled = renderUi.running;
+    }
+
+    const loopsIn = $('#renderLoops');
+    if (loopsIn) {
+      if (document.activeElement !== loopsIn) loopsIn.value = String(renderUi.loops);
+      loopsIn.disabled = renderUi.running;
+    }
+    syncRenderLoopReadout();
+
+    const destIn = $('#renderDest');
+    if (destIn) {
+      destIn.value = renderUi.dest || '';
+      destIn.title = renderUi.dest || '';
+    }
+    const destPick = $('#renderDestPick');
+    if (destPick) destPick.disabled = renderUi.running;
+    syncRenderOutputFiles();
+
+    const go = $('#renderGo');
+    if (go) {
+      go.disabled = renderUi.running
+        || !renderUi.dest
+        || (out === 'av' && !avOk)
+        || (src === 'project' && !projectOk);
+    }
+    const cancel = $('#renderCancel');
+    if (cancel) {
+      cancel.hidden = !renderUi.running;
+      cancel.disabled = !renderUi.running;
+    }
+    const close = $('#renderClose');
+    if (close) close.disabled = renderUi.running;
+    const closeX = $('#renderCloseX');
+    if (closeX) closeX.disabled = renderUi.running;
+  }
+
+  function renderStageText(st) {
+    const stage = String((st && st.stage) || 'idle');
+    const done = Number(st && st.done) || 0;
+    const total = Number(st && st.total) || 0;
+    if (stage === 'audio') return `Audio · ${done} / ${total} frames`;
+    if (stage === 'video') return `Video · ${done} / ${total} frames`;
+    return RENDER_STAGE_LABELS[stage] || stage;
+  }
+
+  function renderProgress(st) {
+    const fill = $('#renderBarFill');
+    const track = $('#renderBarTrack');
+    const done = Number(st && st.done) || 0;
+    const total = Number(st && st.total) || 0;
+    const running = Boolean(st && st.running);
+    const stage = String((st && st.stage) || 'idle');
+    if (fill && track) {
+      // No plan yet (total 0) while running: an indeterminate bar, not a fake percent.
+      const indet = running && total <= 0;
+      track.classList.toggle('indeterminate', indet);
+      const pct = total > 0 ? Math.max(0, Math.min(100, (done / total) * 100)) : 0;
+      fill.style.width = indet ? '' : `${pct.toFixed(1)}%`;
+      fill.classList.toggle('warn', stage === 'failed' || stage === 'cancelled');
+    }
+    setText('#renderStage', renderStageText(st));
+    const elapsedMs = Number(st && st.elapsedMs) || 0;
+    setText('#renderElapsed', `${(elapsedMs / 1000).toFixed(1)} s elapsed`);
+    let eta = '';
+    if (running && done > 0 && total > done) {
+      const remain = (elapsedMs / done) * (total - done);
+      eta = `ETA ${Math.max(1, Math.ceil(remain / 1000))} s`;
+    }
+    setText('#renderEta', eta);
+    const tag = $('#renderStateTag');
+    if (tag) {
+      const label = stage === 'failed' ? 'FAILED'
+        : stage === 'cancelled' ? 'CANCELLED'
+        : stage === 'done' ? 'DONE'
+        : running ? 'RUNNING'
+        : stage.toUpperCase();
+      if (tag.textContent !== label) tag.textContent = label;
+    }
+  }
+
+  function setRenderResult(text, style) {
+    const el = $('#renderResult');
+    if (!el) return;
+    const s = String(text || '');
+    el.hidden = !s;
+    el.className = `render-result${style ? ` ${style}` : ''}`;
+    if (el.textContent !== s) el.textContent = s;
+  }
+
+  function setRenderOutputs(paths) {
+    const box = $('#renderOutputs');
+    if (!box) return;
+    box.innerHTML = '';
+    const list = (paths || []).filter(Boolean);
+    box.hidden = !list.length;
+    for (const path of list) {
+      const line = document.createElement('div');
+      line.className = 'render-output-line';
+      line.textContent = path;
+      line.title = path;
+      box.appendChild(line);
+    }
+  }
+
+  function renderSummaryLine(summary) {
+    const frames = Number(summary.frames) || 0;
+    const seconds = Number(summary.seconds);
+    const fps = Number(summary.fps);
+    const res = Number(summary.res) || 0;
+    const secText = Number.isFinite(seconds) ? seconds.toFixed(2) : '—';
+    const fpsText = Number.isFinite(fps) ? String(Math.round(fps * 100) / 100) : '—';
+    return `${frames} frames · clip ${secText} s · ${fpsText} fps · ${res}² · ${summary.profile || '—'}`;
+  }
+
+  function finishRender(st) {
+    renderUi.running = false;
+    renderUi.last = st;
+    renderProgress(st);
+    const stage = String(st.stage || (st.cancelled ? 'cancelled' : 'idle'));
+    if (stage === 'done' && st.summary) {
+      const declared = [st.summary.wav, st.summary.video, st.summary.png].filter(Boolean);
+      const outputs = (st.outputs && st.outputs.length ? st.outputs : declared);
+      // The DESTINATION block already lists the planned files; only repeat the written
+      // paths here when they differ from what the form asked for.
+      const planned = Object.values(renderOutputs()).filter(Boolean);
+      const same = outputs.length === planned.length && outputs.every((p, i) => p === planned[i]);
+      setRenderResult(renderSummaryLine(st.summary), 'ok');
+      setRenderOutputs(same ? [] : outputs);
+      logUi(`render done — ${outputs.length} file${outputs.length === 1 ? '' : 's'}`);
+    } else if (stage === 'failed') {
+      const msg = st.error ? String(st.error) : 'render failed';
+      setRenderResult(msg, 'warn');
+      setRenderOutputs([]);
+      logUi(`render failed — ${msg}`);
+    } else if (stage === 'cancelled' || st.cancelled) {
+      setRenderResult('Cancelled — no files written', 'muted');
+      setRenderOutputs([]);
+      logUi('render cancelled');
+    } else {
+      setRenderResult('', '');
+      setRenderOutputs([]);
+    }
+    syncRenderDialog();
+  }
+
+  function renderSchedulePoll(id) {
+    if (renderUi.timer) clearTimeout(renderUi.timer);
+    renderUi.timer = setTimeout(() => { renderPoll(id); }, 120);
+  }
+
+  async function renderPoll(id) {
+    renderUi.timer = null;
+    if (!renderUi.running) return;
+    let st;
+    try {
+      st = await invoke('render_status');
+    } catch (err) {
+      renderUi.running = false;
+      renderProgress({ stage: 'failed', running: false, done: 0, total: 0, elapsedMs: 0 });
+      setRenderResult(`render status unavailable — ${errText(err)}`, 'warn');
+      setRenderOutputs([]);
+      syncRenderDialog();
+      return;
+    }
+    if (!renderUi.running) return;
+    if (!st || Number(st.id) !== Number(id)) {
+      // A reply for some other job: ignore it and keep polling for ours.
+      if (renderUi.running) renderSchedulePoll(id);
+      return;
+    }
+    renderUi.last = st;
+    if (st.running) {
+      renderProgress(st);
+      renderSchedulePoll(id);
+      return;
+    }
+    finishRender(st);
+  }
+
+  function renderJobObject() {
+    const outs = renderOutputs();
+    const res = Number(renderUi.res) || 1024;
+    const fps = Number(renderUi.fps) || 60;
+    const look = renderLook();
+    if (renderUi.source === 'project') {
+      // Shape/music gains ride the Show's own advanced fields; a music bed is optional.
+      let mixShape = null;
+      let mixMusic = null;
+      if (renderUi.music) {
+        try { mixShape = wbGainPair($('#wbMixShape').value); } catch { mixShape = null; }
+        try { mixMusic = wbGainPair($('#wbMixMusic').value); } catch { mixMusic = null; }
+      }
+      return {
+        kind: 'project',
+        path: renderProjectPath(),
+        wav: outs.wav,
+        video: outs.video,
+        png: null,
+        beat: 0,
+        res,
+        fps,
+        look,
+        music: renderUi.music || null,
+        mixShape,
+        mixMusic,
+      };
+    }
+    return {
+      kind: 'rack',
+      request: rackGraphRequest(),
+      frames: renderTotalFrames(),
+      res,
+      fps,
+      look,
+      profile: renderProfileName(),
+      exposure: paramNumber('look.exposure', 0),
+      bloom: paramNumber('look.bloom', 0),
+      halo: paramNumber('look.halo', 0),
+      persistence: paramNumber('look.persistence', 0),
+      wav: outs.wav,
+      video: outs.video,
+    };
+  }
+
+  async function startRender() {
+    if (renderUi.running) return;
+    if (!renderUi.dest) return;
+    if (renderUi.source === 'project' && !renderProjectPath()) return;
+    const job = renderJobObject();
+    if (!job.wav && !job.video && !job.png) {
+      setRenderResult('nothing to render: choose a destination first', 'warn');
+      return;
+    }
+    renderUi.running = true;
+    renderUi.jobId = 0;
+    renderUi.last = null;
+    setRenderResult('', '');
+    setRenderOutputs([]);
+    renderProgress({ stage: 'prepare', running: true, done: 0, total: 0, elapsedMs: 0 });
+    syncRenderDialog();
+    try {
+      const id = await invoke('render_start', { job });
+      renderUi.jobId = Number(id) || 0;
+      renderSchedulePoll(renderUi.jobId);
+    } catch (err) {
+      // The backend rejects with a message string ('a render is already running', …).
+      const msg = errText(err);
+      renderUi.running = false;
+      renderProgress({ stage: 'failed', running: false, done: 0, total: 0, elapsedMs: 0 });
+      setRenderResult(msg, 'warn');
+      setRenderOutputs([]);
+      syncRenderDialog();
+      logUi(`render failed — ${msg}`);
+    }
+  }
+
+  async function cancelRender() {
+    if (!renderUi.running) return;
+    try {
+      await invoke('render_cancel');
+      // The poll picks up the `cancelled` stage; nothing to flip here.
+    } catch (err) {
+      setRenderResult(errText(err), 'warn');
+    }
+  }
+
+  function closeRender() {
+    if (renderUi.running) return;
+    const dlg = $('#renderDialog');
+    if (!dlg) return;
+    if (renderUi.timer) {
+      clearTimeout(renderUi.timer);
+      renderUi.timer = null;
+    }
+    dlg.hidden = true;
+  }
+
+  async function openRender() {
+    const dlg = $('#renderDialog');
+    if (!dlg) return;
+    if (renderOpen()) return;
+    renderUi.source = state.workbench && renderProjectPath() ? 'project' : 'rack';
+    renderUi.running = false;
+    renderUi.last = null;
+    renderUi.output = 'av';
+    syncRenderDialog();
+    renderProgress({ stage: 'idle', running: false, done: 0, total: 0, elapsedMs: 0 });
+    setRenderResult('', '');
+    setRenderOutputs([]);
+    dlg.hidden = false;
+    try {
+      const caps = await invoke('render_capabilities');
+      renderUi.ffmpeg = Boolean(caps && caps.ffmpeg);
+    } catch (err) {
+      renderUi.ffmpeg = false;
+    }
+    renderUi.output = renderUi.ffmpeg ? 'av' : 'audio';
+    if (renderOpen() && !renderUi.running) syncRenderDialog();
+  }
+
+  async function pickRenderMusic() {
+    try {
+      // No audio filter in `pick_file` (graph / project / source); an unknown kind
+      // opens the unfiltered file dialog, which is what a music WAV wants.
+      const path = await invoke('pick_file', { kind: 'music' });
+      if (!path) return;
+      renderUi.music = path;
+      syncRenderDialog();
+    } catch (err) {
+      setRenderResult(errText(err), 'warn');
+    }
+  }
+
+  async function pickRenderDest() {
+    try {
+      const path = await invoke('pick_save_path', { defaultName: 'owb-render', extension: 'wav' });
+      if (!path) return;
+      renderUi.dest = path;
+      syncRenderDialog();
+    } catch (err) {
+      setRenderResult(errText(err), 'warn');
+    }
+  }
+
+  function wireRender() {
+    const btn = $('#btnRender');
+    if (btn) btn.addEventListener('click', () => openRender());
+    $('#renderCloseX').addEventListener('click', closeRender);
+    $('#renderClose').addEventListener('click', closeRender);
+    $('#renderDialog').addEventListener('click', (e) => {
+      if (e.target === $('#renderDialog')) closeRender();
+    });
+    $$('#renderSourceTabs button').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (renderUi.running || b.disabled) return;
+        renderUi.source = b.dataset.src === 'project' ? 'project' : 'rack';
+        syncRenderDialog();
+      });
+    });
+    $$('#renderOutTabs button').forEach((b) => {
+      b.addEventListener('click', () => {
+        if (renderUi.running || b.disabled) return;
+        renderUi.output = b.dataset.out === 'av' ? 'av' : 'audio';
+        syncRenderDialog();
+      });
+    });
+    $('#renderRes').addEventListener('change', (e) => {
+      renderUi.res = Number(e.target.value) || 1024;
+    });
+    $('#renderFps').addEventListener('change', (e) => {
+      renderUi.fps = Number(e.target.value) || 60;
+      syncRenderLoopReadout();
+    });
+    $('#renderLoops').addEventListener('input', (e) => {
+      const n = Math.round(Number(e.target.value));
+      renderUi.loops = Number.isFinite(n) ? Math.max(1, Math.min(RENDER_LOOP_MAX, n)) : 1;
+      syncRenderLoopReadout();
+    });
+    $('#renderLoops').addEventListener('change', (e) => {
+      const n = Math.round(Number(e.target.value));
+      renderUi.loops = Number.isFinite(n) ? Math.max(1, Math.min(RENDER_LOOP_MAX, n)) : 1;
+      e.target.value = String(renderUi.loops);
+      syncRenderLoopReadout();
+    });
+    $('#renderMusicPick').addEventListener('click', pickRenderMusic);
+    $('#renderMusicClear').addEventListener('click', () => {
+      renderUi.music = '';
+      syncRenderDialog();
+    });
+    $('#renderDestPick').addEventListener('click', pickRenderDest);
+    $('#renderGo').addEventListener('click', startRender);
+    $('#renderCancel').addEventListener('click', cancelRender);
+  }
+
   // ───────────────────────────── rack reset ─────────────────────────────
   function updateRackResetButton() {
     const btn = $('#rackReset');
@@ -2745,49 +3127,18 @@
       if (spec) writeParam(spec, v);
     });
 
-    // Shape / Motion / Morph / Scan / Look are built from `param_registry()` in
+    // Shape / Motion / Scan / Look are built from `param_registry()` in
     // `buildRackControls()` and wired to `set_param` there.
-
-    // Legacy Warp controls in Advanced: aliases over the registry `warp.kind` /
-    // `warp.amount` / `warp.axis` rows (the backend graph owns the warp node). Their
-    // values and bounds are mirrored from the store by `syncLegacyWarp` (J6).
-    const warpSel = $('#pWarp');
-    const warpAmount = $('#pWarpAmt');
-    const LEGACY_WARP_PREFIX = 'warp-';
-    warpSel.addEventListener('change', () => {
-      const kindSpec = paramSpecs.get('warp.kind');
-      if (!kindSpec || !kindSpec.discrete) return;
-      const raw = warpSel.value.startsWith(LEGACY_WARP_PREFIX)
-        ? warpSel.value.slice(LEGACY_WARP_PREFIX.length)
-        : warpSel.value;
-      let idx = kindSpec.discrete.indexOf(raw);
-      if (idx < 0) idx = discreteIndex(kindSpec, kindSpec.default);
-      writeParam(kindSpec, idx);
-    });
-    warpAmount.addEventListener('input', () => {
-      const v = Number(warpAmount.value);
-      setText('#vWarpAmt', v.toFixed(2));
-      const spec = paramSpecs.get('warp.amount');
-      if (spec) writeParam(spec, v);
-    });
-    $$('#warpAxis button').forEach((b) => {
-      b.addEventListener('click', () => {
-        const spec = paramSpecs.get('warp.axis');
-        if (spec) writeParam(spec, Number(b.dataset.axis));
-      });
-    });
 
     // Scanner advanced rows (pAlloc / pBlank / pBlankN) and the loop length (pLoop) are
     // built from `param_registry()` in `buildAdvancedRows()` and wired to `set_param`.
-
-    // The legacy Animation select is retired: motion is the registry Motion group
-    // (`motion.preset` / `motion.amp`), built into the graph by the backend per frame.
-    // Loop length (`pLoop`) is a registry row built in `buildAdvancedRows()`; its
-    // mutation is handled by `applyParamToRenderState('motion.loop')`.
+    // Loop length (`pLoop`) reaches the render state through
+    // `applyParamToRenderState('motion.loop')`.
 
     // Static screen controls: views over the registry params (`look.kind`,
-    // `profile.kind`, `render.raster`, `render.preview_fps`) — every edit goes through
-    // `writeParam`, and their displays are refreshed by `syncStaticControl` (C4/J7).
+    // `profile.kind`) — every edit goes through `writeParam`, and their displays are
+    // refreshed by `syncStaticControl` (C4/J7). Raster and preview fps live in the
+    // Settings dialog only (`render.raster`, `render.preview_fps`).
     $('#selProfile').addEventListener('change', (e) => {
       const spec = paramSpecs.get('profile.kind');
       if (!spec || !spec.discrete) return;
@@ -2802,25 +3153,9 @@
         if (idx >= 0) writeParam(spec, idx);
       });
     });
-    $('#selRes').addEventListener('change', (e) => {
-      const spec = paramSpecs.get('render.raster');
-      if (!spec || !spec.discrete) return;
-      const idx = spec.discrete.indexOf(String(e.target.value));
-      if (idx >= 0) writeParam(spec, idx);
-    });
-    const selPlayFps = $('#selPlayFps');
-    const onPreviewFpsInput = () => {
-      const spec = paramSpecs.get('render.preview_fps');
-      if (!spec) return;
-      const value = clampPreviewFps(selPlayFps.value);
-      if (Number(state.paramValues['render.preview_fps']) === value) return;
-      writeParam(spec, value);
-    };
-    selPlayFps.addEventListener('input', onPreviewFpsInput);
-    selPlayFps.addEventListener('change', onPreviewFpsInput);
 
-    // Tube: the sliders live in the Rack's SCREEN · Look group; reset uses the
-    // registry defaults (no duplicated 3.6 / 0.35 / 0.06 / 0.04 constants).
+    // Tube: the sliders live in ⚙ Settings → SCREEN; reset uses the registry defaults
+    // (no duplicated 3.6 / 0.35 / 0.06 / 0.04 constants).
     $('#btnTubeReset').addEventListener('click', async () => {
       for (const id of ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence']) {
         const spec = paramSpecs.get(id);
@@ -2868,21 +3203,8 @@
     $('#btnOpen').addEventListener('click', openProject);
     $('#btnSave').addEventListener('click', saveProject);
 
-    // Export menu: the button opens the menu; `PNG frame` is the existing
-    // `save_rendered_png` path; WAV / MP4 are disabled (no invoke yet, S7).
-    $('#btnExport').addEventListener('click', (e) => {
-      e.stopPropagation();
-      setExportMenu(!exportMenuOpen());
-    });
-    $('#btnExportPng').addEventListener('click', () => {
-      setExportMenu(false);
-      exportPng();
-    });
-    document.addEventListener('click', (e) => {
-      if (!exportMenuOpen()) return;
-      const wrap = e.target && e.target.closest ? e.target.closest('.export-wrap') : null;
-      if (!wrap) setExportMenu(false);
-    });
+    // Export PNG: the one export the backend exposes today (`save_rendered_png`).
+    $('#btnExport').addEventListener('click', () => exportPng());
 
     // `?` overlay: Esc / × / click outside close it.
     $('#helpClose').addEventListener('click', () => setHelpOverlay(false));
@@ -2890,9 +3212,8 @@
       if (e.target === $('#helpOverlay')) setHelpOverlay(false);
     });
 
-    // Settings dialog: gear button, Save / Reset / Close, Escape and backdrop click.
+    // Settings dialog: gear button, Save / Reset, × / Escape and backdrop click.
     $('#btnSettings').addEventListener('click', openSettings);
-    $('#settingsClose').addEventListener('click', closeSettings);
     const settingsCloseX = $('#settingsCloseX');
     if (settingsCloseX) settingsCloseX.addEventListener('click', closeSettings);
     $('#settingsDialog').addEventListener('click', (e) => {
@@ -2921,12 +3242,22 @@
         debugVis.rectCssW = 0;
         debugVis.rectCssH = 0;
         requestAnimationFrame(() => drawDebug());
+        // Re-fetch the trace once when the section opens inside an open drawer.
+        if (state.booted && !state.playing && !(state.lastResp && state.lastResp.debug)) {
+          scheduleRender(10);
+        }
       });
     }
     const devSecGraphJson = $('#devSecGraphJson');
     if (devSecGraphJson) {
       devSecGraphJson.addEventListener('toggle', () => {
         if (devSecGraphJson.open) updateJsonPreview(true);
+      });
+    }
+    const devSecSession = $('#devSecSession');
+    if (devSecSession) {
+      devSecSession.addEventListener('toggle', () => {
+        if (devSecSession.open) renderLogs();
       });
     }
 
@@ -3001,9 +3332,9 @@
       // Esc: close the overlay, else the Export menu, else the drawer, else leave the
       // Stage, else blur a field.
       if (e.key === 'Escape') {
-        if (settingsOpen()) { e.preventDefault(); closeSettings(); }
+        if (renderOpen()) { e.preventDefault(); closeRender(); }
+        else if (settingsOpen()) { e.preventDefault(); closeSettings(); }
         else if (helpOpen()) { e.preventDefault(); setHelpOverlay(false); }
-        else if (exportMenuOpen()) { e.preventDefault(); setExportMenu(false); }
         else if (drawerOpen) { e.preventDefault(); setDevDrawer(false); }
         else if (state.stage.active) { e.preventDefault(); exitStage(); }
         else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') e.target.blur();
@@ -3023,7 +3354,7 @@
         return;
       }
       // The modal overlay owns the keyboard while it is up (`?` / `Esc` close it above).
-      if (helpOpen() || settingsOpen()) return;
+      if (helpOpen() || settingsOpen() || renderOpen()) return;
       // Stage owns the keyboard while it is up: none of these fall through to the
       // Show/Rack branches below (no double-fire).
       if (state.stage.active) {
@@ -3087,7 +3418,12 @@
       }
       if (e.code === 'KeyE' && !e.shiftKey) {
         e.preventDefault();
-        setExportMenu(!exportMenuOpen());
+        exportPng();
+        return;
+      }
+      if (e.code === 'KeyR' && !e.shiftKey) {
+        e.preventDefault();
+        openRender();
         return;
       }
       // C12: `1` / `2` switch surface (Rack / Show), matching the surface toggle.
@@ -4036,37 +4372,6 @@
         }
         tr.appendChild(td);
       }
-      const tdEdit = document.createElement('td');
-      tdEdit.className = 'wb-row-actions';
-      const editBtn = document.createElement('button');
-      editBtn.type = 'button';
-      editBtn.className = 'btn tiny ghost wb-cue-edit';
-      editBtn.textContent = '✎';
-      editBtn.title = 'Edit cue — reorder (U4)';
-      editBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const on = !tr.classList.contains('editing');
-        tr.classList.toggle('editing', on);
-        const note = $('#wbCueEditNote');
-        if (note) note.hidden = !on;
-      });
-      const actions = document.createElement('span');
-      actions.className = 'wb-cue-row-actions';
-      for (const [label, title] of [
-        ['◀', 'Not wired yet — project_save has no cue reorder command'],
-        ['▶', 'Not wired yet — project_save has no cue reorder command'],
-        ['×', 'Not wired yet — project_save has no cue delete command'],
-      ]) {
-        const b = document.createElement('button');
-        b.type = 'button';
-        b.className = 'btn tiny ghost';
-        b.textContent = label;
-        b.disabled = true;
-        b.title = title;
-        actions.appendChild(b);
-      }
-      tdEdit.append(editBtn, actions);
-      tr.appendChild(tdEdit);
       tr.addEventListener('click', () => selectCue(cue.index));
       tbody.appendChild(tr);
     }
@@ -4397,16 +4702,6 @@
   }
 
   // ── files ─────────────────────────────────────────────────────────────
-  async function wbOpenProject() {
-    try {
-      const path = await invoke('pick_file', { kind: 'project' });
-      if (!path) return;
-      await wbLoad(path);
-    } catch (err) {
-      wbShowError(errText(err));
-    }
-  }
-
   async function wbLoad(path) {
     if (!confirmDiscard()) return false;
     if (liveActive()) await wbLiveStop(false);
@@ -4707,8 +5002,6 @@
     $('#stageView').addEventListener('mousemove', () => {
       if (state.stage.active) noteStageInput();
     });
-    $('#wbOpen').addEventListener('click', wbOpenProject);
-    $('#wbSave').addEventListener('click', wbSave);
     $('#wbSaveTrig').addEventListener('click', wbSave);
     $('#wbPlay').addEventListener('click', wbTogglePlay);
     $('#wbRewind').addEventListener('click', () => seekBeat(0));
@@ -4747,6 +5040,7 @@
   function init() {
     wireControls();
     wireWorkbench();
+    wireRender();
     updateTransport();
     setRunState('busy', 'BOOTING');
     boot();

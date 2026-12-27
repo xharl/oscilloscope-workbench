@@ -69,6 +69,15 @@ impl Fail {
             msg: msg.into(),
         }
     }
+
+    /// A host's progress hook asked the render to stop (the desktop app's Cancel):
+    /// exit 1 with this message, and the caller removes the partial outputs.
+    pub(crate) fn cancelled() -> Self {
+        Self {
+            code: 1,
+            msg: "cancelled".to_string(),
+        }
+    }
 }
 
 /// The message, for callers that print a `Fail` with `{}` (`owb play` did).

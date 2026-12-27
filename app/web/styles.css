@@ -144,30 +144,6 @@ button { cursor: pointer; }
 .topbar .btn { height: 28px; padding: 0 10px; font-size: 11px; }
 .topbar .run-state { padding: 4px 8px; font-size: 8.5px; }
 
-/* Export ▾ menu */
-.export-wrap { position: relative; }
-.caret { font-size: 8px; margin-left: 1px; opacity: 0.8; }
-.menu {
-  position: absolute; top: calc(100% + 6px); right: 0; z-index: 70;
-  min-width: 190px; padding: 5px;
-  display: flex; flex-direction: column; gap: 2px;
-  background: rgba(10, 18, 20, 0.98);
-  border: 1px solid var(--line-strong); border-radius: 8px;
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55);
-}
-.menu-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  height: 28px; padding: 0 9px;
-  border: 0; border-radius: 6px;
-  background: transparent; color: var(--ink-dim);
-  font-size: 11px; text-align: left; white-space: nowrap;
-}
-.menu-item:hover:not(:disabled) { background: rgba(88, 255, 168, 0.1); color: var(--ink); }
-.menu-item:disabled { color: var(--faint); cursor: default; }
-.menu-note {
-  font-family: var(--font-mono); font-size: 8px; letter-spacing: 0.08em;
-  color: var(--faint); text-transform: uppercase;
-}
 .run-state {
   display: inline-flex; align-items: center; gap: 7px;
   font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.12em;
@@ -259,11 +235,8 @@ button { cursor: pointer; }
   box-shadow: 0 1px 0 rgba(88, 255, 168, 0.06);
 }
 .param-row output.val { width: 58px; }
+.param-row select:disabled, .param-row input:disabled { opacity: 0.45; }
 .param-row .select { flex: 1; min-width: 0; width: auto; }
-.param-row.is-disabled .mini-label,
-.param-row.is-disabled output.val { color: var(--faint); }
-.param-row.is-disabled .select { opacity: 0.55; }
-.param-row.is-disabled { flex-wrap: wrap; }
 .row-note {
   flex: 1 0 100%;
   margin: 2px 0 0 78px;
@@ -882,12 +855,7 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; marg
 .wb-cues > * { flex: 0 0 auto; }
 .wb-cues .wb-table-wrap { max-height: none; }
 .wb-cues-meta { display: inline-flex; align-items: center; gap: 6px; }
-.wb-cue-note { margin: 4px 0 6px; font-family: var(--font-mono); font-size: 8px; color: var(--faint); }
-.wb-cue-edit { min-height: 22px; min-width: 22px; padding: 0 4px; }
 .wb-cue-len { width: 56px; height: 20px; padding: 0 3px; font-size: 8.5px; text-align: right; }
-.wb-cue-row-actions { display: none; gap: 2px; margin-left: 2px; }
-#wbCueTable tbody tr.editing .wb-cue-row-actions { display: inline-flex; }
-#wbCueTable tbody tr.editing td { background: rgba(88, 255, 168, 0.06); }
 .wb-beat-line {
   flex: none;
   padding-top: 7px;
@@ -969,14 +937,6 @@ input[type="number"]::-webkit-outer-spin-button { -webkit-appearance: none; marg
 .wb-side .disclosure-body .wb-table { margin-top: 2px; }
 .wb-scene-head { align-items: baseline; }
 .wb-scene-head b { color: var(--ink); font-weight: 600; font-family: var(--font-mono); font-size: 11px; }
-.wb-class-key {
-  display: inline-flex; align-items: center; gap: 4px;
-  font-family: var(--font-mono); font-size: 7.5px; letter-spacing: 0.06em;
-  color: var(--faint); text-transform: uppercase;
-}
-.class-dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
-.class-dot.signal { background: var(--amber); }
-.class-dot.screen { background: var(--cyan); margin-left: 6px; }
 .class-chip {
   margin-left: 7px;
   font-family: var(--font-mono); font-size: 7.5px; letter-spacing: 0.04em;
@@ -1142,6 +1102,60 @@ kbd {
 .settings-status { font-family: var(--font-mono); font-size: 9px; color: var(--muted); margin-left: auto; }
 #btnSettings { font-size: 14px; padding: 0 8px; line-height: 1; }
 #rackReset { margin-left: auto; }
+
+/* ─────────────────────────── render dialog (R) ─────────────────────────── */
+
+.render-card { width: min(500px, 100%); }
+.render-card .segmented.wide { margin-bottom: 0; }
+.render-card .segmented.wide button:disabled { opacity: 0.4; cursor: default; }
+.render-card .insp-note { margin-top: 6px; }
+.render-path-row { align-items: center; gap: 6px; }
+.render-path-row .render-path { flex: 1; min-width: 0; width: auto; }
+.render-path-row .btn.small { flex: none; }
+.render-path[readonly] {
+  color: var(--ink-dim); cursor: default;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.render-files { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.render-file, .render-output-line {
+  font-family: var(--font-mono); font-size: 9px; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text;
+}
+.render-file::before, .render-output-line::before { content: "→ "; color: var(--faint); }
+.render-track {
+  position: relative; height: 4px; border-radius: 3px; overflow: hidden;
+  background: rgba(160, 214, 194, 0.1);
+}
+.render-fill {
+  height: 100%; width: 0%; border-radius: 3px;
+  background: var(--green); box-shadow: 0 0 8px var(--green-glow);
+  transition: width 0.15s linear, background 0.2s;
+}
+.render-fill.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber-glow); }
+.render-track.indeterminate .render-fill {
+  width: 35%; transition: none;
+  animation: renderSlide 1.1s ease-in-out infinite;
+}
+@keyframes renderSlide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(300%); }
+}
+.render-line {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  margin-top: 6px; font-family: var(--font-mono); font-size: 9.5px; color: var(--ink-dim);
+}
+.render-meta {
+  display: inline-flex; gap: 8px;
+  font-size: 9px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.render-result {
+  margin-top: 7px; font-size: 10.5px; line-height: 1.4;
+  color: var(--ink-dim); overflow-wrap: anywhere; user-select: text;
+}
+.render-result.ok { color: var(--green); }
+.render-result.warn { color: var(--red); }
+.render-result.muted { color: var(--muted); }
+.render-outputs { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; }
 
 /* ─────────────────── Stage surface — full-bleed output ─────────────────── */
 

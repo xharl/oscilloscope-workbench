@@ -47,15 +47,44 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
   (`#contextLabel` — source name such as `text — "OWB"` on Rack, the open `.owb` name on Show,
   with the path/cue summary in `title`; unsaved Show edits append ` •` and set
   `title="unsaved changes"`), `Open` (`#btnOpen`), `Save` (`#btnSave`), the primary
-  `Export ▾` menu (`#btnExport`, `aria-expanded`, `#exportMenu`), the status pill
-  (`#statusPill` + `#statusText`) and the `⚙` Settings button (`#btnSettings`,
+  `Export PNG` button (`#btnExport`, ghost; wired directly to `exportPng()` /
+  `save_rendered_png` — on Show/Stage it exports the project frame being shown, on Rack the
+  Rack frame; `E` does the same), the primary **Render…** button (`#btnRender`, accent;
+  `aria-haspopup="dialog"`, `aria-controls="renderDialog"`; `R` does the same), the status
+  pill (`#statusPill` + `#statusText`) and the `⚙` Settings button (`#btnSettings`,
   `aria-haspopup="dialog"`, `aria-controls="settingsDialog"`). `Open` asks for graph JSON
   (`.json`/`.owbproj`); a picked `.owb` routes to the Show loader and switches to Show.
   `Save` saves the `.owb` on Show and graph JSON on Rack (each refuses the other's
-  extension). The Export menu holds `PNG frame` (`#btnExportPng`, wired to
-  `save_rendered_png` — on Show/Stage it exports the project frame being shown, on Rack the
-  Rack frame), `WAV clip` (`#btnExportWav`) and `MP4 clip` (`#btnExportMp4`); the last two
-  are disabled with a visible `not wired yet` note.
+  extension). `Export PNG` is the still preview frame; the Render… dialog is the
+  full-definition WAV / MP4 path (below).
+- **Render dialog** (`#renderDialog`, `role="dialog"`, `aria-modal`, labelled by
+  `#renderTitle`, `hidden` until opened by `#btnRender` or `R`; `#renderCloseX`,
+  `#renderClose`, Esc and the backdrop close it and are disabled while a render runs):
+  - **SOURCE** (`#renderSourceTabs`): `Show timeline (.owb)` (disabled when no saved `.owb`
+    is open; note `#renderSourceNote` says whether it is unsaved or absent) or `Rack loop`;
+    the default is the surface the dialog opened from.
+  - **OUTPUT** (`#renderOutTabs`): `Audio + video (WAV + MP4)` or `Audio only (WAV)`;
+    `render_capabilities` is asked on open, and `AV` is disabled with the note
+    `#renderOutNote` (`ffmpeg not found on PATH`) when `ffmpeg` is absent.
+  - **RASTER** (`#renderRes`): 512² / 1024² (default) / 2048² / 4096². **FRAME RATE**
+    (`#renderFps`): 30 / 60 (default) / 120 fps — the stream rate the backend uses is
+    `fps × samples per frame`.
+  - **Show-only MUSIC BED** (`#renderShowBlock`): `#renderMusic` (read-only) +
+    `#renderMusicPick` (`pick_file {kind:'music'}`) + `#renderMusicClear`; the Show's gain
+    fields feed `mixShape`/`mixMusic`.
+  - **Rack-only LOOP** (`#renderRackBlock`): `#renderLoops` (1–8 repeats) × the registry
+    `motion.loop` frames, readout `#renderLoopRead` (`120 frames × 2 loops = 240 frames ·
+    4.00 s at 60 fps`), `#renderMotionNote` when `motion.preset = off`.
+  - **DESTINATION**: `#renderDest` + `#renderDestPick` (`pick_save_path`, `owb-render.wav`);
+    `#renderOutFiles` lists the derived files (`<stem>.wav`, and `<stem>.mp4` for audio +
+    video). `Render` (`#renderGo`) is enabled only with a destination.
+  - **PROGRESS**: `#renderBarTrack` / `#renderBarFill` (indeterminate until the job reports a
+    total), `#renderStage` (`Audio · 12 / 240 frames`, `Video · …`), `#renderElapsed`,
+    `#renderEta`, the state tag `#renderStateTag` (`IDLE`/`RUNNING`/`DONE`/`CANCELLED`/
+    `FAILED`), `#renderResult` and `#renderOutputs` (written paths only when they differ
+    from the planned list). The dialog polls `render_status` every 120 ms
+    (`setTimeout`), ignores replies for another job id, and `#renderCancel` calls
+    `render_cancel`; the form re-enables on `done` / `failed` / `cancelled`.
 - **Status bar** (`footer.statusbar`, 26 px): dot + message (`#footDot`, `#footMsg`), one context
   value (`#ctxValue` — `512² · ideal-dc` on Rack, `beat 5.25 · cue 2` on Show), the `▸ Developer`
   toggle (`#devToggle`, `aria-controls="devDrawer"`) and the version (`#footVersion`, filled from
@@ -65,7 +94,7 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
   `Key | Rack | Show | Stage` columns and the footer reads `owb-core · deterministic`. While it
   is open the surface keys are swallowed; only `?` and `Esc` act.
 - **`D` developer drawer** (`#devDrawer`, fixed right overlay 392 px, hidden by default, closed by
-  `#devClose`, `D` or Esc): twelve collapsible `<details class="disclosure dev-sec">` sections,
+  `#devClose`, `D` or Esc): eleven collapsible `<details class="disclosure dev-sec">` sections,
   in order — `Timings` (`#devSecTimings`: `#mTotalMs`, `#mEvalMs`, `#mCrtMs`, `#mAdvanceMs`),
   `Budget` (`#devSecBudget`: `#mBudgetPct`, `#budgetFill`), `Client` (`#devSecClient`: `#mIpcMs`,
   `#mApplyMs`, `#mDecodeMs`, `#mLiveFps`), `Metrics` (`#devSecMetrics`: `#mSamples`, `#mScopeFps`,
@@ -76,26 +105,30 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
   `#viewTabs`, `#paneDebug`, `#debugSamples`, `#debugCanvas`, `#debugEmpty`, `#debugTooltip`,
   `#legendSeam`), `Graph JSON` (`#devSecGraphJson`: `#projectNameSide`, `#btnCopyJson`,
   `#projectJson`, `#btnApplyJson`, `#btnRebuildRack`, `#projectModeTag`, `#factNodes`,
-  `#factSink`, `#factPath`, `#wbCueGraph`), `Raw camera` (`#devSecRawCam`: the disabled
-  `camEyeX/Y/Z`, `camTargetX/Y/Z`, `camUpX/Y/Z` rows mounted into `[data-dev-camera]`) and
+  `#factSink`, `#factPath`, `#wbCueGraph`) and
   `Show` (`#devSecShow`, **open**: `#wbCueTag`, `#wbCueOsc`, `#wbCueProfile`, `#wbCueMotion`,
   `#wbCueLook`, `#wbCueBeats`, `#wbCueTrans`, `#wbCueNodes`, `#wbTrigFireTag`, `#wbDevFire`,
   `#lookTag`, `#factComposite` and the tube facts). Sections are closed by default except the two
   that were already open before the drawer was sectioned; opening `#devSecDebug` re-measures and
-  redraws the debug canvas, opening `#devSecGraphJson` refreshes the JSON textarea.
+  redraws the debug canvas, opening `#devSecGraphJson` refreshes the JSON textarea and opening
+  `#devSecSession` redraws the log.
 - **`⚙` Settings dialog** (`#settingsDialog`, `role="dialog"`, `aria-modal`, labelled by
-  `#settingsTitle`, `hidden` until opened by `#btnSettings`): `#settingsCloseX` and `Close`
-  (`#settingsClose`) close it, as do Esc and a click on the backdrop, and while it is open the
-  surface keys are swallowed. Local actions are `Save` (`#settingsSave`), `Reset to defaults`
+  `#settingsTitle`, `hidden` until opened by `#btnSettings`): `#settingsCloseX`, Esc and a
+  click on the backdrop close it, and while it is open the surface keys are swallowed. Local
+  actions are `Save` (`#settingsSave`), `Reset to defaults`
   (`#settingsReset`) with the result line `#settingsStatus`. The
   **AUDIO** section is `#settingsAudioDevice` (filled from `live_devices`, first option
   `System default`, `#settingsAudioRefresh` re-lists, `#settingsAudioNote` reports the device
   count / a missing saved device / the failure); **PLAYBACK** is `#settingsPreviewRes`
   (the registry `render.raster` list: 256² / 384² / 448² / 512² / 640² / 768²) and
   `#settingsPreviewFps` (range 1–60 from the `render.preview_fps` spec,
-  `#settingsPreviewFpsValue`). Both are views over those two registry params — the same
-  values the Rack's `#selRes` / `#selPlayFps` and `#lookTabs` / `#selProfile` selects
-  (`look.kind`, `profile.kind`) and the Show preview read and write through `set_param`.
+  `#settingsPreviewFpsValue`). These are the only controls for those two registry params
+  (the Settings dialog's **SCREEN** section, `#settingsScreenHeading`, is the other half of
+  the dialog: `#rackScreenGroups` — Look rows over `look.exposure`/`bloom`/`halo`/
+  `persistence` — `#rackAdvancedScreen` (`scan.blanking`) and the screen block `#lookTabs`
+  / `#selProfile` / `#btnTubeReset`, the views over `look.kind` and `profile.kind`; a
+  screen-class row is written through `set_param` and refreshed by `syncStaticControl()`
+  like any Rack row, it simply is not in the Rack column because it is preview only).
   `Save` writes the dialog's raster/fps to the registry, then posts `save_settings`
   (`audioOutputDevice`, `previewRes`, `previewFps`); `Reset to defaults` sets
   `render.raster` 512 and `render.preview_fps` 10 and writes
@@ -127,9 +160,11 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
   **SIGNAL** (`#masterSignalName`, note `changes the audio`, `Reset` button `#rackReset`) holds
   the static Source group
   (`#sourceTabs` segmented `Text │ File` with `data-src="text|file"`, `#textSource` with
-  `#srcText` maxlength 80, `#pHeight`/`#vHeight` and `#heightHint` — `#pHeight`'s
-  `min`/`max`/`step` come from the `source.height` spec (0.01..64) at registry init;
-  `#fileSource` with `#fileDrop`, `#fileKindBadge`, `#filePath`, `#btnPickSource`) and
+  `#srcText` maxlength 80, `#heightRow` holding `#pHeight`/`#vHeight` — its
+  `min`/`max`/`step` come from the `source.height` spec (0.01..64) at registry init; the
+  row is hidden while a `fit` node is in the graph (the Fit node normalises `source.height`
+  away) and shows only for a custom graph without Fit; `#fileSource` with `#fileDrop`,
+  `#fileKindBadge`, `#filePath`, `#btnPickSource`) and
   `#rackSignalGroups`, which
   `buildRackControls()` fills with the registry groups in `RACK_LAYOUT` order:
   - **Shape**: `fit.margin` (`#pMargin`), `xform.rz` (`#pRot`), `xform.sx` (`#pScale`),
@@ -139,37 +174,34 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
     `xform.rx`, `xform.ry`, `xform.tz`, `xform.sz`, `xform.sh_xy/xz/yz`, `warp.kind/amount/axis`,
     `cam.mode/yaw/pitch/dist/fov/ortho_h` — enabled registry rows (generated ids `param-*`), all
     consumed by the backend-built Rack graph.
-  - **Motion**: `motion.preset` (`#motionPreset`) and `motion.amp` (`#pAnimAmt`), both enabled —
-    the preset bundle expands into tracks evaluated at the frame's beat by the backend graph.
-  - **Morph**: `morph.t` (`#morphT`, enabled; `set_param` stores it and logs `stored; not wired
-    to the renderer yet`, because the Rack graph has no morph node), the disabled Target
-    select (`#morphTarget`) and the closed `mode · sweep` disclosure (`#morphModeSweep`) with the
-    disabled `morph.mode` select (`#morphMode`) and Sweep range (`#morphSweep`).
+  - **Motion**: `motion.preset` (`#motionPreset`) and `motion.amp` (`#pAnimAmt`) — the preset
+    bundle expands into tracks evaluated at the frame's beat by the backend graph.
+    `motion.amp`, `motion.period_beats` and `motion.phase` render disabled (`syncMotionRows()`)
+    while the selected preset is `off` (the registry default — nothing drives them).
   - **Scan**: `scan.samples` (`#pSamples`), `scan.order` (`#pOrder`).
-  **SCREEN** (`#masterScreenName`, note `preview only · never in the audio`) holds
-  `#rackScreenGroups` — **Look**: `look.exposure` (`#pExposure`), `look.bloom` (`#pBloom`),
-  `look.halo` (`#pHalo`), `look.persistence` (`#pPersist`) — and the closed `▸ Advanced`
-  disclosure (`#rackAdvanced`). Advanced holds `#rackAdvancedSignal` (`motion.period_beats` →
-  `param-motion-period_beats`, `motion.phase` → `param-motion-phase`, `motion.loop` → `#pLoop`,
-  `scan.blank_samples` → `#pBlankN`, `scan.budget` → `#pAlloc` — all wired, `motion.*` through
-  the graph's motion tracks), the legacy **Warp** block (`#pWarp`, `#pWarpAmt`/`#vWarpAmt`,
-  `#warpAmountRow`, `#warpAxisRow`, `#warpAxis`) — thin aliases writing the registry
-  `warp.kind` / `warp.amount` / `warp.axis` ids and re-synced from the store after every
-  apply/write/reset (`syncLegacyWarp()`), since the backend graph owns the warp node:
-  `#pWarp` offers the four registry kinds (`bend`/`twist`/`taper`/`spherize`, no `none`),
-  `#pWarpAmt` takes its bounds from the `warp.amount` spec (−4..4) and stays enabled, and
-  `#warpAxisRow` hides for `spherize` —
-  the **Animation** select (`#pAnim`: Sway / Spin / Pulse / Off), now disabled with the title
-  that points at the Motion group, `#rackAdvancedScreen`
-  (`scan.blanking` → `#pBlank`, screen-class) and the screen block: `#lookTabs` (Scope │
-  Oracle), `#selProfile`, `#selRes`, `#selPlayFps` (+ `#vSelPlayFps`, range 1–60) and
-  `#btnTubeReset`. Those four are views over the registry params `look.kind`, `profile.kind`,
-  `render.raster`, `render.preview_fps` (`syncStaticControl()`); `#btnTubeReset` writes each
-  look param back to its spec default through `set_param`.
+  (There is no Morph group: the Rack graph has no morph node — morph is a Show cue
+  transition, not an instrument operator.)
+  The screen class is **not in the Rack column**: it is preview only, never in the audio, so
+  it lives in the `⚙` Settings dialog's **SCREEN** section (`#settingsScreenHeading`):
+  `#rackScreenGroups` (**Look**: `look.exposure` `#pExposure`, `look.bloom` `#pBloom`,
+  `look.halo` `#pHalo`, `look.persistence` `#pPersist`), `#rackAdvancedScreen`
+  (`scan.blanking` → `#pBlank`), and the screen block `#lookTabs` (Scope │ Oracle),
+  `#selProfile` and `#btnTubeReset` (`Reset Look defaults`). These are views over the
+  registry params `look.kind` and `profile.kind` (`syncStaticControl()`); `#btnTubeReset`
+  writes each look param back to its spec default through `set_param`. The Rack's closed
+  `▸ Advanced` disclosure (`#rackAdvanced`, summary hint `motion · scan · blanking`) now
+  holds only the signal class: `#rackAdvancedSignal` (`motion.period_beats` →
+  `param-motion-period_beats`, `motion.phase` → `param-motion-phase`, `motion.loop` →
+  `#pLoop`, `scan.blank_samples` → `#pBlankN`, `scan.budget` → `#pAlloc` — all wired,
+  `motion.*` through the graph's motion tracks). Preview raster and preview fps have no
+  Rack control — they live only in the `⚙` Settings dialog (`#settingsPreviewRes`,
+  `#settingsPreviewFps`); the legacy Warp block and the disabled Animation select were removed
+  (the registry `warp.kind` / `warp.amount` / `warp.axis` rows in `▸ 3D transform` are the
+  same parameters).
 - **Rack Reset** (`#rackReset`): calls `reset_params` (every registry id back to its spec
   default, the live transform to identity, the cached plan dropped), re-seeds `state.paramValues`,
-  the control rows (`applyParamValues`), the static screen/Warp controls (`syncStaticControl()`,
-  `syncLegacyWarp()`) and the tube/loop mirrors (`seedRenderState`), marks the
+  the control rows (`applyParamValues`), the static screen controls (`syncStaticControl()`)
+  and the tube/loop mirrors (`seedRenderState`), marks the
   Rack dirty and logs `rack reset to defaults`; disabled while a render or a reset is in flight.
 - **Centre**: one scope pane (`.pane.pane-scope` inside `#viewport.mode-scope`) — the bezel,
   `#scopeScreen`, the `#scopeImg` PNG path, the `#scopeCanvas` raw-RGB path, and the OSD spans
@@ -186,34 +218,27 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
 ### Surface B — Show (`.owb` timeline)
 
 - **Header** (`.wb-head`): the first-run hint `#wbHint` (`#contextLabel` carries the open `.owb`
-  name, ` •` while unsaved), the `Stage` button `#wbStage`, `Open .owb` (`#wbOpen`), `Save`
-  (`#wbSave` — writes bpm, loop, cue lengths and the trigger map into the `.owb`), `BPM`
-  (`#wbBpm`, clamped 20–300) and the `loop` switch (`#wbLoop`).
-- **Cue list** (`aside.wb-cues`): `#wbCueCount`, the disabled `+ cue` button `#wbAddCue` with
-  the visible `not wired yet` note `#wbAddCueNote`, the table `#wbCueTable` with columns
-  `# / Scene / Start / Len / Transition` and a per-row action cell. Clicking a row selects and
-  seeks to the cue's start beat; the selected row gets `.sel`; the `Len` cell is an editable
-  number input (`wb-cue-len`, commits on change/blur, rejects `<= 0` and reverts with a status
-  message, marks the document dirty) saved as `cueLengthBeats`. The scene cell carries no
-  morph marker. `✎` toggles the row's `◀ ▶ ×` controls (disabled, with the note
-  `#wbCueEditNote`).
+  name, ` •` while unsaved), the `Stage` button `#wbStage`, `BPM` (`#wbBpm`, clamped 20–300)
+  and the `loop` switch (`#wbLoop`). The top bar's `Open` / `Save` load and save the `.owb`
+  while Show is the active surface (`Save` writes bpm, loop, cue lengths and the trigger map).
+- **Cue list** (`aside.wb-cues`): `#wbCueCount` and the table `#wbCueTable` with five columns
+  `# / Scene / Start / Len / Transition`. Clicking a row selects and seeks to the cue's start
+  beat; the selected row gets `.sel`; the `Len` cell is an editable number input
+  (`wb-cue-len`, commits on change/blur, rejects `<= 0` and reverts with a status message,
+  marks the document dirty) saved as `cueLengthBeats`. The scene cell carries no morph marker.
+  There is no `+ cue` / reorder / delete control in the UI (`project_save` has no such command).
 - **Preview** (`.wb-stage`): the bezel `#wbScreen` with `#wbCanvas`, the `#wbEmpty` (`NO
   PROJECT`) empty state, the OSD `#wbOsdCue`, `#wbOsdRes`, `#wbOsdBeat`, `#wbOsdProfile`,
   `#wbOsdMs`, and one readout line `#wbBeatLine` (`beat 5.25 / 40.0 · cue 2 · transition 38%`).
-- **Scene panel** (`aside.wb-scene`): heading `SCENE <b id="wbSceneName">` with the signal/screen
-  legend, then `#wbSceneForm` built by `buildSceneControls()` from `SCENE_LAYOUT` using the same
-  registry row builder as the Rack (`wbParam-<slug>` ids):
-  - **Signal** (`.class-chip.signal`, note `changes audio if the show emits any`):
-    `fit.margin`, `xform.rz/sx/sy/tx/ty`, `motion.amp`, `morph.t`, `scan.samples`, `scan.order` —
-    rendered disabled (`cue-local signal overrides await an engine command`; `morph.t` names the
-    cue-local path). `motion.amp` displays the selected oscillation's value.
-  - **Look** (`.class-chip.screen`, note `preview only · never in the audio`):
-    `look.exposure`, `look.bloom`, `look.halo`, `look.persistence` — enabled; edits are per-cue
-    preview overrides sent as `project_render`'s `exposure`/`bloom`/`halo`/`persistence` fields
-    (`onSceneLookInput`), never `set_param`.
-  - `▸ Edit scene` (`#wbSceneEdit`, body `#wbSceneEditBody`): disabled Target
-    (`#wbSceneMorphTarget`), Mode (`#wbParam-morph-mode`), Sweep (`#wbSceneMorphSweep`) and Ease
-    (`#wbSceneEase`) rows.
+- **Scene panel** (`aside.wb-scene`): heading `SCENE <b id="wbSceneName">`, then `#wbSceneForm`
+  built by `buildSceneControls()` from `SCENE_LAYOUT` using the same registry row builder as
+  the Rack (`wbParam-<slug>` ids). Only the screen-class **Look** rows exist in the form
+  (`.class-chip.screen`, note `preview only · never in the audio`): `look.exposure`,
+  `look.bloom`, `look.halo`, `look.persistence` — edits are per-cue preview overrides sent as
+  `project_render`'s `exposure`/`bloom`/`halo`/`persistence` fields (`onSceneLookInput`) for
+  the cue the playhead is in, never `set_param`. Signal rows have no cue-local override
+  command yet and are not rendered, and the `▸ Edit scene` disclosure (morph target / mode /
+  sweep / ease) was removed for the same reason.
   - `▸ Triggers` (`#wbTriggers`): `#wbTrigTag`, the editable table `#wbTrigTable` with columns
     `On / Value / Action / Target`, actions `next`/`prev`/`goto`/`hold`/`resume`, `+ row`
     (`#wbAddTrigger`) and `Save map` (`#wbSaveTrig`). A row the table cannot represent (an `on`
@@ -270,25 +295,25 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
 `buildRackControls(registry)` builds the Rack groups from `param_registry()` (the `owb-params`
 table) and `get_params()` seeds the initial values; `buildParamRow(spec)` renders a slider +
 `output.val` for continuous params or a `<select>` for stepped params and wires edits to
-`set_param(id, value)`, following the clamped reply. `PARAM_DOM_ID` keeps the legacy control ids
-(`pMargin`, `pRot`, `pScale`, `pScaleY`, `pTx`, `pTy`, `pSamples`, `pOrder`, `pBlankN`, `pAlloc`,
-`pBlank`, `motionPreset`, `pAnimAmt`, `pLoop`, `morphT`, `morphMode`, `pExposure`, `pBloom`,
-`pHalo`, `pPersist`); other registry rows use `param-<id-with-dashes>` and `…-value`. The graph
+`set_param(id, value)` through `bindParamControl()`, following the clamped reply (one write in
+flight per parameter; the newest value waits behind it and intermediate values are dropped).
+`PARAM_DOM_ID` keeps the legacy control ids (`pMargin`, `pRot`, `pScale`, `pScaleY`, `pTx`,
+`pTy`, `pSamples`, `pOrder`, `pBlankN`, `pAlloc`, `pBlank`, `motionPreset`, `pAnimAmt`, `pLoop`,
+`pExposure`, `pBloom`, `pHalo`, `pPersist`); other registry rows use `param-<id-with-dashes>` and
+`…-value`. The graph
 those rows drive is no longer hand-built in JS: the backend's `rack_graph` command assembles it
 from the registry values on every request (`refreshRackGraph()` caches it by
 `[frame, paramValues, sampleBudget()]`, keeps the previous graph on error, and stands aside when a
-loaded/applied custom graph owns the graph). Rows with no working consumer render disabled with
-`row.dataset.notWired = 'true'`, a `title` naming the reason and a visible `.row-note`
-`not wired yet` — today only `RACK_ROW_DISABLED['morph.mode']` (and `buildSceneRow()` for the
-scene-state Target/Sweep rows, the drawer's Raw camera rows and the Show scene form).
-`SCENE_ROW_DISABLED`/`SCENE_SIGNAL_DISABLED` do the same for the Show scene form, whose ids are
-prefixed `wbParam-`.
+loaded/applied custom graph owns the graph). Every row the Rack builds is enabled (the disabled-
+row plumbing was removed with the dead controls): the Rack renders only the ids in
+`RACK_LAYOUT`, `RACK_3D_IDS` and `RACK_ADVANCED_IDS`; the Show scene form renders only its
+`SCENE_LAYOUT` Look rows with `wb`-prefixed ids (`wbParam-look-*`).
 
 ### Keyboard map
 
-The global `keydown` handler routes Esc → Settings dialog → overlay → Export menu → drawer → Stage
+The global `keydown` handler routes Esc → Render dialog → Settings dialog → overlay → drawer → Stage
 exit → blur, then `?`, then the Stage branch (which returns before Rack/Show), then the `1`/`2`
-surface switch, then the Show branch, then Rack. While the `?` overlay or the Settings dialog is
+surface switch, then the Show branch, then Rack. While the `?` overlay or a dialog is
 open the surface keys are swallowed. Typing in an `input`/`textarea`/`select` never triggers
 surface keys, and `Space` on a focused button/link activates that control instead of toggling
 the transport.
@@ -299,13 +324,14 @@ the transport.
 | `←` `→` | step frame ±1 | step beat ±1 | previous / next cue |
 | `Home` | frame 0 | beat 0 | beat 0 |
 | `1`–`9` | `1` Rack · `2` Show | `1` Rack · `2` Show | jump to cue |
-| `E` | Export menu | Export menu | — |
+| `E` | Export PNG | Export PNG | — |
+| `R` | Render… dialog | Render… dialog | — |
 | `F` | enter Stage | enter Stage | toggle OS fullscreen |
 | `G` | — | Go live / Stop | Go live / Stop |
 | `H` | — | — | toggle HUD |
 | `D` | developer drawer | developer drawer | developer drawer |
 | `?` | keyboard overlay | keyboard overlay | keyboard overlay |
-| `Esc` | close settings / overlay / menu / drawer; blur field | close settings / overlay / menu / drawer; exit Stage | close settings / overlay / menu / drawer; exit Stage |
+| `Esc` | close settings / overlay / drawer; blur field | close settings / overlay / drawer; exit Stage | close settings / overlay / drawer; exit Stage |
 
 ## Backend contract
 
@@ -329,7 +355,11 @@ the transport.
 | `project_render` | `ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset, exposure?, bloom?, halo?, persistence? }` → the `render_raw` payload layout (`[u32 LE meta_len][meta JSON][RGB8]`) whose meta adds `beat`/`totalBeats`/`bpm`/`cueIndex`/`cueOscillation`/`beatInCue`/`transitionKind`/`transitionProgress`/`transitionAmount`/`outgoingCue` |
 | `project_trigger` | `beat` + one document-shaped trigger row → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same button semantics a live session applies, exposed as a per-row **fire** button |
 | `live_start` / `live_stop` / `live_status` / `live_ports` / `live_devices` | live playback (#31, see below): start a `Session`-driven run on the cpal sink (or dry), stop it, poll its snapshot, list MIDI input ports and output devices |
-| `pick_file` / `pick_save_path` | native dialogs (`tauri-plugin-dialog`). `pick_file`: `kind: "graph"` → `.json`/`.owbproj`, `"project"` → `.owb`/`.owbproj`, `"source"` → the source extensions, unknown → unfiltered; the top-bar `Open` uses `graph` and routes a picked `.owb` to the Show loader. `pick_save_path` appends the requested extension when the picked path has none |
+| `render_capabilities` | `{ ffmpeg }` — whether an `ffmpeg` on `PATH` answers `-version`; the Render dialog checks it on open and offers audio-only when it is missing |
+| `render_start` | one `RenderJob` (serde tag `kind`, `deny_unknown_fields`): `project { path, wav?, video?, png?, beat, res, fps, look, music?, mixShape?, mixMusic? }` or `rack { request: RackRequest, frames, res, fps, look, profile, exposure, bloom, halo, persistence, wav?, video? }` → job id. One job at a time; `fps` is turned into the stream rate (`fps × samples per frame` — the document's budget, or the Rack `scan.samples`/`samples`) before the worker starts. The render itself is `owb_cli::api` (`render_project_file` runs `pipeline::render_with`; `render_rack` loops `rack_graph` + `FrameCtx::new(k, n, fs)` through one `ScopeSim`), on a dedicated thread with a cancel flag |
+| `render_status` | `{ id, running, cancelled, stage, done, total, elapsedMs, summary, error, outputs }` — `stage` is `idle`/`prepare`/`audio`/`video`/`frame`/`done`/`cancelled`/`failed`; `summary` is `{ frames, fps, seconds, res, profile, wav, video, png }` |
+| `render_cancel` | → `bool` (was a job running); the worker sees the flag at the next frame, removes the partial outputs and reports `cancelled` |
+| `pick_file` / `pick_save_path` | native dialogs (`tauri-plugin-dialog`). `pick_file`: `kind: "graph"` → `.json`/`.owbproj`, `"project"` → `.owb`/`.owbproj`, `"source"` → the source extensions, `"music"` → audio bed, unknown → unfiltered; the top-bar `Open` uses `graph` and routes a picked `.owb` to the Show loader. `pick_save_path` appends the requested extension when the picked path has none |
 
 Engine details:
 
@@ -408,7 +438,8 @@ Engine details:
   base + value, `Set`: value) through `targets::write`. `motion.preset = off` expands to no
   tracks (bit-identical static graph) and `custom` has no track set here — the Rack has no track
   editor. **No morph node:** the Rack is one oscillation, so `morph.*` ids are ignored by
-  `rack_graph` (`morph.t` / `morph.mode` would need a morph node this graph does not carry).
+  `rack_graph` (morph is a Show cue transition, not a Rack operator; `morph.t` / `morph.mode`
+  would need a morph node this graph does not carry).
   Only the request's own shape can fail (empty/whitespace text or path, empty `node_kind`,
   non-finite `height`, non-finite or non-positive `fs`/`bpm`).
 - **Per-frame animation** is applied with `Plan::set_params` on the transform node from the
@@ -483,34 +514,35 @@ paths, host lanes and CC bindings.
   bare address is a query, which the live listener (which cannot reply) drops.
 - **Rack.** `buildRackControls()` renders the SIGNAL block (Shape: `fit.margin`,
   `xform.rz/sx/sy/tx/ty` + the `▸ 3D transform` disclosure; Motion: `motion.preset`, `motion.amp`;
-  Morph: `morph.t` + Target / `mode · sweep`; Scan: `scan.samples`, `scan.order`) and the SCREEN
-  block (Look: `look.exposure`/`bloom`/`halo`/`persistence`) from that table — slider vs stepped
+  Scan: `scan.samples`, `scan.order`) from that table, and the screen block (Look:
+  `look.exposure`/`bloom`/`halo`/`persistence` plus `scan.blanking`) into the `⚙` Settings
+  dialog (`SCREEN_LAYOUT` → `#rackScreenGroups`) — slider vs stepped
   select, unit and value formatting, one `set_param` per edit with the UI following the clamped
   reply. `RACK_LAYOUT` fixes the visible groups/order; `RACK_3D_IDS` is the 3D disclosure (every
   row enabled: `xform.rx/ry/tz/sz`, `xform.sh_xy/xz/yz`, `warp.kind/amount/axis`,
   `cam.mode/yaw/pitch/dist/fov/ortho_h`); `RACK_ADVANCED_IDS` fills `▸ Advanced`
   (`motion.period_beats`, `motion.phase`, `motion.loop`, `scan.blank_samples`, `scan.budget`,
   `scan.blanking`). The edited values reach the renderer through `rack_graph` on the next request
-  (see "Backend contract"): `motion.*` are expanded to tracks at the frame's beat. Only
-  `RACK_ROW_DISABLED` (`morph.mode`, plus the scene-state Target/Sweep rows built by
-  `buildSceneRow()`) still renders disabled with a visible `not wired yet` note; `morph.t` clamps
-  and stores through `set_param` and logs "stored; not wired to the renderer yet" — the Rack graph
-  has no morph node. `owb-graph` module specs carry a class and map to the same ids through
+  (see "Backend contract"): `motion.*` are expanded to tracks at the frame's beat. The Rack has
+  no Morph group (`morph.*` ids are ignored by `rack_graph` — morph is a Show cue transition,
+  not an instrument operator), and `Source ▸ Height` (`#heightRow`) is hidden while a `fit`
+  node is in the graph. `owb-graph` module specs carry a class and map to the same ids through
   `owb_graph::modules::PARAM_REGISTRY_IDS`, pinned by a parity test that fails when a module param
   has no registry row, when the class differs, or when the numbers disagree (two documented
   exceptions: the signed `xform.sx/sy` range and the `morph.t` default, both addressed later).
   The Show scene form (`buildSceneControls()`) uses the same row builder with a `wb` prefix
-  (`wbParam-*`), with the signal rows disabled and the Look rows editing preview-only per-cue
-  overrides. The static Rack and Settings controls (`#lookTabs`, `#selProfile`, `#selRes`,
-  `#selPlayFps`, `#settingsPreviewRes`, `#settingsPreviewFps`, the legacy Warp block) are views
-  over the same table (`look.kind`, `profile.kind`, `render.raster`, `render.preview_fps`,
-  `warp.*`), kept in sync by `syncStaticControl()` / `syncLegacyWarp()` after every
+  (`wbParam-*`), rendering only the Look rows (preview-only per-cue overrides). The static Rack
+  and Settings controls (`#lookTabs`, `#selProfile`, `#settingsPreviewRes`,
+  `#settingsPreviewFps`) are views over the same table (`look.kind`, `profile.kind`,
+  `render.raster`, `render.preview_fps`), kept in sync by `syncStaticControl()` after every
   apply/write/reset; they hold no state of their own.
 
 ## Frontend behaviour and optimizations
 
 - **Request coalescing**: one render in flight; further edits set a pending flag and re-run once,
-  so dragging a slider cannot build a request queue.
+  so dragging a slider cannot build a request queue. Parameter writes (`bindParamControl`) keep
+  one `set_param` in flight per parameter: the newest value waits behind the in-flight one and
+  intermediate values are dropped.
 - **Backend-built Rack graph**: before every render (`renderNow`), every JSON preview and every
   save, `refreshRackGraph()` asks `rack_graph` for the graph built from the current request —
   the memo key is `rackGraphKey()` = `JSON.stringify(rackGraphRequest())` (source mode/text/file
@@ -534,7 +566,14 @@ paths, host lanes and CC bindings.
 - **Adaptive UI work**: during playback the telemetry DOM (the `D` drawer's timing/metric fields)
   updates every 4 frames, the debug canvas redraws every 2 frames and decimates to every second
   sample (dots hidden), while the scope and OSD update every frame; paused frames draw the exact
-  full 1 600-sample trace and all dots.
+  full 1 600-sample trace and all dots. `renderLogs()` rebuilds `#sessionLog` only while the
+  drawer and `#devSecSession` are open (the section's `toggle` redraws it on open), and
+  `updateJsonPreview()` only pretty-prints into `#projectJson` while the drawer and
+  `#devSecGraphJson` are open (boot, the section toggle and project-mode changes still force a
+  refresh). A paused `render` asks for the debug payload only while the drawer and
+  `#devSecDebug` are open (`debugTraceWanted()` in `makeRequest()`); opening the drawer
+  (`setDevDrawer()`) or the debug section requests one refresh render when the last response
+  has no debug payload. Playback's `render_raw` preview is unchanged.
 - **Fast debug canvas**: 12 speed buckets stroked as `Path2D`s, a cached offscreen graticule
   canvas, no per-segment `shadowBlur`, one aggregate halo pass paused-only, and a `Float32Array`
   speed buffer. (Per-segment `shadowBlur` was the original playback bottleneck; sequentially the
@@ -567,9 +606,9 @@ paths, host lanes and CC bindings.
   `applyResponse()` through `presentStagePixels()` / `presentStagePng()` to `#stageCanvas`;
   `#stageFps` is computed from frame-arrival timestamps over a 1 s window, and `Esc` restores the
   recorded surface.
-- **Shell overlays**: the shared Esc chain closes Settings dialog → `?` → Export menu → `D`
-  drawer → Stage → blurred field; `F` enters Stage from either surface; the drawer's debug/graph
-  sections re-measure or refresh on open.
+- **Shell overlays**: the shared Esc chain closes Settings dialog → `?` → `D`
+  drawer → Stage → blurred field; `F` enters Stage from either surface; the drawer's debug, graph
+  and session sections re-measure or refresh on open.
 
 ## Profiling (2026-12-25)
 
@@ -740,7 +779,7 @@ DAW's MIDI clock 120 → 130 bpm (needs a MIDI port), Linux/ALSA audible playbac
 - **UI surfaces (07–25 Dec 2026, static checks only — no browser in the build environment):**
   `node --check app/web/app.js` exit 0; scripted selector audit resolves every `$('#…')` /
   `setText('#…')` id in `app.js` against `index.html` (0 missing after the dead-id cleanup); 0
-  duplicate ids (214 static id attributes); every id `perf/gui_profile.py` reads exists. Rendering,
+  duplicate ids (194 static id attributes); every id `perf/gui_profile.py` reads exists. Rendering,
   layout at 1440×880 / 1120×720, runtime key routing, the stage fullscreen API and the `D` drawer
   scroll are verified on a real desktop, not by static checks.
 
@@ -756,9 +795,9 @@ needs a real WebView (no browser in the static environment).
 | #31/#107–#110 live behaviour preserved on new ids | real WebView | `#wbLiveStart`, `#wbLiveStop`, `#wbLiveState`, `#wbLiveRead`, `#wbDry`, `#wbClock`, `#wbMidiPort`, `#wbOscPort`, `#wbQuantise`, `#wbDevice`, `#wbPlay`, `#wbRewind`, `#wbBeat`, `#wbBpm`, `#wbLoop` exist and `liveControlsDisabled()` is unchanged; behaviour in WebKit not exercised by the static checks. |
 | keys `Esc F G H Space ←/→ 1..9 1/2 D ?` | real WebView | Key branches present in the `keydown` handler (Stage branch before Show/Rack) and the `?` overlay's `Key │ Rack │ Show │ Stage` table matches; routing needs the real window. |
 | nothing developer-only visible with the drawer closed | ok | Static DOM check: `#devDrawer` carries `hidden`, `[hidden]{display:none!important}` in `styles.css`, all developer-only ids (68, including `#devDrawer`) sit inside `#devDrawer`. |
-| dead ids removed + `docs/gui.md` rewritten | ok | The four dead ids removed by the cleanup are absent from `index.html`, `app.js` and `styles.css`; this design section describes the three-surface UI. |
+| dead ids removed + `docs/gui.md` rewritten | ok | The dead/unwired controls removed by the cleanup (see CHANGELOG) are absent from `index.html`, `app.js` and `styles.css`; this design section describes the cleaned-up three-surface UI. |
 | `node --check app/web/app.js` | ok | Exit 0, no output. |
-| Selector audit: 0 missing, 0 duplicate ids | ok | Every JS `$('#…')` / `$$('#…')` / `setText('#…')` id selector resolves (static or runtime-created), 0 missing; `getElementById` count 0; `index.html` 214 static ids, 0 duplicates, tags balanced. |
+| Selector audit: 0 missing, 0 duplicate ids | ok | Every JS `$('#…')` / `$$('#…')` / `setText('#…')` id selector resolves (static or runtime-created), 0 missing; `getElementById` count 0; `index.html` 194 static ids, 0 duplicates, tags balanced. |
 
 **Follow-up (Rack wiring).** The Rack graph and settings follow-up landed after the UI pass: the
 graph is now built by the backend per request (`owb_project::rack::rack_graph`, the `rack_graph`
@@ -766,11 +805,13 @@ command) from the registry values — `source → reflect → fit → xform (12-
 warp → project (camera) → scan`, with `motion.preset` tracks evaluated at the frame's beat and no
 morph node — so the `▸ 3D transform` disclosure (`RACK_3D_IDS`: `xform.rx/ry/tz/sz`, `xform.sh_*`,
 `warp.kind/amount/axis`, `cam.mode/yaw/pitch/dist/fov/ortho_h`) and `motion.preset`/`motion.amp`
-are enabled rather than `not wired yet`; only the Morph Target / `mode · sweep` rows
-(`morph.mode`, `morphTarget`, `morphSweep`) and the Show scene signal/Edit-scene rows still render
-disabled. The same follow-up added the `⚙` Settings dialog (`#btnSettings` → `#settingsDialog`,
+are live. The same follow-up added the `⚙` Settings dialog (`#btnSettings` → `#settingsDialog`,
 audio output device + preview raster/fps persisted in `settings.json`) and the Rack `Reset` button
-(`#rackReset` → `reset_params`). The table above records the UI state as it was signed off.
+(`#rackReset` → `reset_params`). The UI cleanup that followed removed the dead/unwired controls
+(see CHANGELOG): the Rack Morph group (morph is a Show cue transition), the Show scene signal
+rows and `▸ Edit scene`, the Show header `Open .owb` / `Save` buttons, the Export menu's
+WAV/MP4 items, the Rack `selRes` / `selPlayFps` copies (Settings is the only control) and the
+drawer's Raw camera section. The table above records the UI state as it was signed off.
 
 ## Known limits / next steps
 
@@ -778,10 +819,9 @@ audio output device + preview raster/fps persisted in `settings.json`) and the R
   (`owb_project::rack::rack_graph`: `source → reflect → fit → xform → warp → project →
   scan`, `motion.preset` tracks evaluated at the frame's beat, no morph node); custom graphs are
   edited as JSON. Its rows come from the registry (see "Parameters") and the 3D transform /
-  camera rows and `motion.*` are live; the scene-state morph Target / `mode · sweep` rows
-  (`morph.mode`, `morphTarget`, `morphSweep`) still render disabled with `not wired yet`, and
-  `morph.t` stores through `set_param` and reports not wired to the renderer (the Rack graph has
-  no morph node). A future node canvas could expose arbitrary DAG wiring.
+  camera rows and `motion.*` are live. There is no Morph group: morph is a Show cue transition,
+  not an instrument operator, and `rack_graph` ignores `morph.*` ids. A future node canvas could
+  expose arbitrary DAG wiring.
 - **Live playback is wired; verified on Windows for WASAPI output and the OSC verbs
   (2026-12-26, `docs/windows.md` §11).** The Show *preview* transport still runs on the frontend's
   beat clock when you are not live; **Go live** hands the beat to `owb_project::Session` on an
@@ -802,11 +842,11 @@ audio output device + preview raster/fps persisted in `settings.json`) and the R
   Stop in Show and Stage; the Show transport keeps its `#wbLiveStart`/`#wbLiveStop` buttons.
 - The Show surface is the *timeline* view only: cue lengths/bpm/loop and the trigger map are
   editable and saved (rows the table cannot represent are kept verbatim as read-only
-  pass-through rows), the Look rows edit preview-only per-cue overrides, while the cue's signal
-  rows, `▸ Edit scene` (target/mode/sweep/ease), `+ cue` and reorder/delete are disabled with
-  `not wired yet` (the `.owb` cue commands are follow-ups). The scene form's signal values read
-  the registry defaults/oscillation `motionAmp`; the cue's oscillation (graph, tube look, motion)
-  is read-only there.
+  pass-through rows), and the Look rows edit preview-only per-cue overrides. There is no control
+  in the UI for adding, reordering or deleting cues, for Show scene signal overrides, or for
+  `▸ Edit scene` (morph target/mode/sweep/ease) — the `.owb` cue/override engine commands are
+  follow-ups, so those controls were removed rather than shown disabled. The cue's oscillation
+  (graph, tube look, motion) is read-only in the drawer's Show facts.
 - The Show/Stage preview always plays the photoreal CRT composite; the grayscale oracle raster
   stays an editor-only look (no `look` switch on `project_render`).
 - Preview and pause call the uncached `CrtLook::render`, so the per-look tables are rebuilt

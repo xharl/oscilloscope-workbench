@@ -43,6 +43,10 @@ owb-control = { path = "../../crates/owb-control" }
 # Parameter registry: the GUI's parameter table, ranges and defaults come from
 # `owb-params` — one source of truth shared with the graph, host and show surfaces.
 owb-params = { path = "../../crates/owb-params" }
+# The full-definition render behind the Render dialog: the same pipeline `owb project
+# render` drives (engine, looks, WAV writer, CRT simulator, ffmpeg pipe) and the Rack's
+# own per-frame graph loop, behind a progress hook that can stop.
+owb-cli = { path = "../../crates/owb-cli" }
 
 [dev-dependencies]
 # The GUI live-music test writes a 24-bit stereo bed WAV.
