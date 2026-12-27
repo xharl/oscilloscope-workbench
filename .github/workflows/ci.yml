@@ -1,16 +1,28 @@
 name: ci
 
+# Gate policy: what a per-commit run is allowed to require.
+#
+#   per commit (push to main / pull_request): formatting, unit tests, and the debug-profile
+#   acceptance gates. No release build of either binary.
+#   workflow_dispatch only: the GUI release link (`cargo build --release` in app/src-tauri) on
+#   both Linux and Windows.
+#   tag `v*` (release.yml): the full release build that actually ships.
+#
+# The release link of the GUI is the long pole (cold: ~11 min on the windows runner, ~10 min on
+# ubuntu-22.04) and it gates nothing a commit can break that the debug harness does not already
+# see: `cargo test` in app/src-tauri compiles the whole app crate (tauri `generate_context!`
+# included, which is what caught the non-RGBA icon in #102), so a per-commit regression still
+# fails. Keep it dispatch-gated; move it back into the per-commit gate only with a measurement.
+#
 # Speed notes (2026-12-25):
 # - one run per ref: a new push cancels the superseded in-flight run (concurrency);
 # - docs-only pushes run no CI at all (paths-ignore);
-# - both cargo workspaces are cached (Swatinem/rust-cache), including app/src-tauri whose
-#   cold release build was the 7-11 min long pole of the windows job;
+# - both cargo workspaces are cached (Swatinem/rust-cache), including app/src-tauri;
 # - the gates run on the debug profile: selftest 0.04 s, crt_profile --quick ~5 s, CLI smoke
 #   ~2 s. The release profile (codegen-units = 1, thin LTO) only made those builds ~45 s
-#   slower per job and checks nothing extra; the only release builds left are the GUI exes
-#   (windows and app-linux, both cached);
-# - `app-linux` (#102) is the third job: the app is its own excluded workspace, so it must
-#   be built once per OS it ships on. ubuntu-22.04 + the release.yml apt list, as proven there.
+#   slower per job and checks nothing extra;
+# - `app-linux` (#102) is the third job: the app is its own excluded workspace, so its lib tests
+#   must run once per OS it ships on. ubuntu-22.04 + the release.yml apt list, as proven there.
 on:
   push:
     branches: [main]
@@ -152,14 +164,21 @@ jobs:
             . -> target
             app/src-tauri -> target
       # Tests first, mirroring the windows job: a red parity/engine test fails the job before
-      # the expensive release link. `--no-fail-fast` reports every failing test in one run.
+      # any release link, and this is the step that actually guards a commit. `--no-fail-fast`
+      # reports every failing test in one run.
       - name: GUI lib tests (app/src-tauri)
         run: |
           cd app/src-tauri
           cargo test --no-fail-fast
       # `bundle.active` is false in app/src-tauri/tauri.conf.json, so this links the owb-gui
       # binary only — no installer, no bundling tooling.
-      - name: GUI release build (owb-gui, no bundle)
+      #
+      # 2026-12-27 (Xavier): same rule as the windows job — a per-commit run does not link the
+      # release binary. release.yml builds and packages it on a tag; this step is the manual
+      # "does the Linux GUI still link?" check before cutting one (webkit2gtk/libsoup symbols
+      # that Windows cannot see).
+      - name: GUI release build (owb-gui, no bundle) — dispatch only
+        if: github.event_name == 'workflow_dispatch'
         run: |
           cd app/src-tauri
           cargo build --release
