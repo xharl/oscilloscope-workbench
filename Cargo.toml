@@ -14,6 +14,7 @@ members = [
     "crates/owb-plug",
     "crates/owb-instrument",
     "crates/owb-show-plug",
+    "crates/owb-mix-plug",
     "crates/owb-react",
     "crates/owb-project",
     "crates/owb-cli",

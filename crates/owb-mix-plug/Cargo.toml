@@ -1,0 +1,27 @@
+[package]
+name = "owb-mix-plug"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLAP mixer: the shape timeline summed with a stereo music input (the OWB mixer)"
+publish = false
+
+[lib]
+# cdylib for the host (`libowb_mix_plug.so`), rlib so the unit tests link normally.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The same pinned commit `owb-plug` / `owb-instrument` / `owb-show-plug` build against.
+nih_plug = { git = "https://github.com/xharl/nih-plug.git", rev = "41d4866f06a6608d9db44a3c27cd6bfd63e808a9", default-features = false }
+owb-core = { workspace = true }
+# the mixer gains + ramp (`MixGains`, `RampedGains`)
+owb-dsp = { workspace = true }
+# the embedded `.owb` document -> `ProjectEngine` frames
+owb-project = { workspace = true }
+# the frame ring between the producer thread and the audio callback
+rtrb = "0.4.1"
+
+[dev-dependencies]
+owb-graph = { workspace = true }

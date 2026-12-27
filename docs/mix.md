@@ -1,0 +1,95 @@
+# `owb-mix-plug` — shape × music mixer (CLAP effect)
+
+The live mixer: the `.owb` shape timeline is **summed** with one stereo input — the music
+signal — and the sum is the plugin's output. One stereo input, one stereo output, four
+gain parameters, no MIDI:
+
+```text
+out_x = shape_x · mix.shape_x + in_l · mix.music_l
+out_y = shape_y · mix.shape_y + in_r · mix.music_r
+```
+
+Per channel, sample for sample, through `owb_dsp::mix::mix_into` — the same arithmetic
+`owb project render --music` runs offline. Frame `k` covers `n` samples of the host stream
+(beat `k·bpf .. (k+1)·bpf`, `bpf = n / fs · bpm / 60`) and is rendered at its centre
+`(k + 0.5)·bpf`; the music slice for frame `k` is `k·n .. k·n+n` of the input — the very
+rule the offline render uses for the bed, so a live run at a host beat and a render of the
+same project at the same beat agree sample for sample.
+
+| | |
+|---|---|
+| CLAP id | `com.owb.owb-mix` |
+| I/O | 2 in (music) → 2 out (the mix); stereo effect, no MIDI |
+| params | `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r` — ±8, defaults 1,1 |
+| state | the `.owb` text under the `"owb"` field (save/restore with the DAW project) |
+| bootstrap | `OWB_MIX_OWB=<path.owb>` environment variable (read on activation) |
+| gain ramp | 5 ms per sample (`RampedGains`), so automation steps never click |
+
+## Install and load in a DAW (Linux)
+
+```sh
+cargo build --release -p owb-mix-plug
+cp target/release/libowb_mix_plug.so ~/.clap/owb-mix.clap
+```
+
+Rescan plugins in the host. Insert **OWB Mix** as an effect on the music track (or on a bus
+the music and a kick-only send reach), with the DAW transport playing — the host transport
+is the timeline clock: beat = `pos_beats`, tempo = `tempo`.
+
+To hand the plugin a show without a saved state, launch the DAW from a shell with the file
+named:
+
+```sh
+OWB_MIX_OWB=/path/to/show.owb reaper
+```
+
+(or any host). The variable is re-read on every activation, so editing the file and
+toggling the plugin reloads it. The loaded document is part of the plugin state from then
+on: saving the DAW project saves the show too. A malformed document is refused with the
+parser's message and the previous show stays loaded.
+
+## Signal flow (every step is allocation-free on the audio path)
+
+```text
+.owb text ──▶ doc::Timeline (parse_project + ProjectEngine)
+                  │ producer thread: frame_at((k + 0.5)·bpf) for the frames the host
+                  │                  will need next (lookahead 3 frames, 2 ms passes)
+                  ▼ frame ring (rtrb SPSC, 16 entries of (k, Frame))
+   host transport ─▶ Shared atomics ─▶ audio callback (rt::MixRt): frame cursor + mix
+   music in ─────────────────────────▶ sum ─▶ out (the scope pair) ─▶ post-mix tap ring
+```
+
+- **Audio callback** (`rt::MixRt::process`): re-snaps the (frame k, sample pos) cursor to
+  the host beat at each block start — a DAW seek, a tempo change or a stop all show up as a
+  different frame index — then walks `pos += 1`, wrapping to the next ring entry at the
+  frame's end. On starvation it repeats the last valid frame and bumps the underrun counter
+  (architecture §6). No locks, no rendering, no allocation.
+- **Producer** (`producer::Producer`): renders ring entries ahead of the beat from the
+  compiled timeline, nudged by the audio side's `want` index; a seek bumps `epoch` and
+  re-lines it up. It holds the document lock the host-side state load also takes; the
+  audio callback never touches it.
+- **Transport stopped**: the cursor holds on the frame of the stop position and the frame
+  loops (a held picture) while the music input keeps being mixed. Scrubbing the playhead
+  while stopped jumps to the frame under the playhead.
+- **Gains**: host parameters read once per block, ramped per sample (5 ms at the host
+  rate). Automate them straight from the DAW — no CC needed.
+- **Post-mix tap**: every output sample is copied into a lock-free ring
+  (`OwbMixPlug::drain_tap`): what a preview draws is the signal after the mix — the sum,
+  not the shape alone. (No embedded editor window, D7/D9; `owb project render --music
+  --out frame.png` is the same post-mix picture offline.)
+
+## Headroom
+
+Nothing limits the sum: shape XY spans most of ±1 and the music can too. The output is
+unclamped f32 (the WAV writer clips at ±1); leave headroom with the gains (e.g. shape 0.7,
+music 0.7) or use the DAW's gain staging / limiter after the plugin.
+
+## Tests
+
+`cargo test -p owb-mix-plug` — host-free (no DAW, no audio device): the block cursor and
+frame map (beat-0 play, frame roll, seek jump, starvation repeat, stopped hold, no-document
+music pass-through, non-finite input, gain ramp, post-mix tap), the producer (lookahead,
+seeks, idle when stopped), document + state round-trip with a refused malformed document,
+the layout/params/pin, and `live_output_matches_the_offline_rule_sample_for_sample` — the
+whole live path driven over three frames of the fixture against the offline `frame k ↔
+(k+0.5)·bpf, bed k·n..k·n+n` rule.

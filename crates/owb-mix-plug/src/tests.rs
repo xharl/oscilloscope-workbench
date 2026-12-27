@@ -1,0 +1,545 @@
+//! Host-free tests for the mix plugin: the timeline map is driven with synthetic
+//! transports and pre-filled rings, the producer is pumped by hand, the state is round
+//! tripped, and the post-mix tap is read back. No DAW and no audio device needed.
+
+use super::*;
+use owb_core::frame::Frame;
+use owb_dsp::mix::MixGains;
+use owb_graph::{Graph, Node};
+use owb_project::{to_project_json, Cue, Oscillation, Project, Transition};
+
+/// Samples per frame of the fixture (one scan of `N` samples at `FS`).
+const N: u32 = 2400;
+/// The fixture's stream rate: one frame is 2400/48000 = 0.05 s.
+const FS: f64 = 48_000.0;
+/// The fixture's tempo: 120 bpm → one frame covers exactly 0.1 beat.
+const BPM: f64 = 120.0;
+/// Beats per frame in the fixture.
+const BPF: f64 = 0.1;
+
+fn graph(text: &str, n: f64) -> Graph {
+    let mut g = Graph::new();
+    let src = g.add_node(Node::new("src", "text").with_text(text));
+    let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+    let scan = g.add_node(Node::new("scan", "scan").with_params(vec![n]));
+    g.connect((src, 0), (fit, 0));
+    g.connect((fit, 0), (scan, 0));
+    g
+}
+
+/// A one-cue `.owb` scanning `N` samples per frame at `BPM`.
+fn mini_owb() -> String {
+    let mut p = Project::new("mix-fixture");
+    p.bpm = BPM;
+    p.oscillations = vec![Oscillation::new("a", graph("A", f64::from(N)))];
+    p.cues = vec![Cue {
+        oscillation: "a".into(),
+        scene: None,
+        length_beats: 4.0,
+        transition: Transition::cut(),
+    }];
+    to_project_json(&p).expect("the fixture serialises")
+}
+
+/// A frame whose samples encode `(k, i)`: `x_i = k + i·0.001`, `y_i = -(k + i·0.001)`.
+fn test_frame(k: u64) -> Frame {
+    let n = N as usize;
+    let mut xy = vec![0.0f32; 2 * n];
+    for i in 0..n {
+        let v = k as f32 + i as f32 * 0.001;
+        xy[2 * i] = v;
+        xy[2 * i + 1] = -v;
+    }
+    Frame {
+        index: k,
+        n: N,
+        xy,
+        z: None,
+        generation: 0,
+    }
+}
+
+fn tex_frame(frame: &Frame, i: usize) -> (f32, f32) {
+    (frame.xy[2 * i], frame.xy[2 * i + 1])
+}
+
+fn shared_with_layout() -> Shared {
+    let shared = Shared::new();
+    shared.set_n(N);
+    shared.set_fs(FS);
+    shared
+}
+
+fn view(playing: bool, pos_beats: f64) -> BlockView {
+    BlockView {
+        playing,
+        bpm: BPM,
+        pos_beats,
+        fs: FS,
+    }
+}
+
+/// Process `len` samples of two channels through `rt`.
+fn run(
+    rt: &mut MixRt,
+    shared: &Shared,
+    v: BlockView,
+    input_l: f32,
+    input_r: f32,
+    len: usize,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut l = vec![input_l; len];
+    let mut r = vec![input_r; len];
+    rt.process(&mut [&mut l[..], &mut r[..]], &v, shared);
+    (l, r)
+}
+
+// ---- the block cursor and the frame map ------------------------------------------------
+
+#[test]
+fn a_block_at_beat_zero_plays_frame_zero_sample_for_sample() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    for k in 0..4 {
+        prod.push((k, test_frame(k))).unwrap();
+    }
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.0, 0.0]));
+
+    let (l, r) = run(&mut rt, &shared, view(true, 0.0), 0.0, 0.0, 16);
+    let f0 = test_frame(0);
+    for i in 0..16 {
+        let (sx, sy) = tex_frame(&f0, i);
+        assert_eq!(l[i], sx, "left sample {i}");
+        assert_eq!(r[i], sy, "right sample {i}");
+    }
+    assert_eq!(shared.want(), 1, "the audio side asks for frame 1 next");
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+    assert_eq!(rt.jumps, 1, "the first block jumps onto frame 0");
+}
+
+#[test]
+fn the_music_input_is_summed_with_per_channel_gains() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    prod.push((0, test_frame(0))).unwrap();
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([0.5, 0.25], [0.5, 0.25]));
+
+    let (l, r) = run(&mut rt, &shared, view(true, 0.0), 1.0, -1.0, 16);
+    let f0 = test_frame(0);
+    for i in 0..16 {
+        let (sx, sy) = tex_frame(&f0, i);
+        assert!((l[i] - (sx * 0.5 + 0.5)).abs() < 1e-6, "X at {i}: {}", l[i]);
+        assert!(
+            (r[i] - (sy * 0.25 - 0.25)).abs() < 1e-6,
+            "Y at {i}: {}",
+            r[i]
+        );
+    }
+}
+
+#[test]
+fn a_block_crossing_the_frame_end_rolls_onto_the_next_frame() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    prod.push((0, test_frame(0))).unwrap();
+    prod.push((1, test_frame(1))).unwrap();
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.0, 0.0]));
+
+    // 8 samples before the end of frame 0: N-8 = 2392 → beat 2392/2400 · 0.1.
+    let beat = 2392.0 / N as f64 * BPF;
+    let (l, r) = run(&mut rt, &shared, view(true, beat), 0.0, 0.0, 16);
+    let f0 = test_frame(0);
+    let f1 = test_frame(1);
+    for i in 0..8 {
+        assert_eq!((l[i], r[i]), tex_frame(&f0, 2392 + i), "tail of frame 0");
+    }
+    for i in 0..8 {
+        assert_eq!((l[8 + i], r[8 + i]), tex_frame(&f1, i), "head of frame 1");
+    }
+    assert_eq!(shared.want(), 2, "after frame 1 is taken, want is 2");
+}
+
+#[test]
+fn a_jump_lands_on_the_frame_and_sample_the_host_beat_asks_for() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    for k in 0..4 {
+        prod.push((k, test_frame(k))).unwrap();
+    }
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.0, 0.0]));
+
+    // Beat 0.25 = frame 2, half way in (pos0 = 1200).
+    let (l, r) = run(&mut rt, &shared, view(true, 0.25), 0.0, 0.0, 4);
+    let f2 = test_frame(2);
+    for i in 0..4 {
+        assert_eq!((l[i], r[i]), tex_frame(&f2, 1200 + i), "sample {i}");
+    }
+    assert_eq!(shared.want(), 3, "asking for frame 3 next");
+    assert_eq!(rt.jumps, 1);
+}
+
+#[test]
+fn a_starved_frame_repeats_the_last_valid_frame_and_counts_the_underrun() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    // Only frame 0 is in the ring: rolling past its end starves on frame 1.
+    prod.push((0, test_frame(0))).unwrap();
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.0, 0.0]));
+
+    let beat = 2396.0 / N as f64 * BPF;
+    let (l, r) = run(&mut rt, &shared, view(true, beat), 0.0, 0.0, 8);
+    let f0 = test_frame(0);
+    for i in 0..4 {
+        assert_eq!((l[i], r[i]), tex_frame(&f0, 2396 + i), "tail of frame 0");
+    }
+    for i in 0..4 {
+        // Starvation: the last valid frame repeats from its start.
+        assert_eq!((l[4 + i], r[4 + i]), tex_frame(&f0, i), "repeat of frame 0");
+    }
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 1);
+    assert_eq!(shared.want(), 1, "the same frame is asked for again");
+}
+
+#[test]
+fn with_no_document_the_music_passes_at_its_gain() {
+    let (_prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    let shared = Shared::new(); // n = 0: no document
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.25, 0.5]));
+
+    let (l, r) = run(&mut rt, &shared, view(true, 0.0), 0.8, -0.4, 8);
+    for i in 0..8 {
+        assert!((l[i] - 0.2).abs() < 1e-6, "music only on X: {}", l[i]);
+        assert!((r[i] - -0.2).abs() < 1e-6, "music only on Y: {}", r[i]);
+    }
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn non_finite_input_reads_as_zero() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    prod.push((0, test_frame(0))).unwrap();
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [1.0, 1.0]));
+
+    let mut l = vec![f32::NAN, 0.5];
+    let mut r = vec![f32::NAN, f32::INFINITY];
+    rt.process(&mut [&mut l[..], &mut r[..]], &view(true, 0.0), &shared);
+    let f0 = test_frame(0);
+    assert_eq!(l[0], tex_frame(&f0, 0).0, "NaN music left reads as 0");
+    assert_eq!(r[0], tex_frame(&f0, 0).1, "NaN music right reads as 0");
+    assert_eq!(l[1], tex_frame(&f0, 1).0 + 0.5);
+    assert!(r[1].is_finite(), "Inf music right reads as 0");
+}
+
+#[test]
+fn a_gain_change_ramps_per_sample() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    prod.push((0, test_frame(0))).unwrap();
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_ramp_len(4);
+    rt.set_gains(MixGains::new([0.0, 0.0], [0.0, 0.0]));
+
+    let (l, _r) = run(&mut rt, &shared, view(true, 0.0), 0.0, 0.0, 5);
+    let f0 = test_frame(0);
+    // From the default sum (shape 1) to 0 over 4 samples: 0.75, 0.5, 0.25, 0, 0.
+    let want = [0.75f32, 0.5, 0.25, 0.0, 0.0];
+    for i in 0..5 {
+        let sx = tex_frame(&f0, i).0;
+        assert!(
+            (l[i] - sx * want[i]).abs() < 1e-6,
+            "sample {i}: {} != {}",
+            l[i],
+            sx * want[i]
+        );
+    }
+}
+
+#[test]
+fn the_tap_carries_the_post_mix_output() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    prod.push((0, test_frame(0))).unwrap();
+    let (tap_prod, mut tap_cons) = rtrb::RingBuffer::<f32>::new(1024);
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, Some(tap_prod));
+    rt.set_gains(MixGains::new([1.0, 1.0], [0.5, 0.5]));
+
+    let (l, r) = run(&mut rt, &shared, view(true, 0.0), 0.25, -0.25, 8);
+    let f0 = test_frame(0);
+    for i in 0..8 {
+        let tap_l = tap_cons.pop().expect("a tapped left sample");
+        let tap_r = tap_cons.pop().expect("a tapped right sample");
+        assert_eq!(tap_l, l[i], "the tap is the output, sample {i} left");
+        assert_eq!(tap_r, r[i], "the tap is the output, sample {i} right");
+        assert_eq!(
+            l[i],
+            tex_frame(&f0, i).0 + 0.125,
+            "post-mix: shape + music·g"
+        );
+    }
+}
+
+#[test]
+fn stopped_transport_freezes_the_cursor_but_still_mixes() {
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    for k in 0..4 {
+        prod.push((k, test_frame(k))).unwrap();
+    }
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([1.0, 1.0], [1.0, 1.0]));
+
+    // Stopped at beat 0.15 → frame 1, sample 1200; playing = false.
+    let (l1, _) = run(&mut rt, &shared, view(false, 0.15), 0.0, 0.0, 4);
+    let (l2, _) = run(&mut rt, &shared, view(false, 0.15), 0.0, 0.0, 4);
+    let f1 = test_frame(1);
+    for i in 0..4 {
+        assert_eq!(l1[i], tex_frame(&f1, 1200 + i).0, "held sample {i}");
+        // The frame loops while the transport is stopped: the picture holds, the music runs.
+        assert_eq!(
+            l2[i],
+            tex_frame(&f1, 1204 + i).0,
+            "held sample {i} of block 2"
+        );
+    }
+}
+
+// ---- offline parity: the live path == the `owb project render --music` rule ------------
+
+#[test]
+fn live_output_matches_the_offline_rule_sample_for_sample() {
+    // The offline render evaluates frame k at beat (k + 0.5) · bpf and takes bed samples
+    // k·n .. k·n+n. Drive MixRt over three full frames of the host stream with frames
+    // rendered at that rule and a music bed aligned at sample 0, and compare every
+    // output sample with shape·gs + music·gm.
+    let mut timeline = build_timeline(&mini_owb()).expect("the fixture compiles");
+    let bpf = (N as f64 / FS) * (BPM / 60.0);
+    assert!(
+        (bpf - BPF).abs() < 1e-12,
+        "the fixture covers exactly 0.1 beat per frame"
+    );
+    // Four frames are rendered: three are compared, the fourth is what the cursor rolls
+    // onto at the very last sample (so the run ends without a starvation count).
+    let frames: Vec<Frame> = (0..4)
+        .map(|k| {
+            timeline
+                .engine
+                .frame_at((k as f64 + 0.5) * bpf)
+                .expect("frame renders")
+        })
+        .collect();
+
+    // The music bed: 0.3·sin per channel, stereo-linked (the same on both channels here).
+    let total = 3 * N as usize;
+    let bed: Vec<f32> = (0..total).map(|i| 0.3 * (i as f32 * 0.017).sin()).collect();
+
+    let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    for (k, frame) in frames.iter().enumerate() {
+        prod.push((k as u64, frames_clone(frame))).unwrap();
+    }
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    let gains = MixGains::new([0.7, 0.7], [0.5, 0.5]);
+    rt.set_gains(gains);
+
+    const BLOCK: usize = 128;
+    let mut offset = 0usize;
+    while offset < total {
+        let len = BLOCK.min(total - offset);
+        let mut l: Vec<f32> = bed[offset..offset + len].to_vec();
+        let mut r: Vec<f32> = bed[offset..offset + len].to_vec();
+        // Beat at the block's first sample (the host's pos_beats).
+        let beat = offset as f64 / FS * (BPM / 60.0);
+        rt.process(&mut [&mut l[..], &mut r[..]], &view(true, beat), &shared);
+        for i in 0..len {
+            let s = offset + i;
+            let k = s / N as usize;
+            let j = s % N as usize;
+            let want_l = frames[k].xy[2 * j] * 0.7 + bed[s] * 0.5;
+            let want_r = frames[k].xy[2 * j + 1] * 0.7 + bed[s] * 0.5;
+            assert!(
+                (l[i] - want_l).abs() < 1e-5,
+                "X at sample {s} (frame {k}, sample {j}): {} != {want_l}",
+                l[i]
+            );
+            assert!(
+                (r[i] - want_r).abs() < 1e-5,
+                "Y at sample {s}: {} != {want_r}",
+                r[i]
+            );
+        }
+        offset += len;
+    }
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "no starvation");
+}
+
+/// A deep copy of a frame (the ring takes ownership of what it is handed).
+fn frames_clone(frame: &Frame) -> Frame {
+    Frame {
+        index: frame.index,
+        n: frame.n,
+        xy: frame.xy.clone(),
+        z: frame.z.clone(),
+        generation: frame.generation,
+    }
+}
+
+// ---- the producer ----------------------------------------------------------------------
+
+#[test]
+fn the_producer_renders_ahead_on_the_host_beat_and_follows_seeks() {
+    let shared = Arc::new(Shared::new());
+    shared.set_fs(FS);
+    let doc = Arc::new(Mutex::new(DocState::default()));
+    doc.lock().unwrap().load(&mini_owb()).expect("load fixture");
+    shared.set_n(doc.lock().unwrap().timeline.as_ref().unwrap().n);
+    shared.set_transport(true, BPM, 0.0);
+
+    let (ring, mut cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    let mut producer = Producer::new(shared.clone(), ring, doc.clone());
+
+    // Beat 0 → lookahead 3 frames covers frames 0..=3 (starts 0, 0.1, 0.2, 0.3 ≤ 0.3).
+    assert_eq!(producer.pump(), 4, "frames 0..=3 pushed at beat 0");
+    let (k0, f0) = cons.pop().expect("frame 0");
+    assert_eq!(k0, 0, "the ring entry carries the grid index");
+    assert_eq!(
+        f0.n, N,
+        "the producer renders the project's n-sample frames"
+    );
+
+    // Beat 0.35 → lookahead up to 0.65 → frames 4, 5, 6 (starts 0.4, 0.5, 0.6).
+    shared.set_transport(true, BPM, 0.35);
+    assert_eq!(producer.pump(), 3, "frames 4..=6 at beat 0.35");
+    assert_eq!(producer.next_k(), 7);
+    let mut indices = Vec::new();
+    while let Ok((k, _)) = cons.pop() {
+        indices.push(k);
+    }
+    assert_eq!(indices, vec![1, 2, 3, 4, 5, 6]);
+
+    // A seek backwards: the audio side wants frame 2 and bumps the epoch.
+    shared.set_want(2);
+    shared.bump_epoch();
+    shared.set_transport(true, BPM, 0.25);
+    assert_eq!(producer.pump(), 4, "re-lined on 2 and rendered 2..=5");
+    assert_eq!(producer.next_k(), 6);
+    let mut indices = Vec::new();
+    while let Ok((k, _)) = cons.pop() {
+        indices.push(k);
+    }
+    assert_eq!(indices, vec![2, 3, 4, 5]);
+    assert!(shared.produced.load(Ordering::Relaxed) >= 10);
+}
+
+#[test]
+fn the_producer_is_idle_while_the_transport_is_stopped() {
+    let shared = Arc::new(Shared::new());
+    shared.set_fs(FS);
+    let doc = Arc::new(Mutex::new(DocState::default()));
+    doc.lock().unwrap().load(&mini_owb()).expect("load fixture");
+    shared.set_n(N);
+    shared.set_transport(false, BPM, 0.0);
+    let (ring, _cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    let mut producer = Producer::new(shared.clone(), ring, doc.clone());
+    assert_eq!(producer.pump(), 0, "no frames while stopped");
+    assert_eq!(shared.produced.load(Ordering::Relaxed), 0);
+}
+
+// ---- document + state ------------------------------------------------------------------
+
+#[test]
+fn load_publishes_the_document_layout_and_state_round_trips() {
+    let shared = Arc::new(Shared::new());
+    let doc = Arc::new(Mutex::new(DocState::default()));
+    let params = MixParams::new(doc.clone(), shared.clone());
+
+    params.load_owb(&mini_owb()).expect("the fixture loads");
+    assert_eq!(shared.n(), N, "n is published for the audio side");
+    assert!(
+        (shared.bpm() - BPM).abs() < 1e-9,
+        "the project tempo is the fallback"
+    );
+
+    let fields = params.serialize_state();
+    assert!(fields.contains_key(STATE_OWB_KEY));
+
+    let shared2 = Arc::new(Shared::new());
+    let doc2 = Arc::new(Mutex::new(DocState::default()));
+    let params2 = MixParams::new(doc2.clone(), shared2.clone());
+    params2.deserialize_state(&fields).expect("state restores");
+    assert!(doc2.lock().unwrap().timeline.is_some());
+    assert_eq!(shared2.n(), N);
+
+    // A malformed document is refused and the previous one stays.
+    let mut bad = fields.clone();
+    bad.insert(STATE_OWB_KEY.to_string(), "{ not a project".to_string());
+    let err = params2
+        .deserialize_state(&bad)
+        .expect_err("garbage must fail");
+    assert!(!err.is_empty());
+    assert!(
+        doc2.lock().unwrap().timeline.is_some(),
+        "the previous document is kept"
+    );
+    assert_eq!(shared2.n(), N, "the layout is untouched");
+}
+
+#[test]
+fn the_mix_plugin_defaults_have_two_inputs_two_outputs_and_the_documented_params() {
+    let plug = OwbMixPlug::default();
+    let layouts = <OwbMixPlug as Plugin>::AUDIO_IO_LAYOUTS;
+    assert_eq!(layouts.len(), 1);
+    assert_eq!(
+        layouts[0].main_input_channels,
+        NonZeroU32::new(2),
+        "one stereo input"
+    );
+    assert_eq!(
+        layouts[0].main_output_channels,
+        NonZeroU32::new(2),
+        "one stereo output"
+    );
+
+    let params = plug.params();
+    let map: Vec<String> = params
+        .param_map()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    assert_eq!(map, MIX_PARAM_IDS.to_vec());
+    assert_eq!(
+        MIX_PARAM_IDS,
+        ["mix.shape_x", "mix.shape_y", "mix.music_l", "mix.music_r"]
+    );
+    assert_eq!(<OwbMixPlug as ClapPlugin>::CLAP_ID, "com.owb.owb-mix");
+}
+
+#[test]
+fn load_owb_refuses_garbage_and_keeps_the_previous_document() {
+    let plug = OwbMixPlug::default();
+    plug.load_owb(&mini_owb()).expect("the fixture loads");
+    assert!(plug.load_owb("{ broken").is_err());
+    let guard = plug.params.doc.lock().unwrap();
+    assert!(guard.timeline.is_some(), "the previous document is kept");
+    assert!(guard.error.is_some(), "the refusal is recorded");
+}
+
+#[test]
+fn resolve_bpm_and_fs_prefer_the_host_and_fall_back_sanely() {
+    assert_eq!(resolve_bpm(Some(90.0), 120.0), 90.0);
+    assert_eq!(resolve_bpm(None, 110.0), 110.0);
+    assert_eq!(resolve_bpm(Some(0.0), 110.0), 110.0);
+    assert_eq!(resolve_bpm(Some(f64::NAN), 0.0), FALLBACK_BPM);
+    assert_eq!(resolve_bpm(Some(1e9), -1.0), FALLBACK_BPM);
+
+    assert_eq!(resolve_fs(44_100.0, 48_000.0), 44_100.0);
+    assert_eq!(resolve_fs(0.0, 48_000.0), 48_000.0);
+    assert_eq!(resolve_fs(f64::NAN, f64::NAN), FALLBACK_FS);
+}

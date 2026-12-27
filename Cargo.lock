@@ -1749,6 +1749,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "owb-mix-plug"
+version = "0.2.0-beta.1"
+dependencies = [
+ "nih_plug",
+ "owb-core",
+ "owb-dsp",
+ "owb-graph",
+ "owb-project",
+ "rtrb",
+]
+
+[[package]]
 name = "owb-params"
 version = "0.2.0-beta.1"
 dependencies = [

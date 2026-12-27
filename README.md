@@ -158,6 +158,10 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
   that turns each ring frame (or a replayed WAV) into level, low/mid/high band energy,
   flux/onset and tempo/phase features for the show's audio trigger rows and tap modulators —
   [`docs/live.md`](docs/live.md).
+- **Mixer** (`owb-mix-plug`): the shape × music mixer as a CLAP effect — one stereo input
+  (the music) summed with the `.owb` shape timeline into the stereo output, per-channel
+  gains as host parameters (`mix.shape_x/y`, `mix.music_l/r`), host transport as the
+  timeline clock, post-mix tap for the preview — [`docs/mix.md`](docs/mix.md).
 
 ## Command line
 
@@ -225,11 +229,13 @@ The live program (`docs/live-design.md`) is built in three pieces:
 |---|---|---|
 | instrument | `owb-instrument` — CLAP id `com.owb.owb-instrument`: 41 registry host parameters, MIDI note → scan-loop rate/gate, 17-bank loop voice, embedded `.owb` loaded through the host state compiled to the loop on `initialize`, CC-learn | [`docs/instrument.md`](docs/instrument.md) |
 | show plugin + tap | `owb-show-plug` — CLAP id `com.owb.owb-show`: stereo pass-through + lock-free tap ring; `owb-react` — the visual-thread tap (level, bands, flux/onset, tempo/phase) | [`docs/live.md`](docs/live.md) §tap, §Audio tap acceptance |
+| mixer | `owb-mix-plug` — CLAP id `com.owb.owb-mix`: the `.owb` timeline summed with the stereo input (the music) into the stereo output, 4 gain params, post-mix tap; `owb project render --music` is the offline twin of the same rule | [`docs/mix.md`](docs/mix.md) |
 | standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show (D9 standalone preview); `owb show --dry` renders the same show headless | [`docs/instrument.md`](docs/instrument.md) §Standalone preview |
 
 ```sh
 cargo build --release -p owb-instrument      # -> target/release/libowb_instrument.so
 cargo build --release -p owb-show-plug       # -> target/release/libowb_show_plug.so
+cargo build --release -p owb-mix-plug        # -> target/release/libowb_mix_plug.so
 ```
 
 Copy each shared library to `~/.clap/<name>.clap` (Windows: rename the `.dll` to `.clap`) and
@@ -237,8 +243,11 @@ rescan in the host. The instrument has no audio input and one stereo output (lef
 right = Y); an embedded `.owb` loaded through the host state is compiled to the loop on
 `initialize` (and again after a host state load), so a loaded project plays, and with no
 document it stays silent. The show plugin passes audio
-through bit-identically. Real CLAP-host loading, MIDI hardware and audible output are the
-hardware-only checklist in [`docs/instrument.md`](docs/instrument.md).
+through bit-identically. The mix plugin takes one stereo input (the music) and outputs the
+sum of it and the shape timeline, with `mix.shape_x`, `mix.shape_y`, `mix.music_l`,
+`mix.music_r` as host parameters; `OWB_MIX_OWB=<file.owb>` loads a show on activation (see
+[`docs/mix.md`](docs/mix.md)). Real CLAP-host loading, MIDI hardware and audible output are
+the hardware-only checklist in [`docs/instrument.md`](docs/instrument.md).
 
 ## Desktop GUI
 
@@ -307,6 +316,7 @@ Sources, formulas and calibrated defaults: [`docs/crt-display.md`](docs/crt-disp
 | `owb-cli` | `owb` binary: selftest, render, sim, run, bench, view, play, convert, osc render, project render/play, show, scope |
 | `owb-instrument` | live CLAP instrument shell: 41 registry host parameters, MIDI → rate/gate, 17-bank loop voice, state, CC-learn, editor preview core (`docs/instrument.md`) |
 | `owb-show-plug` | live CLAP show effect: bitwise stereo pass-through + lock-free audio tap ring |
+| `owb-mix-plug` | live CLAP mixer effect: the `.owb` timeline summed with the stereo music input, 4 gain params, post-mix tap (`docs/mix.md`) |
 | `owb-react` | visual-thread audio tap: level, low/mid/high bands, flux/onset, tempo/phase; WAV replay |
 | `owb-plug` | the original CLAP instrument prototype: the renderer as a host-synced stereo XY instrument (nih-plug, git rev); `owb-instrument` is the live instrument |
 | `owb-project` | `.osc`/`.owb` documents, `ProjectEngine` (cut/blend/morph, beat-driven), `Session` (triggers, quantise, hold/resume, `/owb/session/*`), `ShowRuntime` (scenes, triggers, quantised launches), tap modulators |
@@ -323,6 +333,7 @@ helpers), `assets/` (test fixtures).
 The docs map — every file in `docs/`:
 
 - [docs/instrument.md](docs/instrument.md) — `owb-instrument` reference: crate layout, the 41 host parameters, MIDI mapping, voice engine, state, CC-learn, transport, real-time rules, `owb scope`, CI coverage and the **instrument acceptance** table + hardware-only checklist.
+- [docs/mix.md](docs/mix.md) — `owb-mix-plug` reference: the shape × music mixer as a CLAP effect, offline parity rule, signal flow, install/load in a DAW, headroom, tests.
 - [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the **audio tap acceptance** and **show plugin acceptance** tables, and the real-time loopback acceptance.
 - [docs/gui.md](docs/gui.md) — desktop GUI: three surfaces (Rack / Show / Stage), backend contract, optimisations, verification and the **GUI acceptance** table.
 - [docs/laptop-test.md](docs/laptop-test.md) — manual test procedure and run sheet for the app and CLI on a Linux or Windows laptop.

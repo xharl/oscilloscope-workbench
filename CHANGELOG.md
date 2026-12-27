@@ -22,6 +22,31 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
     `--music` is a usage error, and the summary line reports the bed and the gains.
   - `wav::read_stereo` (interleaved stereo f32 + rate) extracted from `read_wav`.
 
+- **`owb-mix-plug` — the mixer as a CLAP effect** (`com.owb.owb-mix`, stereo effect, 2 in →
+  2 out, no MIDI):
+  - One stereo input — the music signal — summed with the `.owb` shape timeline into the
+    stereo output through `owb_dsp::mix`: `X = shape_x·mix.shape_x + in_l·mix.music_l`,
+    `Y = shape_y·mix.shape_y + in_r·mix.music_r`.
+  - Host parameters `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r` (±8, default
+    1,1), ramped per sample (5 ms at the host rate — `RampedGains`), so DAW automation never
+    clicks. No MIDI input; automate the parameters directly.
+  - Assets at load: the `.owb` text in plugin state (key `"owb"`, like the show plugin) and
+    `OWB_MIX_OWB=<file.owb>` (re-read on activation). A malformed document is refused and
+    the previous one stays.
+  - Sample-true timeline (`rt::MixRt`): the block-start host beat (`pos_beats`, `tempo`)
+    snaps a (frame k, sample pos) cursor; frame `k` covers `n` samples and is rendered at
+    `(k + 0.5)·bpf`, `bpf = n/fs·bpm/60` — the offline rule, so live and
+    `render --music` agree sample for sample (test: `live_output_matches_the_offline_rule_sample_for_sample`).
+    Seeks, tempo changes, stops and scrubs re-snap the cursor; starvation repeats the last
+    valid frame and counts the underrun. Stopped transport holds (loops) the frame while
+    the music keeps mixing.
+  - The producer thread renders ring entries ahead of the host transport (lookahead 3
+    frames, 2 ms passes, `want`/`epoch` hand-off in `Shared` atomics); the audio callback
+    locks nothing, allocates nothing and renders no frame.
+  - Post-mix tap ring (`OwbMixPlug::drain_tap`): the preview feed is the output after the
+    mix, not the shape alone.
+  - `docs/mix.md`: reference, DAW install/load, headroom, tests.
+
 - **Rate fallback, buffer and ring control on the audio device path** (`owb-dsp`, `owb-audio`,
   `owb play`, `owb project play`, GUI live):
   - `owb_dsp::resample::StereoResampler` — a streaming windowed-sinc sample-rate converter with
