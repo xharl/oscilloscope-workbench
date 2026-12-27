@@ -688,6 +688,9 @@ impl AudioSink for CpalSink {
                     return Err("CpalSink: ring push failed unexpectedly".to_string());
                 }
             }
+            // The chunk has been queued: drop it from the scratch, or `flush` would see it
+            // as a pending tail and push the last chunk again instead of the converter's.
+            self.scratch.clear();
             self.written += 1;
             return Ok(());
         }
@@ -1052,11 +1055,22 @@ mod tests {
                 assert_eq!(sink.channels(), 2);
                 assert!(sink.resampled());
                 assert!(sink.resampler_taps().unwrap() >= 32);
-                assert!(sink.slots_for(8) >= 16, "ring reservation covers the frame");
-                assert_eq!(
-                    sink.device_samples(1600),
-                    2 * sink.sample_rate() as u64 * 1600 / 1_000_000_000
+                // The reservation is an upper bound on the *converted* frame, not a fixed
+                // 16 slots: at ~20 800:1 downsampling 8 input pairs convert to one pair and
+                // `slots_for(8) = 2·max_out_len(8) = 6`, which covers it exactly.
+                let pairs = (sink.device_samples(8) / 2) as usize;
+                assert!(pairs >= 1, "8 input pairs convert to at least one pair");
+                assert!(
+                    sink.slots_for(8) >= 2 * pairs,
+                    "slots_for(8) = {} must cover {pairs} converted pair(s)",
+                    sink.slots_for(8)
                 );
+                // `device_samples` is `2·ceil(pairs·dst/src)` — integer division of the
+                // whole product would floor 0.077 to 0.
+                let want_pairs = (1600u128 * u128::from(sink.sample_rate()))
+                    .div_ceil(u128::from(sink.requested_rate()))
+                    as u64;
+                assert_eq!(sink.device_samples(1600), 2 * want_pairs);
                 sink.close();
                 assert!(!sink.resampled(), "closing drops the converter");
             }
@@ -1134,5 +1148,101 @@ mod tests {
         assert!(!d.id.is_empty());
         assert!(d.default_channels >= 1);
         assert!(d.default_sample_rate > 0);
+    }
+
+    /// `slots_for(n)` is an upper bound on what one `write` of `n` sample pairs emits
+    /// through the converter — the contract the ring reservation relies on. Checked
+    /// host-free for the ratios a rate fallback can produce (both directions, the
+    /// 44.1 kHz family, and the absurd 1 GHz request of the fallback test).
+    #[test]
+    fn slots_for_is_an_upper_bound_on_the_converted_frame() {
+        for (src, dst) in [
+            (96_000u32, 48_000u32),
+            (48_000, 192_000),
+            (48_000, 44_100),
+            (44_100, 48_000),
+            (1_000_000_000, 48_000),
+        ] {
+            let mut sink = CpalSink::new();
+            sink.resampler = StereoResampler::new(src, dst);
+            assert!(sink.resampled(), "{src} -> {dst} builds a converter");
+            for n in [1usize, 8, 64, 1024, 4096] {
+                let mut rs = StereoResampler::new(src, dst).expect("the converter builds");
+                let mut out = Vec::new();
+                rs.process(&vec![0.0f32; 2 * n], &mut out);
+                assert!(
+                    sink.slots_for(n) >= out.len(),
+                    "{src} -> {dst}, n {n}: slots_for {} < converted frame {}",
+                    sink.slots_for(n),
+                    out.len()
+                );
+            }
+        }
+        // Without a converter the reservation is exactly the frame.
+        let sink = CpalSink::new();
+        assert!(!sink.resampled());
+        assert_eq!(sink.slots_for(8), 16);
+    }
+
+    /// A rate-fallback `write` must leave the scratch empty: `flush` only runs the
+    /// converter's own tail when the scratch is empty, so a chunk left behind used to be
+    /// pushed a second time in place of that tail.
+    #[test]
+    fn write_clears_the_scratch_and_flush_emits_the_converters_tail() {
+        let mut sink = CpalSink::new();
+        let (producer, mut consumer) = rtrb::RingBuffer::<f32>::new(8192);
+        sink.producer = Some(producer);
+        sink.ring_capacity_samples = 8192;
+        sink.requested_rate = 96_000;
+        sink.sample_rate = 48_000;
+        sink.channels = 2;
+        sink.resampler = StereoResampler::new(96_000, 48_000);
+        sink.open = true;
+
+        let f0 = frame(0, 64, 0.25);
+        let f1 = frame(1, 64, -0.5);
+        sink.write(&f0).expect("first frame");
+        assert!(
+            sink.scratch.is_empty(),
+            "write must not leave a converted chunk in the scratch"
+        );
+        sink.write(&f1).expect("second frame");
+        assert!(sink.scratch.is_empty());
+        sink.flush().expect("flush");
+
+        let mut got = Vec::new();
+        while let Ok(v) = consumer.pop() {
+            got.push(v);
+        }
+
+        // Reference: the same two frames through a fresh converter, then its flush tail.
+        let mut rs = StereoResampler::new(96_000, 48_000).expect("the converter builds");
+        let mut want: Vec<f32> = Vec::new();
+        for f in [&f0, &f1] {
+            rs.process(&f.xy, &mut want);
+        }
+        rs.flush(&mut want);
+        assert_eq!(
+            got.len(),
+            want.len(),
+            "the sink emitted {} samples, the converter's stream is {}",
+            got.len(),
+            want.len()
+        );
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sample {i}: {g} != {w}");
+        }
+        assert_eq!(
+            got.len() as u64,
+            sink.device_samples(128),
+            "the stream is device_samples(128)"
+        );
+
+        // A second flush has nothing left to emit: the converter's tail was consumed.
+        sink.flush().expect("second flush");
+        assert!(
+            consumer.pop().is_err(),
+            "a second flush must not queue anything"
+        );
     }
 }
