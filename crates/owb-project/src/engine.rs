@@ -934,7 +934,11 @@ impl ProjectEngine {
                 blend_frames(&a, &b, amount)
             }
             TransitionKind::Morph => {
-                self.morph_frame(incoming, outgoing, pos.beat_in_cue, out_local, amount)
+                // `morph_frame` takes the two *cue* indices and resolves their oscillations
+                // itself (`cue_osc[incoming_cue]`): passing the oscillation indices here
+                // indexed `cue_osc` twice — wrong side, or a panic when the lookup value
+                // exceeds the cue count (the oscillation list is not in cue order).
+                self.morph_frame(pos.cue_index, out_cue, pos.beat_in_cue, out_local, amount)
             }
         }
     }
@@ -1641,6 +1645,48 @@ mod tests {
         // digests above cannot all pass by hashing the same frame.
         assert_ne!(seen[0], seen[1]);
         assert_ne!(seen[1], seen[2]);
+    }
+
+    /// A cue names its oscillation; the order of the oscillation list is not a contract
+    /// (`cue_osc` maps cue → oscillation index). A cross-cue morph used to pass the
+    /// already-resolved oscillation indices into `morph_frame`, which indexes `cue_osc`
+    /// again — so with the list not in cue order the frame came from the wrong side (or
+    /// panicked). Reordering the list must not change one bit.
+    #[test]
+    fn morph_is_resolved_by_cue_not_by_oscillation_order() {
+        let cues = vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))];
+        let plain = project(cues, false);
+        let mut swapped = plain.clone();
+        swapped.oscillations.swap(0, 1);
+        let mut a = ProjectEngine::new(&plain).expect("the project loads");
+        let mut b = ProjectEngine::new(&swapped).expect("the reordered project loads");
+        // Pre-cue, the cut at 4.0, the morph window and the endpoint: every branch of
+        // `frame_at`.
+        for beat in [0.5, 3.9, 4.0, 5.0, 6.0, 7.0, 8.0] {
+            let fa = a.frame_at(beat).expect("plain frame");
+            let fb = b.frame_at(beat).expect("reordered frame");
+            assert_eq!(
+                frame_digest(&fa),
+                frame_digest(&fb),
+                "beat {beat}: the oscillation list order changed the frame"
+            );
+        }
+    }
+
+    /// The panic class the report hit on the natural `piece.owb`
+    /// (`engine.rs:1256: index out of bounds: len 6 index 7`): more oscillations than cues,
+    /// so the oscillation index used as a cue index is out of range for `cue_osc`.
+    /// Three oscillations, two cues → `cue_osc = [1, 2]`; `frame_at` in the morph window
+    /// must render, not panic.
+    #[test]
+    fn morph_with_more_oscillations_than_cues_does_not_panic() {
+        let mut p = project(vec![cue("b", 4.0, cut()), cue("c", 8.0, morph(4.0))], false);
+        p.oscillations.push(osc("c", "C", 0.6));
+        let mut engine = ProjectEngine::new(&p).expect("the project loads");
+        for beat in [4.0, 5.0, 6.0, 7.9] {
+            let frame = engine.frame_at(beat).expect("the morph window renders");
+            assert_eq!(frame.n, 128, "the fixture's frame budget");
+        }
     }
 
     /// A morph window reads each side's geometry with that side's own beat-driven motion at
