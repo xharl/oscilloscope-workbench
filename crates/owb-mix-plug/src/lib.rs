@@ -26,15 +26,20 @@
 //!   music in ────────────┴────────▶ sum ──▶ out (the scope pair) ──▶ post-mix tap ring (preview)
 //! ```
 //!
-//! The audio callback never renders a frame and never locks: it consumes whole frames from
-//! the ring (the consumed frame's buffer is freed once per frame — the only non-arithmetic
-//! work in the callback), keeps a sample cursor (`pos += 1`, wrap → next frame), and on
-//! starvation repeats the last valid frame and bumps the underrun counter (architecture
-//! §6). The producer renders ahead of the host transport (`want`/`epoch` hand-off in
-//! [`Shared`]); a DAW seek, a tempo change or a stop arrives as a different frame index and
-//! re-snaps the cursor. The gains are host parameters (`mix.shape_x`, `mix.shape_y`,
-//! `mix.music_l`, `mix.music_r`, ±8) ramped per sample ([`owb_dsp::mix::RampedGains`],
-//! 5 ms at the host rate) — automate them from the DAW.
+//! The audio callback consumes whole frames from the ring (the consumed frame's buffer is
+//! freed once per frame), keeps a sample cursor (`pos += 1`, wrap → next frame), and on a
+//! ring *miss* — the frame index the host beat asks for is not at the head of the ring —
+//! renders that frame inline from the document (locking the document mutex; see
+//! [`rt::FrameSource`] and [`rt::grid_beat`]). The ring is a prefetch cache: the frame used
+//! for grid index `k` is always `frame_at((k + 0.5)·bpf)`, whether the producer rendered it
+//! ahead or the callback rendered it on the miss, so an offline (freewheel) bounce is
+//! deterministic and equals `owb project render --music` sample for sample. On a miss with
+//! no document loaded (no source, no ring entry) the callback repeats the last valid frame
+//! and bumps the underrun counter (architecture §6). The producer renders ahead of the host
+//! transport (`want`/`epoch` hand-off in [`Shared`]); a DAW seek, a tempo change or a stop
+//! arrives as a different frame index and re-snaps the cursor. The gains are host parameters
+//! (`mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r`, ±8) ramped per sample
+//! ([`owb_dsp::mix::RampedGains`], 5 ms at the host rate) — automate them from the DAW.
 //!
 //! Every output sample is also copied into a lock-free **post-mix tap** ring
 //! ([`OwbMixPlug::drain_tap`]): that is what a preview draws — the signal after the mix,
@@ -308,7 +313,23 @@ impl Plugin for OwbMixPlug {
         }
         let target = crate::cc::gains_with_overrides(self.params.gains(), &self.cc);
         self.rt.set_gains(target);
-        self.rt.process(buffer.as_slice(), &view, &self.shared);
+        // The deterministic frame source (render on a ring miss): the document's timeline
+        // frame for grid index k, `frame_at((k + 0.5)·bpf)` — the same pure function the
+        // producer renders into the ring. Called on activation, on a seek, and on every
+        // frame of an offline bounce that outruns the producer; in steady playback the ring
+        // is ahead and the closure is never called (no lock, no render).
+        let doc = self.params.doc.clone();
+        let (n, fs, bpm) = (self.shared.n(), view.fs, view.bpm);
+        let mut render = |k: u64| {
+            let mut guard = doc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let timeline = guard.timeline.as_mut()?;
+            timeline
+                .engine
+                .frame_at(crate::rt::grid_beat(k, n, fs, bpm))
+                .ok()
+        };
+        self.rt
+            .process(buffer.as_slice(), &view, &self.shared, &mut render);
         ProcessStatus::Normal
     }
 }

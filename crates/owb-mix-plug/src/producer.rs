@@ -10,7 +10,9 @@
 //! A seek (`epoch` changed) re-lines the producer up on `want`; a frame the producer is
 //! behind on is produced immediately, a frame already pushed is never produced twice
 //! unless the cursor was reset. The thread only ever holds the document lock it shares
-//! with the host-thread state load; the audio callback never touches either.
+//! with the host-thread state load; the audio callback takes the same lock only when the
+//! ring has no entry for the frame it needs (see `rt.rs::FrameSource`). This thread is an
+//! optimisation: correctness never depends on it being on time.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,7 +97,9 @@ impl Producer {
         let mut pushed = 0usize;
         let mut budget = PASS_BUDGET;
         while budget > 0 && (self.next_k as f64) * bpf <= beat + LOOKAHEAD_FRAMES * bpf {
-            let centre = (self.next_k as f64 + 0.5) * bpf;
+            // The one grid rule: `rt::grid_beat` — the audio-thread render-on-miss path
+            // calls the same function, so ring frames and inline frames are bit-identical.
+            let centre = crate::rt::grid_beat(self.next_k, n, fs, bpm);
             match timeline.engine.frame_at(centre) {
                 Ok(frame) => {
                     if self.ring.push((self.next_k, frame)).is_err() {

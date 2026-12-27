@@ -6,7 +6,7 @@ use super::*;
 use owb_core::frame::Frame;
 use owb_dsp::mix::MixGains;
 use owb_graph::{Graph, Node};
-use owb_project::{to_project_json, Cue, Oscillation, Project, Transition};
+use owb_project::{to_project_json, Cue, Ease, Oscillation, Project, Transition, TransitionKind};
 
 /// Samples per frame of the fixture (one scan of `N` samples at `FS`).
 const N: u32 = 2400;
@@ -79,7 +79,8 @@ fn view(playing: bool, pos_beats: f64) -> BlockView {
     }
 }
 
-/// Process `len` samples of two channels through `rt`.
+/// Process `len` samples of two channels through `rt` with no frame source (no document:
+/// the ring is the only frame supply and a miss starves).
 fn run(
     rt: &mut MixRt,
     shared: &Shared,
@@ -88,9 +89,23 @@ fn run(
     input_r: f32,
     len: usize,
 ) -> (Vec<f32>, Vec<f32>) {
+    run_with(rt, shared, v, input_l, input_r, len, &mut |_| None)
+}
+
+/// Process `len` samples of two channels through `rt`, with the deterministic frame
+/// source the plugin supplies (render on a ring miss).
+fn run_with(
+    rt: &mut MixRt,
+    shared: &Shared,
+    v: BlockView,
+    input_l: f32,
+    input_r: f32,
+    len: usize,
+    render: &mut dyn FnMut(u64) -> Option<Frame>,
+) -> (Vec<f32>, Vec<f32>) {
     let mut l = vec![input_l; len];
     let mut r = vec![input_r; len];
-    rt.process(&mut [&mut l[..], &mut r[..]], &v, shared);
+    rt.process(&mut [&mut l[..], &mut r[..]], &v, shared, render);
     (l, r)
 }
 
@@ -230,7 +245,12 @@ fn non_finite_input_reads_as_zero() {
 
     let mut l = vec![f32::NAN, 0.5];
     let mut r = vec![f32::NAN, f32::INFINITY];
-    rt.process(&mut [&mut l[..], &mut r[..]], &view(true, 0.0), &shared);
+    rt.process(
+        &mut [&mut l[..], &mut r[..]],
+        &view(true, 0.0),
+        &shared,
+        &mut |_| None,
+    );
     let f0 = test_frame(0);
     assert_eq!(l[0], tex_frame(&f0, 0).0, "NaN music left reads as 0");
     assert_eq!(r[0], tex_frame(&f0, 0).1, "NaN music right reads as 0");
@@ -357,7 +377,12 @@ fn live_output_matches_the_offline_rule_sample_for_sample() {
         let mut r: Vec<f32> = bed[offset..offset + len].to_vec();
         // Beat at the block's first sample (the host's pos_beats).
         let beat = offset as f64 / FS * (BPM / 60.0);
-        rt.process(&mut [&mut l[..], &mut r[..]], &view(true, beat), &shared);
+        rt.process(
+            &mut [&mut l[..], &mut r[..]],
+            &view(true, beat),
+            &shared,
+            &mut |_| None,
+        );
         for i in 0..len {
             let s = offset + i;
             let k = s / N as usize;
@@ -593,8 +618,12 @@ fn preview_after(shape_gain: f32, music_gain: f32) -> Vec<u8> {
         pos_beats: 0.0,
         fs: FS,
     };
-    plug.rt
-        .process(&mut [&mut l[..], &mut r[..]], &view, &plug.shared);
+    plug.rt.process(
+        &mut [&mut l[..], &mut r[..]],
+        &view,
+        &plug.shared,
+        &mut |_| None,
+    );
 
     let mut preview = MixPreview::new(PreviewSettings {
         raster: 32,
@@ -755,4 +784,202 @@ fn resolve_bpm_and_fs_prefer_the_host_and_fall_back_sanely() {
     assert_eq!(resolve_fs(44_100.0, 48_000.0), 44_100.0);
     assert_eq!(resolve_fs(0.0, 48_000.0), 48_000.0);
     assert_eq!(resolve_fs(f64::NAN, f64::NAN), FALLBACK_FS);
+}
+
+// ---- render on a ring miss: the determinism of an offline bounce ------------------------
+
+/// The timeline's frame for grid index `k`, as the plugin's frame source computes it.
+fn centred(timeline: &mut Timeline, k: u64) -> Frame {
+    timeline
+        .engine
+        .frame_at(crate::rt::grid_beat(k, N, FS, BPM))
+        .expect("the fixture renders")
+}
+
+/// The offline rule, one frame at a time: `frame_at((k + 0.5) · bpf)`.
+fn centred_frames(timeline: &mut Timeline, count: u64) -> Vec<Frame> {
+    (0..count).map(|k| centred(timeline, k)).collect()
+}
+
+/// Drive the mixer with an EMPTY ring — every frame is a miss — in blocks of `block`
+/// samples, host `pos_beats` derived from the sample offset exactly as a DAW reports it.
+/// Every output sample must be the offline rule: `shape·gs + bed·gm` of
+/// `frame_at((k + 0.5)·bpf)`.
+fn assert_render_on_miss_matches_the_offline_rule(block: usize) {
+    let mut timeline = build_timeline(&mini_owb()).expect("the fixture compiles");
+    let frames = centred_frames(&mut timeline, 4);
+    let (_prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+    let shared = shared_with_layout();
+    let mut rt = MixRt::new(cons, None);
+    rt.set_gains(MixGains::new([0.7, 0.7], [0.5, 0.5]));
+
+    let total = 3 * N as usize;
+    let bed: Vec<f32> = (0..total).map(|i| 0.3 * (i as f32 * 0.017).sin()).collect();
+    let mut render = |k: u64| {
+        timeline
+            .engine
+            .frame_at(crate::rt::grid_beat(k, N, FS, BPM))
+            .ok()
+    };
+    let mut offset = 0usize;
+    while offset < total {
+        let len = block.min(total - offset);
+        let mut l: Vec<f32> = bed[offset..offset + len].to_vec();
+        let mut r: Vec<f32> = bed[offset..offset + len].to_vec();
+        let beat = offset as f64 / FS * (BPM / 60.0);
+        rt.process(
+            &mut [&mut l[..], &mut r[..]],
+            &view(true, beat),
+            &shared,
+            &mut render,
+        );
+        for i in 0..len {
+            let s = offset + i;
+            let k = s / N as usize;
+            let j = s % N as usize;
+            let want_l = frames[k].xy[2 * j] * 0.7 + bed[s] * 0.5;
+            let want_r = frames[k].xy[2 * j + 1] * 0.7 + bed[s] * 0.5;
+            assert!(
+                (l[i] - want_l).abs() < 1e-5,
+                "block {block}, X at sample {s} (frame {k}, sample {j}): {} != {want_l}",
+                l[i]
+            );
+            assert!(
+                (r[i] - want_r).abs() < 1e-5,
+                "block {block}, Y at sample {s}: {} != {want_r}",
+                r[i]
+            );
+        }
+        offset += len;
+    }
+    assert_eq!(
+        shared.underruns.load(Ordering::Relaxed),
+        0,
+        "a frame rendered on the miss is not an underrun"
+    );
+}
+
+#[test]
+fn a_missed_frame_is_rendered_at_the_frame_centre_not_repeated() {
+    // 128 samples (the offline-rule test's block) and 1024 (the qtractor block: a frame
+    // boundary falls mid-block, so both the block-start `jump` and the in-block `advance`
+    // take the miss path).
+    for block in [128usize, 1024] {
+        assert_render_on_miss_matches_the_offline_rule(block);
+    }
+}
+
+#[test]
+fn the_frame_source_does_not_change_the_output() {
+    // The same drive twice: ring filled by the producer's rule (pops, no render) vs empty
+    // ring (a render on every miss). Per-sample bit-identical.
+    let gains = MixGains::new([0.7, 0.7], [0.5, 0.5]);
+    let total = 2 * N as usize;
+    let bed: Vec<f32> = (0..total).map(|i| 0.3 * (i as f32 * 0.017).sin()).collect();
+    let mut timeline = build_timeline(&mini_owb()).expect("the fixture compiles");
+
+    let drive = |ring_filled: bool, timeline: &mut Timeline| -> Vec<u32> {
+        let (mut prod, cons) = rtrb::RingBuffer::<RingEntry>::new(FRAME_RING_SLOTS);
+        if ring_filled {
+            for k in 0..4u64 {
+                prod.push((k, centred(timeline, k))).unwrap();
+            }
+        }
+        let shared = shared_with_layout();
+        let mut rt = MixRt::new(cons, None);
+        rt.set_gains(gains);
+        let mut render = |k: u64| {
+            timeline
+                .engine
+                .frame_at(crate::rt::grid_beat(k, N, FS, BPM))
+                .ok()
+        };
+        let mut bits = Vec::new();
+        let mut offset = 0usize;
+        while offset < total {
+            let len = 1024.min(total - offset);
+            let mut l: Vec<f32> = bed[offset..offset + len].to_vec();
+            let mut r: Vec<f32> = bed[offset..offset + len].to_vec();
+            let beat = offset as f64 / FS * (BPM / 60.0);
+            rt.process(
+                &mut [&mut l[..], &mut r[..]],
+                &view(true, beat),
+                &shared,
+                &mut render,
+            );
+            bits.extend(l.iter().map(|v| v.to_bits()));
+            bits.extend(r.iter().map(|v| v.to_bits()));
+            offset += len;
+        }
+        bits
+    };
+
+    let ring = drive(true, &mut timeline);
+    let rendered = drive(false, &mut timeline);
+    assert_eq!(ring.len(), rendered.len());
+    assert_eq!(
+        ring, rendered,
+        "the frame source (ring vs inline render) changed the output"
+    );
+}
+
+#[test]
+fn grid_beat_is_the_offline_render_beat() {
+    for k in [0u64, 1, 7, 120, 239] {
+        // The fixture: n 2400 @ 48 kHz, 120 bpm → bpf = 0.1 beat.
+        assert_eq!(crate::rt::grid_beat(k, N, FS, BPM), (k as f64 + 0.5) * BPF);
+        // The `owb project render` fixture: n 1600 @ 96 kHz, 120 bpm → bpf = 1/30 beat.
+        let want = (k as f64 + 0.5) / 30.0;
+        assert!((crate::rt::grid_beat(k, 1600, 96_000.0, 120.0) - want).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn a_timeline_with_unsorted_oscillations_matches_the_sorted_one() {
+    // The same project with the oscillation list in cue order vs reversed must render
+    // the same frames — the cue→oscillation map is by name, and the cross-cue morph used
+    // to resolve it twice (wrong side, or a panic when the oscillation count exceeds the
+    // cue count). Exercises the producer's own `frame_at` path through `build_timeline`.
+    let build = |reverse: bool| -> String {
+        let mut p = Project::new("morph-order");
+        p.bpm = BPM;
+        let mut oscs = vec![
+            Oscillation::new("a", graph("A", f64::from(N))),
+            Oscillation::new("b", graph("B", f64::from(N))),
+        ];
+        if reverse {
+            oscs.reverse();
+        }
+        p.oscillations = oscs;
+        p.cues = vec![
+            Cue {
+                oscillation: "a".into(),
+                scene: None,
+                length_beats: 4.0,
+                transition: Transition::cut(),
+            },
+            Cue {
+                oscillation: "b".into(),
+                scene: None,
+                length_beats: 4.0,
+                transition: Transition {
+                    kind: TransitionKind::Morph,
+                    beats: 4.0,
+                    ease: Ease::Linear,
+                },
+            },
+        ];
+        to_project_json(&p).expect("the fixture serialises")
+    };
+    let mut sorted = build_timeline(&build(false)).expect("the timeline compiles");
+    let mut reversed = build_timeline(&build(true)).expect("the timeline compiles");
+    for k in [0u64, 39, 45, 60, 70, 79] {
+        let beat = crate::rt::grid_beat(k, N, FS, BPM);
+        let a = sorted.engine.frame_at(beat).expect("sorted frame");
+        let b = reversed.engine.frame_at(beat).expect("reversed frame");
+        assert_eq!(
+            a.xy, b.xy,
+            "beat {beat}: the oscillation list order changed the frame"
+        );
+    }
 }

@@ -14,8 +14,13 @@
 //! output sample is also pushed to the post-mix tap ring (the preview's feed: what the
 //! scope draws is what the tap carries).
 //!
-//! Starvation follows the architecture rule (§6): repeat the last valid frame, bump the
-//! underrun counter. A frame that is not in the ring yet never stalls the callback.
+//! Correctness does not depend on the producer's timing: when the ring has no entry for the
+//! grid index the cursor needs — activation, a seek, or an offline bounce (`freewheel`) that
+//! outruns the producer — the frame is rendered inline from the document through the
+//! [`FrameSource`] the plugin supplies. The frame the source returns is `frame_at` of the
+//! frame centre (`(k + 0.5)·bpf`), the same pure function the producer's ring carries, so the
+//! frame *source* can never change a sample — only the cost. Starvation (no document: no
+//! source, no ring entry) still repeats the last valid frame and bumps the underrun counter.
 
 use std::sync::atomic::Ordering;
 
@@ -23,6 +28,22 @@ use owb_core::frame::Frame;
 use owb_dsp::mix::{MixGains, RampedGains};
 
 use crate::shared::Shared;
+
+/// Centre beat of grid frame `k`: `(k + 0.5)·bpf`, with `bpf = n / fs · bpm / 60` — the rule
+/// `owb project render` uses and the producer renders at. `n` = samples per frame, `fs` = the
+/// stream sample rate, `bpm` = the transport tempo.
+///
+/// Keep the statement order: `bpf` first, then `(k + 0.5) * bpf`, exactly like the producer,
+/// so both paths produce the same `f64` beat bit for bit.
+pub fn grid_beat(k: u64, n: u32, fs: f64, bpm: f64) -> f64 {
+    let bpf = n as f64 / fs * (bpm / 60.0);
+    (k as f64 + 0.5) * bpf
+}
+
+/// The deterministic frame source: the document's timeline frame for grid index `k`, or
+/// `None` when no document is loaded. Must be a pure function of `k` (same document, same
+/// transport) — the ring and this path have to return bit-identical frames.
+pub type FrameSource<'a> = &'a mut dyn FnMut(u64) -> Option<Frame>;
 
 /// The block's transport, resolved by the plugin from the host (or defaults).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -93,11 +114,16 @@ impl MixRt {
 
     /// Process one block in place: `channels[0]` = left (X), `channels[1]` = right (Y).
     /// Returns how many samples were pushed to the post-mix tap.
+    ///
+    /// `render` is the deterministic frame source for a grid index the ring has no entry
+    /// for (see [`FrameSource`]); `None` when no document is loaded, which falls back to
+    /// the repeat-the-last-frame starvation rule.
     pub fn process(
         &mut self,
         channels: &mut [&mut [f32]],
         view: &BlockView,
         shared: &Shared,
+        render: FrameSource<'_>,
     ) -> usize {
         shared.set_transport(view.playing, view.bpm, view.pos_beats);
         shared.set_fs(view.fs);
@@ -126,7 +152,7 @@ impl MixRt {
                 let pos0 = (((frac - k0 as f64) * self.n as f64).round() as i64)
                     .clamp(0, self.n as i64 - 1) as usize;
                 if k0 != self.k {
-                    self.jump(k0, pos0, shared);
+                    self.jump(k0, pos0, shared, render);
                 } else if view.playing {
                     self.pos = pos0;
                 }
@@ -162,7 +188,7 @@ impl MixRt {
                 if self.pos >= n {
                     self.pos = 0;
                     if view.playing {
-                        self.advance(shared);
+                        self.advance(shared, render);
                     }
                 }
             }
@@ -171,8 +197,10 @@ impl MixRt {
     }
 
     /// A block starts on a different frame than the one being played: drop stale frames,
-    /// take frame `k0` if the producer has it, and line the producer up on it.
-    fn jump(&mut self, k0: i64, pos0: usize, shared: &Shared) {
+    /// take frame `k0` from the ring if the producer has it, else render it from the
+    /// document through `render`; failing both, repeat the last valid frame. Line the
+    /// producer up on `k0 + 1`.
+    fn jump(&mut self, k0: i64, pos0: usize, shared: &Shared, render: FrameSource<'_>) {
         let k = k0.max(0) as u64;
         self.drop_before(k);
         let head = self.consumer.peek().ok().map(|entry| entry.0);
@@ -181,6 +209,18 @@ impl MixRt {
                 self.frame = Some(frame);
                 self.k = k0;
             }
+            self.pos = pos0;
+            self.jumps += 1;
+            shared.set_want(k + 1);
+        } else if let Some(frame) = render(k) {
+            // The ring has no entry for `k`: render the frame from the document instead of
+            // repeating a stale one. The frame is `frame_at` of the same centre beat the
+            // producer rendered at, so the output is the offline rule whatever the producer
+            // is doing. Any entries ahead of the target are out of order for this position:
+            // clear them so the producer's stream restarts at `k + 1`.
+            while self.consumer.pop().is_ok() {}
+            self.frame = Some(frame);
+            self.k = k0;
             self.pos = pos0;
             self.jumps += 1;
             shared.set_want(k + 1);
@@ -199,9 +239,9 @@ impl MixRt {
         shared.bump_epoch();
     }
 
-    /// The current frame is used up: take the next one (`k + 1`), or repeat the last valid
-    /// frame on starvation.
-    fn advance(&mut self, shared: &Shared) {
+    /// The current frame is used up: take the next one (`k + 1`) from the ring or render
+    /// it; with neither, repeat the last valid frame on starvation.
+    fn advance(&mut self, shared: &Shared, render: FrameSource<'_>) {
         let want = (self.k + 1).max(0) as u64;
         self.drop_before(want);
         let head = self.consumer.peek().ok().map(|entry| entry.0);
@@ -210,6 +250,17 @@ impl MixRt {
                 self.frame = Some(frame);
                 self.k = want as i64;
             }
+            shared.set_want(want + 1);
+        } else if let Some(frame) = render(want) {
+            // Offline / fast hosts: the ring has not caught up — render the frame inline.
+            if head.is_some() {
+                // A future frame where `want` should be: the ordering was broken by a
+                // seek. Clear the ring and have the producer restart at `want + 1`.
+                while self.consumer.pop().is_ok() {}
+                shared.bump_epoch();
+            }
+            self.frame = Some(frame);
+            self.k = want as i64;
             shared.set_want(want + 1);
         } else {
             if head.is_some() {

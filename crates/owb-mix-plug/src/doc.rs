@@ -2,8 +2,9 @@
 //!
 //! One [`DocState`] sits behind an `Arc<Mutex<…>>` shared by the plugin (state load, the
 //! host-thread doors) and the producer thread (which renders frames from the timeline).
-//! The audio callback never locks it: it reads `n` and the fallback tempo from atomics in
-//! [`crate::shared::Shared`], published here whenever a document loads.
+//! The audio callback reads `n` and the fallback tempo from atomics in
+//! [`crate::shared::Shared`], published here whenever a document loads; it takes this lock
+//! only on a ring miss, to render one frame inline (see `rt.rs::FrameSource`).
 
 use std::path::Path;
 
@@ -57,8 +58,8 @@ pub struct DocState {
 // SAFETY: same reasoning as the show plugin's `ShowHost`: `owb_graph::Plan` stores
 // `Box<dyn Module>` without a `Send` bound, so `ProjectEngine` is `!Send` by the letter of
 // the type system; every built-in module is plain owned data, and the `Mutex` around this
-// value guarantees that at most one thread (the producer, or a host-thread state load)
-// touches the timeline at a time. The audio callback never reaches it.
+// value guarantees that at most one thread (the producer, a host-thread state load, or the
+// audio callback on a ring miss) touches the timeline at a time.
 unsafe impl Send for DocState {}
 
 impl DocState {

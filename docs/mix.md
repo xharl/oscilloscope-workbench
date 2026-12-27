@@ -48,7 +48,7 @@ toggling the plugin reloads it. The loaded document is part of the plugin state 
 on: saving the DAW project saves the show too. A malformed document is refused with the
 parser's message and the previous show stays loaded.
 
-## Signal flow (every step is allocation-free on the audio path)
+## Signal flow
 
 ```text
 .owb text ──▶ doc::Timeline (parse_project + ProjectEngine)
@@ -61,15 +61,23 @@ parser's message and the previous show stays loaded.
 
 - **Audio callback** (`rt::MixRt::process`): re-snaps the (frame k, sample pos) cursor to
   the host beat at each block start — a DAW seek, a tempo change or a stop all show up as a
-  different frame index — then walks `pos += 1`, wrapping to the next ring entry at the
-  frame's end. On starvation it repeats the last valid frame and bumps the underrun counter
-  (architecture §6); a seek that lands behind frames already rendered ahead clears the ring
-  so the producer restarts in order. No locks, no rendering, no allocation (the consumed
-  frame's buffer is freed once per frame).
+  different frame index — then walks `pos += 1`, wrapping to the next frame at the frame's
+  end. When the ring has no entry for the frame index the cursor needs — activation, a
+  seek, or an offline (freewheel) bounce that outruns the producer — it renders that frame
+  inline from the document (`frame_at((k + 0.5)·bpf)`, the `FrameSource` the plugin
+  supplies; this takes the document mutex and allocates the frame). The frame used for
+  grid index `k` is always that one pure function of `k`, whether the producer rendered it
+  ahead or the callback rendered it on the miss: the ring is a **prefetch cache, not the
+  clock**, so an offline bounce is deterministic and equals `owb project render --music`
+  sample for sample. With no document loaded (no ring entry and no source) the callback
+  repeats the last valid frame and bumps the underrun counter (architecture §6); a seek
+  that lands behind frames rendered ahead clears the ring so the producer restarts in
+  order. In steady playback the ring is ahead: no lock and no render in the callback.
 - **Producer** (`producer::Producer`): renders ring entries ahead of the beat from the
   compiled timeline, nudged by the audio side's `want` index; a seek bumps `epoch` and
-  re-lines it up. It holds the document lock the host-side state load also takes; the
-  audio callback never touches it.
+  re-lines it up. It holds the document lock the host-side state load and the audio-side
+  render-on-miss path also take. It is an optimisation: correctness never depends on it
+  being on time.
 - **Transport stopped**: the cursor holds on the frame of the stop position and the frame
   loops (a held picture) while the music input keeps being mixed. Scrubbing the playhead
   while stopped jumps to the frame under the playhead.
@@ -136,13 +144,18 @@ music 0.7) or use the DAW's gain staging / limiter after the plugin.
 
 ## Tests
 
-`cargo test -p owb-mix-plug` — 22 host-free tests (no DAW, no audio device): the block
+`cargo test -p owb-mix-plug` — 26 host-free tests (no DAW, no audio device): the block
 cursor and frame map (beat-0 play, frame roll, seek jump, backward seek recovery,
 starvation repeat, stopped hold, no-document music pass-through, non-finite input, gain
 ramp, post-mix tap), the producer (lookahead, seeks, idle when stopped), document + state
 round-trip with a refused malformed document, the layout/params/pin, the CC mapping (CC
 20..=23 → the four gains, 0..=2.0, overrides over the parameters), the preview raster
-(post-mix pixel for pixel, not the shape alone, settings validation), and
+(post-mix pixel for pixel, not the shape alone, settings validation),
 `live_output_matches_the_offline_rule_sample_for_sample` — the whole live path driven over
 three frames of the fixture against the offline `frame k ↔ (k+0.5)·bpf, bed k·n..k·n+n`
-rule.
+rule — and the render-on-miss determinism set:
+`a_missed_frame_is_rendered_at_the_frame_centre_not_repeated` (empty ring, block 128 and
+1024, every sample equals the offline rule), `the_frame_source_does_not_change_the_output`
+(ring-filled vs inline-rendered, per-sample bit-identical), `grid_beat_is_the_offline_render_beat`
+and `a_timeline_with_unsorted_oscillations_matches_the_sorted_one` (the cue→oscillation map
+is by name).
