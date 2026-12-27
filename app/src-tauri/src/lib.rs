@@ -203,6 +203,27 @@ pub struct Engine {
     /// one resolved value per `owb-params` id, defaults until written or seeded by a
     /// compiled document's `xform` node (see [`Engine::set_param`]).
     params: params::ParamValues,
+    /// The preview's music bed (`project_render` with `music`): loaded once per path at
+    /// `LIVE_FS` and reused while the path is unchanged.
+    music_bed: Option<(String, owb_audio::music::MusicBed)>,
+}
+
+/// The music bed for a preview render: loaded at `LIVE_FS` (the rate the live runner
+/// converts its bed to) and cached by path — a new path replaces the cached bed.
+fn music_bed_for<'a>(
+    cache: &'a mut Option<(String, owb_audio::music::MusicBed)>,
+    path: &str,
+) -> Result<&'a owb_audio::music::MusicBed, String> {
+    let stale = !matches!(cache, Some((cached, _)) if cached == path);
+    if stale {
+        let bed = owb_audio::music::MusicBed::load(Path::new(path), LIVE_FS)
+            .map_err(|err| format!("music {err}"))?;
+        *cache = Some((path.to_string(), bed));
+    }
+    cache
+        .as_ref()
+        .map(|(_, bed)| bed)
+        .ok_or_else(|| "music bed missing".to_string())
 }
 
 /// What the simulator instance was built for. A change here rebuilds `sim` and rewinds
@@ -592,6 +613,21 @@ pub struct ProjectRenderRequest {
     pub halo: Option<f64>,
     #[serde(default)]
     pub persistence: Option<f64>,
+    /// Music bed path (`music`): when set the frame is summed with the bed slice
+    /// `k·n .. k·n+n` before the tube — the preview draws the post-mix signal the device
+    /// was fed (the same `mix_into` the live runner runs).
+    #[serde(default)]
+    pub music: Option<String>,
+    /// Per-channel gain on the shape pair `[X, Y]` (default 1,1).
+    #[serde(default)]
+    pub mix_shape: Option<[f32; 2]>,
+    /// Per-channel gain on the music pair `[left, right]` (default 1,1).
+    #[serde(default)]
+    pub mix_music: Option<[f32; 2]>,
+    /// The live frame index for the bed slice (`live_status.frames − 1`); absent (a
+    /// scrubbed beat) falls back to `floor(beat / bpf)`.
+    #[serde(default)]
+    pub mix_frame: Option<u64>,
 }
 
 /// The header of a `project_render` reply — the `render_raw` payload layout
@@ -2325,6 +2361,7 @@ impl Engine {
             last_res,
             last_image_frame,
             last_preview_downsampled,
+            music_bed,
             ..
         } = self;
         let session = project
@@ -2378,8 +2415,27 @@ impl Engine {
 
         // 1. The frame, from the project engine (the CLI's oracle for the same beat).
         let t_eval = Instant::now();
-        let frame = session.engine.frame_at(req.beat)?;
+        let mut frame = session.engine.frame_at(req.beat)?;
         let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+
+        // 1b. The music bed (`music`): the preview draws the post-mix signal. Frame k takes
+        // bed samples k·n .. k·n+n with the live runner's own index (`mixFrame` = the live
+        // frame count − 1), so the picture is the pair the device was fed; a scrubbed beat
+        // with no live index falls back to floor(beat / bpf), bpf = n/LIVE_FS·bpm/60.
+        if let Some(path) = req.music.as_deref() {
+            let gains = owb_dsp::mix::MixGains::new(
+                req.mix_shape.unwrap_or([1.0, 1.0]),
+                req.mix_music.unwrap_or([1.0, 1.0]),
+            );
+            let bpf = frame.n as f64 / LIVE_FS * (bpm / 60.0);
+            let k = match req.mix_frame {
+                Some(k) => k,
+                None if bpf > 0.0 => ((req.beat / bpf) + 1.0e-9).floor().max(0.0) as u64,
+                None => 0,
+            };
+            let bed = music_bed_for(music_bed, path)?;
+            owb_dsp::mix::mix_into(&mut frame.xy, bed.frame(k, frame.n), gains);
+        }
 
         // 2. The tube: the cue's look, the project's profile, the request's overrides.
         let mut profile = ScopeProfile::by_name(&profile_name)
@@ -2605,6 +2661,12 @@ pub struct LiveStatus {
     pub bpm: f64,
     /// The opened device (`"name" (id)`), when not dry.
     pub device: Option<String>,
+    /// The music bed path the run mixes (`LiveOptions.music`), when one is set.
+    pub music: Option<String>,
+    /// The shape gains the run mixes with (present with `music`).
+    pub mix_shape: Option<[f32; 2]>,
+    /// The music gains the run mixes with (present with `music`).
+    pub mix_music: Option<[f32; 2]>,
     pub midi_port: Option<String>,
     /// The bound OSC port (`0` = off); the listener is loopback-only.
     pub osc_port: u16,
@@ -2640,6 +2702,9 @@ impl Default for LiveStatus {
             quantise: "beat".to_string(),
             bpm: 0.0,
             device: None,
+            music: None,
+            mix_shape: None,
+            mix_music: None,
             midi_port: None,
             osc_port: 0,
             beat: 0.0,
@@ -2764,6 +2829,9 @@ struct LiveRunner {
     underruns: u64,
     /// The music bed (`music`), already converted to `LIVE_FS`; `None` = shape only.
     music: Option<owb_audio::music::MusicBed>,
+    /// The bed's path as given (`music`), published in `LiveStatus` so the preview can
+    /// draw the post-mix signal the device is fed.
+    music_path: Option<String>,
     /// The mixer gains (`mixShape` / `mixMusic`, default 1,1 each).
     mix_gains: owb_dsp::mix::MixGains,
 }
@@ -2820,6 +2888,7 @@ impl LiveRunner {
             ),
             None => None,
         };
+        let music_path = options.music.clone();
         let mix_shape = options.mix_shape.unwrap_or([1.0, 1.0]);
         let mix_music = options.mix_music.unwrap_or([1.0, 1.0]);
         for (name, g) in [
@@ -2892,6 +2961,7 @@ impl LiveRunner {
             device: None,
             underruns: 0,
             music,
+            music_path,
             mix_gains,
         })
     }
@@ -3063,6 +3133,9 @@ impl LiveRunner {
             quantise: quantise_name(self.quantise).to_string(),
             bpm,
             device: self.device.clone(),
+            music: self.music_path.clone(),
+            mix_shape: self.music_path.as_ref().map(|_| self.mix_gains.shape),
+            mix_music: self.music_path.as_ref().map(|_| self.mix_gains.music),
             midi_port: self.midi.as_ref().map(|(_, port)| port.clone()),
             osc_port: self.osc_port,
             beat,
@@ -5115,6 +5188,10 @@ mod tests {
             bloom: None,
             halo: None,
             persistence: None,
+            music: None,
+            mix_shape: None,
+            mix_music: None,
+            mix_frame: None,
         }
     }
 
@@ -7399,5 +7476,51 @@ mod tests {
             ..LiveOptions::default()
         };
         assert!(LiveRunner::prepare(&path, &orphan).is_err());
+    }
+
+    /// The preview pane draws the post-mix signal: `project_render` with `music` sums the
+    /// live bed slice (frame k = `mixFrame`) into the frame before the tube.
+    #[test]
+    fn project_render_preview_draws_the_post_mix_signal() {
+        let path = showcase_path();
+        let mut e = Engine::new();
+        e.project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+        let bed = std::env::temp_dir().join(format!(
+            "owb-gui-preview-bed-{}.wav",
+            std::process::id()
+        ));
+        write_bed_wav(&bed, 96_000, 5_000);
+
+        let plain = e.project_frame_raw(&project_req(0.0)).expect("plain render");
+        let mut req = project_req(0.0);
+        req.music = Some(bed.to_string_lossy().into_owned());
+        req.mix_frame = Some(0);
+
+        // Music gain 0: the same shape-only picture.
+        req.mix_shape = Some([1.0, 1.0]);
+        req.mix_music = Some([0.0, 0.0]);
+        let zero = e.project_frame_raw(&req).expect("music gain 0 render");
+        assert_eq!(zero, plain, "music gain 0 leaves the shape frame");
+
+        // Shape 0, music 1: the bed alone — a different picture.
+        req.mix_shape = Some([0.0, 0.0]);
+        req.mix_music = Some([1.0, 1.0]);
+        let bed_only = e.project_frame_raw(&req).expect("bed-only render");
+        assert_ne!(
+            bed_only, plain,
+            "the preview draws the post-mix signal, not the shape"
+        );
+
+        // Both at unity: a third picture.
+        req.mix_shape = Some([1.0, 1.0]);
+        let both = e.project_frame_raw(&req).expect("mixed render");
+        assert_ne!(both, plain);
+        assert_ne!(both, bed_only);
+
+        // A bad bed path is an error, not a blank frame.
+        req.music = Some("/nonexistent/owb-preview-bed.wav".to_string());
+        assert!(e.project_frame_raw(&req).is_err());
+        let _ = std::fs::remove_file(&bed);
     }
 }

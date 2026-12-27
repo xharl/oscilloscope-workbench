@@ -120,10 +120,13 @@ mixing, so a GUI run, a CLI run and the plugin at the same frame agree sample fo
 The bed loader lives in `owb_audio::music::MusicBed` (shared by the CLI, the GUI and the
 plugin's sibling tools).
 
-Known caveat: the app's preview pane still draws the shape-only picture (`project_render`
-at the reported beat) even when a music bed is set — the device hears the mix, the panel
-shows the shape. A mixed preview there is the same `mix_into` call on that render; it is
-not wired yet.
+The preview pane draws the **post-mix** signal too: `live_status` publishes the bed path
+and gains (`music`, `mixShape`, `mixMusic`) plus the live frame counter, and the workbench
+passes `music` / `mixShape` / `mixMusic` / `mixFrame` (= `frames − 1`) on its
+`project_render` request. `Engine::project_frame_raw` loads the bed once per path (cached
+at 96 kHz) and runs the same `mix_into` with bed slice `k·n..k·n+n` before the tube — so
+the panel draws the pair the device is fed, not the shape alone. A scrubbed beat (no
+`mixFrame`) falls back to `floor(beat / bpf)`.
 
 ## Headroom
 

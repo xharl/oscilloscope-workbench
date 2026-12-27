@@ -3453,6 +3453,15 @@
       previewResolution: wbp().playing || live ? Math.min(raster, 256) : null,
       reset: Boolean(reset),
     };
+    // Live with a music bed: the pane draws the post-mix signal — the same bed slice
+    // (frame k = the live frame counter − 1) the device was fed.
+    const ls = live ? wbp().live : null;
+    if (ls && ls.music) {
+      req.music = ls.music;
+      if (ls.mixShape) req.mixShape = ls.mixShape;
+      if (ls.mixMusic) req.mixMusic = ls.mixMusic;
+      req.mixFrame = Math.max(0, Math.round(Number(ls.frames) || 0) - 1);
+    }
     // Screen-class scene look overrides ride the existing `project_render`
     // override fields for the cue the playhead is in.
     const cue = wbCueFor(wbp().beat);
