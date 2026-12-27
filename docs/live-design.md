@@ -456,6 +456,12 @@ Listens to the music and turns it into triggers/modulations:
 Both are thin shells over the same crates; two plugin entry points because a CLAP binary
 exports one plugin (`owb-plug` today → reworked as the instrument; new `owb-show-plug` crate).
 
+**Superseded (draft, 2026-12-27)** — the host-facing identity is *one* plugin: a show contains
+multiple generators and the generator parameters stay live in both modes. See
+[`plugin-design.md`](plugin-design.md): one `com.owb.owb`, `mode = instrument | show`, and the
+mixer as a generator-level setting. The split above was a `nih_export_clap!` (one id per
+cdylib) limitation, not a design decision.
+
 ## 9. Crate / file plan
 
 - `owb-graph` — `[exists]`: registry built-in modules (`text`, `fit`, `transform`, `resample`,
