@@ -210,9 +210,16 @@ generated from the `owb-params` registry or is a fixed static view over a regist
 
 - **Signal-class edits** (knobs in A–D and G, source changes, scan rows) take the **fast-seek**
   path: the snapshot is sent with `fastSeek: true`, the backend replays only the phosphor's
-  visible tail, and the `MOD · SEEK` tag (`#rackSeekTag`) shows while that frame is on screen. A
-  40 ms coalescing window batches rapid pointer moves; the next exact frame replaces the
-  fast-seek frame and clears the tag. The budget is 40 ms.
+  visible tail (12 frames at the default look — τ 50 ms × ln 48 at the 60 Hz scope rate), and
+  the `MOD · SEEK` tag (`#rackSeekTag`) shows while that frame is on screen. A 40 ms
+  coalescing window batches rapid pointer moves. The budget is 40 ms.
+  **The fast-seek path is the same whether the transport is playing or paused**: a playing edit
+  that fell back to an exact replay re-ran the whole history from frame 0 on every drag tick
+  (frame × ~2 ms at 512²: a 100–250 ms stall per tick mid-loop), which froze the preview while
+  the audible thread kept playing. While the transport runs, the fast-seek stays for the rest
+  of the drag (the 300 ms idle converge is deferred to Space-stop / export — an exact replay
+  from frame 0 mid-playback would stall the loop); paused, the exact frame follows the 300 ms
+  idle window.
 - **Screen-class edits** (`look.*`, `look.kind`, `profile.kind`, `render.*`) never enter the
   audio path: they are coalesced for 30 ms and then composited as **one exact frame** from the
   current beam energy (no replay). The budget is 20 ms; the measured paused look edit in the

@@ -2,6 +2,22 @@
 
 All notable changes to Oscilloscope Workbench. Dates are UTC.
 
+## [Unreleased]
+
+### Fixed
+
+- **Rack preview froze while modulating a 3D-transform (or any signal-class) knob during
+  playback** — `fastSeek` was suppressed while the transport ran (`fastSeek: !playing && …` in
+  `buildPreviewSnapshot`, `app/web/app.js`), so every drag tick rebuilt the Rack graph and the
+  engine took the exact path: the graph recompiled, the simulator reset and frames 0…k were
+  replayed (~1.7–2 ms per frame at 512² — a 100–240 ms stall per tick at loop frames 60–119).
+  The audible `rack_play` thread renders its own loop, which is why the audio stayed clean
+  while the picture froze. Signal-class drags now always carry `fastSeek: true` — the backend
+  replays only the phosphor's visible tail (12 frames at the default look) — and the 300 ms
+  idle converge to an exact replay is deferred while the transport runs (an exact replay from
+  frame 0 mid-playback would stall the loop); Space-stop and Export PNG still send the exact
+  `fastSeek: false` frame. `docs/gui.md` (*Edit classes and fast seek*) updated.
+
 ## [v0.3.0-beta.1] - 2026-12-28
 
 ### Added
