@@ -583,6 +583,9 @@
   color: var(--pl-ink-3);
   white-space: nowrap;
 }
+.rk-audioline.is-muted {
+  color: var(--pl-red);
+}
 .rk-flow {
   height: 28px;
   margin-top: 14px;

@@ -6,6 +6,35 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Audible Rack play and mute** (`owb-rack-play`, `docs/rack-mixer.md` §3–§4):
+  - `rack_play_start { request, options }` / `rack_play_update { request }` /
+    `rack_play_mute { muted }` / `rack_play_stop` / `rack_play_status` — the Rack's live
+    twin of `render_rack`: a paced `owb-rack-play` thread renders the frame loop
+    (`rack_graph` at frame `k` → evaluate → mix → stereo samples), mixes channel B (a
+    stereo WAV bed) with `owb_project::rack::mix_gains` through the 5 ms `RampedGains`
+    ramp and writes to `CpalSink` (its SPSC ring and stereo-linked rate-fallback
+    resampler) or to `NullSink` when `options.dry`. `options` is
+    `{ device?, dry?, fromFrame? }`; a refusal (bad bed, unknown device, a `stream`
+    source, a graph that does not compile) is the `Err` of `rack_play_start` and nothing
+    runs.
+  - `RackPlayStatus { running, muted, dry, device, fs, n, fps, frame, frames, bufferedMs,
+    dropouts, underruns, error, mix }` with
+    `mix = { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns,
+    overruns }`. `rack_play_update` swaps the request snapshot at the next frame boundary
+    (a gain/fader/law change only retargets the ramp; a source/values change recompiles
+    the graph there); `rack_play_mute` ramps the gain target to zero (and back) over 5 ms
+    while the frame counter keeps rising; `mix.mute` on the start request seeds the live
+    mute flag (a saved muted oscillation starts muted).
+  - Rack transport: `Space` / Play opens the configured output (`audioOutputDevice`,
+    default output otherwise) and starts the play thread beside the preview; the frame
+    counter and the playing preview follow `rack_play_status` (~15 Hz); `M` / `MUTE`
+    toggles `rack_play_mute` (the `MUTED` badge and the flat centre preview trace follow
+    `state.mix.mute`, which stays the document's saved mute); the audio-state line under
+    the CRT reads `audio: default output · 60 fps` / `muted` / `preview only — <error>`;
+    a refused start leaves the preview running; a Settings output-device change restarts
+    the thread on the new device; leaving the Rack for SEQ or closing the window stops
+    it.
+
 - **MIDI CC control path (engine)** (`owb-control::midi_live`, `owb-project::cc`):
   - `CcTap` — a lock-free, allocation-free CC tap: an `[AtomicU16; 2048]` latest-value
     table (16 channels × 128 CC numbers, `u16::MAX` = never seen) plus a global sequence
