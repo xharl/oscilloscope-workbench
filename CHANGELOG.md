@@ -6,6 +6,28 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Preview frame transport** (`app/src-tauri/src/preview.rs`, `app/web/preview-worker.js`,
+  `app/web/app.js`): the live preview is pushed from a paced Rust thread instead of polled.
+  New Tauri commands `preview_start` / `preview_update` / `preview_stop` / `preview_ack` (the
+  existing commands are unchanged). Frames travel over a `Channel<InvokeResponseBody>` as
+  `InvokeResponseBody::Raw` payloads `[u32 LE header_len][header JSON][RGBA8 pixels]`
+  (alpha 255) carrying frame index, beat, achieved fps, rasters, byte count, the mixer gain
+  echo (`gains` / `mute`), the `cc` echo list and the render timings. One frame in flight
+  (acknowledged by the page, released after a 750 ms timeout so a lost ack cannot stall the
+  preview). One deadline grid at `render.preview_fps`: an overrun drops ticks instead of
+  catching up, and a paused snapshot renders one frame on demand when `preview_update`
+  arrives. `preview_start` reuses `RenderRequest` / `ProjectRenderRequest`; the Rack graph
+  is held static with `motion.preset` off so the engine's motion tracks run per frame without
+  recompiling the plan or replaying the simulator. `render_raw` and `project_render` keep
+  their RGB8 payloads for export and tests.
+  The front end transfers each received `ArrayBuffer` to `preview-worker.js`, which wraps
+  the pixels in an `ImageData` view (no copy, no pixel loop) and paints the OffscreenCanvas
+  coalesced to one draw per animation frame (newest frame wins); the main thread parses the
+  header only and writes no DOM during playback. Stage canvases are extra draw targets of
+  the same worker; without `OffscreenCanvas`/Worker the page falls back to a main-thread
+  `putImageData`. `profile_note` rows now carry `sendMs`, a nested `header`
+  (`fps`, `frame`, `imageBytes`, `previewRes`, `simRes`, `backendMs`, `drawMs`), the mixer
+  echo and the beat, which `perf/gui_profile.py` already parses.
 - **GUI plate layer**: `app/web/plate.css` and `app/web/plate.js` — the light anodized-aluminium
   token stylesheet (Archivo + JetBrains Mono bundled as woff2 with OFL texts) and plain-DOM
   component factories (knob, stepped switch, rocker, keycap, LCD, panel, strip, screen inset,
