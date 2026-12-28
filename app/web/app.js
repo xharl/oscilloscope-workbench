@@ -105,6 +105,18 @@
     tube: null,
     frame: 0,
     playing: false,
+    // Audible Rack play thread (`rack_play_*`): `running` is the thread, `status` its
+    // last polled snapshot, `error` a refused start (the preview keeps running and the
+    // audio line says `preview only — <error>`). The frame counter follows the thread.
+    rackPlay: {
+      running: false,
+      status: null,
+      error: null,
+      deviceLabel: 'default output',
+      gen: 0,
+      timer: 0,
+      muted: false,
+    },
     customGraph: null, // parsed object when loaded/applied JSON owns the graph
     profileLog: false,
     perf: {
@@ -791,6 +803,10 @@
         return;
       }
       const snap = buildPreviewSnapshot('rack');
+      // The audible play thread gets the same edit: its snapshot swaps at the next
+      // frame boundary (a gain/law change retargets the 5 ms ramp; a source/values
+      // change recompiles the graph there).
+      syncRackPlayRequest();
       if (pv.active && pv.surface === 'rack' && pv.channel) {
         queuePreviewUpdate(snap);
       } else {
@@ -851,11 +867,14 @@
     setRunState('busy', 'RENDERING');
     updateTransport();
     renderNow();
+    // Audible Play: the same Space starts the Rack play thread (`rack_play_start`).
+    startRackPlayAudio();
   }
 
   function stopPlay(rerender = true) {
     if (!state.playing) return;
     state.playing = false;
+    stopRackPlayAudio();
     state.perf.arrivals = [];
     state.perf.liveFps = 0;
     flushPerfNotes();
@@ -882,6 +901,239 @@
   function togglePlay() {
     if (state.playing) stopPlay();
     else startPlay();
+  }
+
+  // ───────────────────────── Rack audio transport ─────────────────────────
+  // Space/Play starts the audible play thread (`rack_play_start`) beside the preview;
+  // the transport frame counter and the playing preview follow the thread's
+  // `rack_play_status` poll (~15 Hz). A refused start never blocks the transport: the
+  // preview keeps its own timer and the audio line carries the error
+  // (`preview only — <error>`). `M` / `MUTE` toggles `rack_play_mute`; the document's
+  // `mix.mute` seeds the thread at start (a saved muted oscillation starts muted).
+
+  function rackPlayDeviceLabel() {
+    const id = appSettings.audioOutputDevice;
+    if (!id) return 'default output';
+    const devices = wbp().liveDevices || [];
+    const dev = devices.find((d) => d && d.id === id);
+    return (dev && dev.name) || String(id);
+  }
+
+  function updateRackAudioLine() {
+    const el = $('#rackAudioLine');
+    if (!el) return;
+    const rp = state.rackPlay;
+    let text;
+    if (state.playing) {
+      if (rp.running) {
+        if (rp.muted) text = 'muted';
+        else {
+          const fps = Math.round(Number(rp.status && rp.status.fps)
+            || (96000 / Math.max(1, sampleBudget())) || 60);
+          text = `audio: ${rp.deviceLabel || 'default output'} \u00b7 ${fps} fps`;
+        }
+      } else if (rp.error) {
+        text = `preview only \u2014 ${truncateText(rp.error, 44)}`;
+      } else {
+        text = 'audio: starting\u2026';
+      }
+    } else {
+      text = `audio: preview only \u00b7 ${Math.round(Number(state.preview.playFps) || 10)} fps`;
+    }
+    if (el.textContent !== text) el.textContent = text;
+    const title = rp.error ? rp.error : (rp.status && rp.status.device ? String(rp.status.device) : '');
+    if (el.title !== title) el.title = title;
+    el.classList.toggle('is-muted', text === 'muted');
+  }
+
+  function stopRackPlayAudio() {
+    const rp = state.rackPlay;
+    rp.gen++;
+    if (rp.timer) {
+      clearTimeout(rp.timer);
+      rp.timer = 0;
+    }
+    const wasRunning = rp.running;
+    rp.running = false;
+    rp.status = null;
+    rp.error = null;
+    rp.muted = Boolean(state.mix.mute);
+    if (wasRunning) invoke('rack_play_stop').catch(() => {});
+    updateRackAudioLine();
+  }
+
+  // A device change while playing: stop the old thread through the next
+  // `rack_play_start` (which joins the previous run) and start on the new device.
+  function restartRackPlayAudio() {
+    if (!state.playing) return;
+    const rp = state.rackPlay;
+    rp.gen++;
+    if (rp.timer) {
+      clearTimeout(rp.timer);
+      rp.timer = 0;
+    }
+    rp.running = false;
+    rp.status = null;
+    rp.error = null;
+    startRackPlayAudio();
+  }
+
+  async function startRackPlayAudio() {
+    const rp = state.rackPlay;
+    const gen = ++rp.gen;
+    rp.error = null;
+    rp.running = false;
+    rp.status = null;
+    rp.muted = Boolean(state.mix.mute);
+    rp.deviceLabel = rackPlayDeviceLabel();
+    updateRackAudioLine();
+    const request = rackGraphRequest();
+    const options = {
+      device: appSettings.audioOutputDevice || null,
+      dry: false,
+      fromFrame: Math.max(0, Math.round(Number(state.frame) || 0)),
+    };
+    try {
+      const status = await invoke('rack_play_start', { request, options });
+      if (gen !== rp.gen || !state.playing) {
+        // Stopped or restarted while the thread was opening: do not leave it playing.
+        invoke('rack_play_stop').catch(() => {});
+        return;
+      }
+      rp.running = true;
+      rp.status = status || null;
+      if (status && typeof status.muted === 'boolean') rp.muted = status.muted;
+      updateRackAudioLine();
+      scheduleRackPlayPoll(gen);
+    } catch (err) {
+      if (gen !== rp.gen) return;
+      rp.running = false;
+      rp.error = errText(err);
+      updateRackAudioLine();
+      logUi(`rack audio unavailable \u2014 ${rp.error}`);
+    }
+  }
+
+  function scheduleRackPlayPoll(gen) {
+    const rp = state.rackPlay;
+    if (rp.timer) clearTimeout(rp.timer);
+    const tick = async () => {
+      rp.timer = 0;
+      if (gen !== rp.gen || !rp.running) return;
+      try {
+        const status = await invoke('rack_play_status');
+        if (gen !== rp.gen) return;
+        applyRackPlayStatus(status);
+      } catch (err) {
+        if (gen !== rp.gen) return;
+        rp.running = false;
+        rp.error = errText(err);
+        updateRackAudioLine();
+        return;
+      }
+      if (gen === rp.gen && rp.running) rp.timer = setTimeout(tick, 66);
+    };
+    rp.timer = setTimeout(tick, 66);
+  }
+
+  // The frame readout + scrub follow the play thread without a full transport redraw
+  // (text is written only when it changed).
+  function syncRackPlayFrame(frame) {
+    const loop = Math.max(1, Math.round(Number(state.motion.loop) || 1));
+    const f = ((Math.round(Number(frame) || 0) % loop) + loop) % loop;
+    if (f === state.frame) return;
+    state.frame = f;
+    const tl = $('#timeline');
+    if (tl && Number(tl.value) !== f) tl.value = String(f);
+    const ratio = loop > 1 ? Math.min(1, Math.max(0, f / (loop - 1))) : 0;
+    const pct = `${(ratio * 100).toFixed(2)}%`;
+    const fill = $('#rkScrubFill');
+    if (fill && fill.style.width !== pct) fill.style.width = pct;
+    const thumb = $('#rkScrubThumb');
+    if (thumb && thumb.style.left !== pct) thumb.style.left = pct;
+    setText('#frameReadout', `FRAME ${String(f).padStart(3, '0')} / ${loop - 1}`);
+  }
+
+  function applyRackPlayStatus(status) {
+    const rp = state.rackPlay;
+    if (!status || typeof status !== 'object') return;
+    if (status.running === false) {
+      // The thread ended by itself (an error or a device that went away): the preview
+      // keeps its own timer and the line carries the reason.
+      rp.running = false;
+      rp.status = status;
+      rp.error = status.error || 'audio stopped';
+      updateRackAudioLine();
+      return;
+    }
+    rp.status = status;
+    // The frame counter and the preview follow the thread's frame.
+    const loop = Math.max(1, Math.round(Number(state.motion.loop) || 1));
+    const frame = Math.abs(Math.round(Number(status.frame) || 0)) % loop;
+    syncRackPlayFrame(frame);
+    updateRackAudioLine();
+    // The playing preview follows the thread's frame: keep it on the frame the play
+    // thread last rendered (a drift of a frame or two from the preview's own grid is
+    // corrected here).
+    if (state.playing && pv.active && pv.surface === 'rack') {
+      const shown = pv.lastHeader && pv.lastHeader.surface === 'rack'
+        ? Number(pv.lastHeader.frame) : -1;
+      if (shown !== frame) queuePreviewUpdate(buildPreviewSnapshot('rack'));
+    }
+  }
+
+  // Coalesce the play thread's snapshot updates to one `rack_play_update` per task.
+  let rackPlayUpdatePending = false;
+
+  function syncRackPlayRequest() {
+    if (!state.rackPlay.running) return;
+    if (rackPlayUpdatePending) return;
+    rackPlayUpdatePending = true;
+    queueMicrotask(() => {
+      rackPlayUpdatePending = false;
+      if (!state.rackPlay.running) return;
+      const request = rackGraphRequest();
+      invoke('rack_play_update', { request }).catch(() => {});
+    });
+  }
+
+  function setMixMute(muted) {
+    const next = Boolean(muted);
+    if (next === Boolean(state.mix.mute)) {
+      syncMixUi();
+      return;
+    }
+    state.mix.mute = next;
+    state.rackPlay.muted = next;
+    syncMixUi();
+    syncRackPreviewMute();
+    updateRackAudioLine();
+    if (state.playing && state.rackPlay.running) {
+      invoke('rack_play_mute', { muted: next })
+        .then((status) => {
+          if (status && state.rackPlay.running && status.running !== false) {
+            state.rackPlay.status = status;
+            updateRackAudioLine();
+          }
+        })
+        .catch((err) => logUi(`rack mute failed \u2014 ${errText(err)}`));
+    }
+    logUi(next ? 'mute on' : 'mute off');
+  }
+
+  function toggleMute() {
+    setMixMute(!state.mix.mute);
+  }
+
+  // The preview draws the muted output as the flat centre trace (`[0, 0]` mix gains):
+  // re-send the snapshot while playing, or re-render the paused frame.
+  function syncRackPreviewMute() {
+    if (!state.booted) return;
+    if (state.playing) {
+      if (pv.active && pv.surface === 'rack') queuePreviewUpdate(buildPreviewSnapshot('rack'));
+    } else if (!state.workbench) {
+      scheduleRender(0);
+    }
   }
 
   function toggleLoop() {
@@ -1250,7 +1502,10 @@
         looping: Boolean(header.looping),
       });
     } else {
-      state.frame = Math.max(0, Math.round(Number(header.frame) || 0));
+      // While the audible play thread runs it owns the frame counter and the preview
+      // follows it (the `rack_play_status` poll); the preview's own frame index is
+      // only authoritative for the preview-only transport.
+      if (!state.rackPlay.running) state.frame = Math.max(0, Math.round(Number(header.frame) || 0));
       const meta = headerToMeta(header);
       state.lastShown = meta;
       state.lastResp = meta;
@@ -2030,10 +2285,10 @@
     let msg;
     if (state.rackUiError) {
       msg = `ERROR · ${truncateText(state.rackUiError.msg, 46)}`;
-    } else if (state.runKind === 'busy') {
-      msg = `RENDERING · ${state.motion.loop} FR`;
     } else if (state.playing) {
       msg = `PLAYING · ${state.motion.loop} FR · LOOP ${state.loop ? 'ON' : 'OFF'}`;
+    } else if (state.runKind === 'busy') {
+      msg = `RENDERING · ${state.motion.loop} FR`;
     } else if (!sourceChosen()) {
       msg = 'READY · NO SOURCE';
     } else if (rackUi.lastNote) {
@@ -2920,7 +3175,7 @@
     const loopSpec = paramSpecs.get('motion.loop');
     const loop = Math.max(1, Math.round(loopSpec ? val('motion.loop') : (state.motion.loop || 1)));
     setText('#rackFactLoop', `${(loop * samples / 96000).toFixed(3)} s · ${loop} fr`);
-    setText('#rackAudioLine', `audio: preview only · ${Math.round(Number(state.preview.playFps) || 10)} fps`);
+    updateRackAudioLine();
     updateMixReadout();
     syncRenderMixerLine();
     updateRackContext();
@@ -3060,8 +3315,12 @@
     if (rackUi.status && typeof rackUi.status.setMuted === 'function') {
       rackUi.status.setMuted(Boolean(mix.mute));
     }
+    if (rackUi.muteKey && typeof rackUi.muteKey.setOn === 'function') {
+      rackUi.muteKey.setOn(Boolean(mix.mute));
+    }
     updateMixReadout();
     syncRenderMixerLine();
+    updateRackAudioLine();
   }
 
   function afterMixChanged() {
@@ -3407,11 +3666,11 @@
         id: 'mute',
         label: 'MUTE',
         sub: 'M',
-        disabled: true,
-        onClick: () => {},
+        on: Boolean(state.mix.mute),
+        onClick: () => toggleMute(),
       });
       muteKey.el.id = 'rackMuteKeyBtn';
-      muteKey.el.title = 'Audio mute arrives with the audio transport';
+      muteKey.el.title = 'Mute the Rack output (M)';
       $('#rackMuteKey').appendChild(muteKey.el);
       rackUi.muteKey = muteKey;
     }
@@ -3918,6 +4177,7 @@
     sel.appendChild(dflt);
     try {
       const devices = await invoke('live_devices');
+      wbp().liveDevices = devices;
       for (const dev of devices) {
         const opt = document.createElement('option');
         opt.value = dev.id;
@@ -3949,6 +4209,7 @@
     const resSel = $('#settingsPreviewRes');
     const fpsIn = $('#settingsPreviewFps');
     const deviceSel = $('#settingsAudioDevice');
+    const prevDevice = appSettings.audioOutputDevice;
     const resSpec = paramSpecs.get('render.raster');
     const fpsSpec = paramSpecs.get('render.preview_fps');
     const rasterRaw = resSel && resSel.value;
@@ -3982,6 +4243,9 @@
       appSettings = { ...settings };
       syncSettingsControls();
       setText('#settingsStatus', 'saved');
+      // A device change while the Rack is audible restarts the play thread on the new
+      // output (`rack_play_start` joins the previous run).
+      if (prevDevice !== settings.audioOutputDevice && state.playing) restartRackPlayAudio();
     } catch (err) {
       setText('#settingsStatus', `save failed — ${errText(err)}`);
     }
@@ -3990,6 +4254,7 @@
   async function resetSettingsToDefaults() {
     const resSpec = paramSpecs.get('render.raster');
     const fpsSpec = paramSpecs.get('render.preview_fps');
+    const prevDevice = appSettings.audioOutputDevice;
     try {
       const resIdx = rasterIndexFor(DEFAULT_SETTINGS.previewRes);
       const fps = clampPreviewFps(DEFAULT_SETTINGS.previewFps);
@@ -4010,6 +4275,7 @@
       const sel = $('#settingsAudioDevice');
       if (sel) sel.value = '';
       setText('#settingsStatus', 'reset to defaults');
+      if (prevDevice !== null && state.playing) restartRackPlayAudio();
     } catch (err) {
       setText('#settingsStatus', `reset failed — ${errText(err)}`);
     }
@@ -4846,6 +5112,12 @@
 
     // Unsaved Show edits warn before the window closes too (J5; no-op when clean).
     window.addEventListener('beforeunload', (e) => {
+      // Closing the window stops the audible Rack play thread (best effort: the process
+      // exit drops the thread too).
+      if (state.rackPlay.running) {
+        state.rackPlay.running = false;
+        invoke('rack_play_stop').catch(() => {});
+      }
       if (!wbp().dirty) return;
       e.preventDefault();
       e.returnValue = '';
@@ -4907,6 +5179,9 @@
             e.preventDefault();
             if (state.playing) stopPlay(false);
             resetFrame();
+          } else if (e.code === 'KeyM' && !e.shiftKey) {
+            e.preventDefault();
+            toggleMute();
           }
         } else if (e.code === 'Space') {
           e.preventDefault();
@@ -4951,10 +5226,15 @@
         openRender();
         return;
       }
-      // Rack keyboard map: L toggles the loop, S opens Settings.
+      // Rack keyboard map: L toggles the loop, M the output mute, S opens Settings.
       if (e.code === 'KeyL' && !e.shiftKey) {
         e.preventDefault();
         toggleLoop();
+        return;
+      }
+      if (e.code === 'KeyM' && !e.shiftKey) {
+        e.preventDefault();
+        toggleMute();
         return;
       }
       if (e.code === 'KeyS' && !e.shiftKey) {

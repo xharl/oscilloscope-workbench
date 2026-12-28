@@ -51,6 +51,7 @@ use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
 pub mod params;
 pub mod preview;
+pub mod rack_play;
 pub mod render;
 pub mod settings;
 
@@ -4305,6 +4306,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(engine)
         .manage(preview)
+        .manage(rack_play::RackPlayHandle::new())
         .manage(LiveHandle::new())
         .manage(render::RenderHandle::default())
         .invoke_handler(tauri::generate_handler![
@@ -4315,6 +4317,11 @@ pub fn run() {
             preview::preview_update,
             preview::preview_stop,
             preview::preview_ack,
+            rack_play::rack_play_start,
+            rack_play::rack_play_update,
+            rack_play::rack_play_mute,
+            rack_play::rack_play_stop,
+            rack_play::rack_play_status,
             save_rendered_png,
             load_project,
             save_project,
