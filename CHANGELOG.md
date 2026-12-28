@@ -6,6 +6,11 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **GUI plate layer**: `app/web/plate.css` and `app/web/plate.js` — the light anodized-aluminium
+  token stylesheet (Archivo + JetBrains Mono bundled as woff2 with OFL texts) and plain-DOM
+  component factories (knob, stepped switch, rocker, keycap, LCD, panel, strip, screen inset,
+  CRT, status strip), with a static component demo at `tools/plate-demo/index.html`.
+
 - **Shape × music mixer — offline parity** (`owb-dsp::mix`, `owb project render --music`):
   - `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — the mixer sums the stereo music pair
     into the shape XY pair per channel: `X = shape_x·shape[0] + music_l·music[0]`,

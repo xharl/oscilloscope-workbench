@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>OWB plate — component demo</title>
+<link rel="stylesheet" href="../../app/web/plate.css">
+<style>
+  /* demo-only placement; every component's look comes from plate.css */
+  html, body { height: 100%; }
+  .demo-body { flex: 1; min-height: 0; margin-top: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .demo-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: 400px 1fr 400px; column-gap: 20px; align-items: start; }
+  .demo-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+  .demo-center { align-items: center; }
+  .demo-kgrid { display: grid; grid-template-columns: repeat(2, 1fr); row-gap: 8px; column-gap: 8px; align-items: start; }
+  .demo-kgrid .pl-ctl { width: auto; }
+  .demo-keys { display: flex; align-items: center; gap: 8px; }
+  .demo-crt { margin: 0 auto; }
+  .demo-flow { width: 100%; }
+  .demo-full { width: 100%; }
+  .demo-inline { display: flex; align-items: center; gap: 12px; width: 100%; }
+  .demo-trace { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body class="pl-root">
+<div class="pl-app pl-app--1440">
+  <div class="pl-plate">
+    <i class="pl-screw pl-screw--tl"></i>
+    <i class="pl-screw pl-screw--tr"></i>
+    <i class="pl-screw pl-screw--bl"></i>
+    <i class="pl-screw pl-screw--br"></i>
+
+    <header class="pl-head">
+      <div class="pl-brand">
+        <span class="pl-badge"><img src="../../app/web/favicon-48x48.png" alt="OWB badge"></span>
+        <span>
+          <span class="pl-wm">OWB</span>
+          <span class="pl-tag">Oscilloscope Workbench</span>
+        </span>
+      </div>
+      <span class="pl-model"><b>OWB 2400</b><i>XY scope · P31</i></span>
+      <div class="pl-grow demo-keys" id="lcd-slot" style="justify-content:center"></div>
+      <div class="pl-head-r" id="head-r"></div>
+    </header>
+
+    <div class="demo-body">
+      <div class="demo-grid">
+        <div class="demo-col" id="col-left"></div>
+        <div class="demo-col demo-center" id="col-center"></div>
+        <div class="demo-col" id="col-right"></div>
+      </div>
+      <div id="status-slot"></div>
+    </div>
+  </div>
+</div>
+
+<script src="../../app/web/plate.js"></script>
+<script>
+(function () {
+  'use strict';
+  var P = window.OWBPlate;
+  var $ = function (id) { return document.getElementById(id); };
+
+  function fmt2(v) { return v.toFixed(2); }
+  function fmtDeg(v) { return v.toFixed(0) + '\u00b0'; }
+
+  /* ---- header LCD (the only text-entry surface) ---- */
+  var lcd = P.lcd({ text: 'FIT.MARGIN 0.08' });
+  $('lcd-slot').appendChild(lcd.el);
+
+  function showOnLcd(key, valueText) {
+    lcd.setKey(key);
+    lcd.setValue(valueText);
+  }
+
+  function editKnob(key) {
+    return function (ctx) {
+      lcd.setKey(key);
+      lcd.typeValue({ initial: ctx.initial, onCommit: ctx.commit });
+    };
+  }
+
+  /* ---- header: rocker RACK | SEQ, keycaps, PWR ---- */
+  var surface = P.rocker({
+    id: 'surface',
+    label: 'Surface',
+    options: ['RACK', 'SEQ'],
+    value: 'RACK'
+  });
+  $('head-r').appendChild(surface.el);
+
+  ['OPEN', 'SAVE', 'RENDER', 'STAGE'].forEach(function (name) {
+    var k = P.keycap({ id: name.toLowerCase(), label: name });
+    $('head-r').appendChild(k.el);
+  });
+
+  var pwr = document.createElement('span');
+  pwr.className = 'pl-pwr';
+  var pwrLed = document.createElement('i');
+  pwrLed.className = 'pl-led pl-led--red is-on';
+  pwr.appendChild(pwrLed);
+  pwr.appendChild(document.createTextNode('PWR'));
+  $('head-r').appendChild(pwr);
+
+  /* ---- left column ---- */
+  var fitMargin = P.knob({
+    id: 'fit.margin',
+    label: 'Fit margin',
+    min: 0, max: 1, step: 0.01,
+    value: 0.25, defaultValue: 0.10,
+    size: 40,
+    format: fmt2,
+    lcd: lcd,
+    onInput: function (v) { showOnLcd('FIT.MARGIN', fmt2(v)); }
+  });
+
+  var rotate = P.knob({
+    id: 'xform.rz',
+    label: 'Rotate',
+    min: -180, max: 180, step: 1,
+    value: 0, defaultValue: 0,
+    size: 52,
+    format: fmtDeg,
+    onEdit: editKnob('XFORM.RZ'),
+    onInput: function (v) { showOnLcd('XFORM.RZ', fmtDeg(v)); }
+  });
+
+  var warp = P.knob({
+    id: 'warp.amount',
+    label: 'Warp',
+    min: 0, max: 1, step: 0.01,
+    value: 0.20, defaultValue: 0.20,
+    size: 46,
+    format: fmt2,
+    onEdit: editKnob('WARP.AMOUNT'),
+    onInput: function (v) { showOnLcd('WARP.AMOUNT', fmt2(v)); }
+  });
+
+  var hatch = P.knob({
+    id: 'hatch.spacing',
+    label: 'Hatch',
+    min: 0, max: 1, step: 0.01,
+    value: 0.05, defaultValue: 0.05,
+    size: 40,
+    format: fmt2,
+    onEdit: editKnob('HATCH.SPACING'),
+    onInput: function (v) { showOnLcd('HATCH.SPACING', fmt2(v)); }
+  });
+
+  var kgrid = document.createElement('div');
+  kgrid.className = 'demo-kgrid';
+  kgrid.appendChild(fitMargin.el);
+  kgrid.appendChild(rotate.el);
+  kgrid.appendChild(warp.el);
+  kgrid.appendChild(hatch.el);
+
+  var strip = P.strip({
+    rows: [{ label: '3D Transform \u25b8', value: 'Rx 0\u00b0 \u00b7 Ry 0\u00b0 \u00b7 Rz 0\u00b0' }]
+  });
+
+  var panelB = P.panel({
+    index: 'B',
+    title: 'Shape',
+    chip: 'SIGNAL',
+    children: [kgrid, (function () { strip.el.classList.add('pl-mt6'); return strip.el; })()]
+  });
+
+  var law = P.switch({
+    id: 'mix.law',
+    label: 'Law',
+    options: ['Linear', 'Equal power', 'Smooth'],
+    value: 'Smooth',
+    size: 34,
+    onChange: function (v) { showOnLcd('LAW', String(v).toUpperCase()); }
+  });
+
+  var loopKey = P.keycap({ id: 'loop', label: 'LOOP', on: true });
+  var muteKey = P.keycap({ id: 'mute', label: 'MUTE', sub: 'M' });
+  var play = document.createElement('button');
+  play.type = 'button';
+  play.className = 'pl-play';
+  play.setAttribute('aria-label', 'Play');
+  var tri = document.createElement('i');
+  tri.className = 'pl-tri';
+  play.appendChild(tri);
+
+  var keyRow = document.createElement('div');
+  keyRow.className = 'demo-keys pl-mt8';
+  keyRow.appendChild(play);
+  keyRow.appendChild(loopKey.el);
+  keyRow.appendChild(muteKey.el);
+
+  var slot = document.createElement('div');
+  slot.className = 'pl-slot pl-mt8';
+  slot.innerHTML = '<span class="pl-sk">Glyph</span><span class="pl-sv">crystal</span>';
+
+  var panelC = P.panel({
+    index: 'C',
+    title: 'Motion',
+    chip: 'SIGNAL',
+    children: [law.el, keyRow, slot]
+  });
+
+  var rocker3 = P.rocker({
+    id: 'mix.source',
+    label: 'Source B',
+    options: ['OFF', 'FILE', 'STREAM'],
+    value: 'FILE'
+  });
+
+  var recess = document.createElement('div');
+  recess.className = 'pl-recess pl-mt8';
+  recess.innerHTML = '<span class="pl-lg">Source B</span><span class="pl-strip-val">bed.wav</span>';
+
+  var panelG = P.panel({
+    index: 'G',
+    title: 'Mixer',
+    chip: 'SIGNAL',
+    children: [rocker3.el, recess]
+  });
+
+  $('col-left').appendChild(panelB.el);
+  $('col-left').appendChild(panelC.el);
+  $('col-left').appendChild(panelG.el);
+
+  /* ---- centre column: CRT tile, signal flow, guard block ---- */
+  function tracePath(w, h, a, b, phase) {
+    var pts = [];
+    for (var i = 0; i <= 240; i++) {
+      var t = (i / 240) * Math.PI * 2;
+      var x = w / 2 + (w * 0.36) * Math.sin(a * t + phase);
+      var y = h / 2 + (h * 0.32) * Math.sin(b * t);
+      pts.push((i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1));
+    }
+    return pts.join('');
+  }
+
+  var crtSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  crtSvg.setAttribute('viewBox', '0 0 264 264');
+  crtSvg.setAttribute('class', 'demo-trace');
+  var crtPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  crtPath.setAttribute('d', tracePath(264, 264, 3, 2, 0.7));
+  crtPath.setAttribute('fill', 'none');
+  crtPath.setAttribute('stroke', '#8ef0b4');
+  crtPath.setAttribute('stroke-width', '1.6');
+  crtPath.setAttribute('stroke-opacity', '0.92');
+  crtSvg.appendChild(crtPath);
+
+  var crt = P.crt({
+    size: 264,
+    chinLeft: 'Scene 05 \u00b7 Crystal \u00b7 beat 32.00',
+    chinRight: '264\u00b2 \u00b7 ideal-dc \u00b7 60.00 Hz',
+    children: [crtSvg]
+  });
+  crt.el.classList.add('demo-crt');
+
+  var flow = document.createElement('div');
+  flow.className = 'pl-flow demo-flow';
+  function flowStep(label, on) {
+    var s = document.createElement('span');
+    s.className = 'pl-fstep' + (on ? ' is-on' : '');
+    var led = document.createElement('i');
+    led.className = 'pl-led' + (on ? ' is-on' : '');
+    s.appendChild(led);
+    s.appendChild(document.createTextNode(label));
+    return s;
+  }
+  function arrow() {
+    var a = document.createElement('span');
+    a.className = 'pl-farrow';
+    a.textContent = '\u2192';
+    return a;
+  }
+  [['Source', false], ['Fit', false], ['Warp', false], ['Scan', false], ['Mixer', true], ['Out', false]]
+    .forEach(function (step, i) {
+      if (i) flow.appendChild(arrow());
+      flow.appendChild(flowStep(step[0], step[1]));
+    });
+
+  var guard = document.createElement('div');
+  guard.className = 'pl-guard demo-full';
+  var haz = document.createElement('i');
+  haz.className = 'pl-haz';
+  var toggle = document.createElement('i');
+  toggle.className = 'pl-toggle';
+  var gtxt = document.createElement('div');
+  gtxt.className = 'pl-guard-txt';
+  var gb = document.createElement('b');
+  gb.textContent = 'Go Live';
+  var gs = document.createElement('small');
+  gs.textContent = 'Clock internal \u00b7 quantise beat \u00b7 osc off \u00b7 loop on';
+  gtxt.appendChild(gb);
+  gtxt.appendChild(gs);
+  var goKey = P.keycap({ id: 'go', label: 'Arm', sub: 'G', className: 'pl-key--sm' });
+  guard.appendChild(haz);
+  guard.appendChild(toggle);
+  guard.appendChild(gtxt);
+  guard.appendChild(goKey.el);
+
+  $('col-center').appendChild(crt.el);
+  $('col-center').appendChild(flow);
+  $('col-center').appendChild(guard);
+
+  var orderSw = P.switch({
+    id: 'scan.order',
+    label: 'Order',
+    options: ['SOLVE', 'PRESERVE'],
+    value: 'SOLVE',
+    size: 34,
+    onChange: function (v) { showOnLcd('SCAN.ORDER', String(v)); }
+  });
+  var budgetSw = P.switch({
+    id: 'scan.budget',
+    label: 'Budget',
+    options: ['LENGTH', 'TIME WEIGHT', 'UNIFORM'],
+    value: 'LENGTH',
+    size: 34,
+    onChange: function (v) { showOnLcd('SCAN.BUDGET', String(v)); }
+  });
+  var scanRow = document.createElement('div');
+  scanRow.className = 'pl-row pl-row--spread demo-full';
+  scanRow.appendChild(orderSw.el);
+  scanRow.appendChild(budgetSw.el);
+  var panelD = P.panel({
+    index: 'D',
+    title: 'Scan',
+    chip: 'SIGNAL',
+    children: [scanRow]
+  });
+  panelD.el.classList.add('demo-full');
+  $('col-center').appendChild(panelD.el);
+
+  /* ---- right column: screen inset, output facts, triggers ---- */
+  var exposure = P.knob({
+    id: 'look.exposure',
+    label: 'Exposure',
+    min: 0, max: 5, step: 0.01,
+    value: 3.60, defaultValue: 3.60,
+    size: 40, format: fmt2,
+    onEdit: editKnob('LOOK.EXPOSURE'),
+    onInput: function (v) { showOnLcd('LOOK.EXPOSURE', fmt2(v)); }
+  });
+  var bloom = P.knob({
+    id: 'look.bloom',
+    label: 'Bloom',
+    min: 0, max: 2, step: 0.01,
+    value: 0.35, defaultValue: 0.35,
+    size: 40, format: fmt2,
+    onEdit: editKnob('LOOK.BLOOM'),
+    onInput: function (v) { showOnLcd('LOOK.BLOOM', fmt2(v)); }
+  });
+
+  var lookRow = document.createElement('div');
+  lookRow.className = 'pl-row pl-row--spread';
+  lookRow.appendChild(exposure.el);
+  lookRow.appendChild(bloom.el);
+
+  var lookKv = document.createElement('div');
+  lookKv.className = 'pl-kv pl-mt10';
+  [
+    ['Look', 'scope'], ['Profile', 'ideal-dc'],
+    ['Raster', '512\u00b2'], ['Preview fps', '10'],
+    ['Blanking', 'hard_jump']
+  ].forEach(function (pair) {
+    var row = document.createElement('div');
+    var k = document.createElement('span');
+    k.textContent = pair[0];
+    var v = document.createElement('b');
+    v.textContent = pair[1];
+    row.appendChild(k);
+    row.appendChild(v);
+    lookKv.appendChild(row);
+  });
+
+  var inset = P.screenInset({
+    index: 'E',
+    title: 'Screen \u00b7 Look',
+    chip: 'SCREEN',
+    caption: 'PREVIEW ONLY \u00b7 NEVER IN THE AUDIO',
+    children: [lookRow, lookKv]
+  });
+
+  var outKv = document.createElement('div');
+  outKv.className = 'pl-kv';
+  [
+    ['XY out', 'L = X \u00b7 R = Y'], ['Frame', '1600 smp @ 96 kHz'],
+    ['Loop', '2.000 s \u00b7 120 fr'], ['Raster', '512 \u00d7 512']
+  ].forEach(function (pair) {
+    var row = document.createElement('div');
+    var k = document.createElement('span');
+    k.textContent = pair[0];
+    var v = document.createElement('b');
+    v.textContent = pair[1];
+    row.appendChild(k);
+    row.appendChild(v);
+    outKv.appendChild(row);
+  });
+
+  var panelF = P.panel({
+    index: 'F',
+    title: 'Output',
+    chip: 'AUDIO',
+    children: [outKv]
+  });
+
+  var glowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  glowSvg.setAttribute('viewBox', '0 0 68 44');
+  var glowPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  glowPath.setAttribute('d', tracePath(68, 44, 3, 2, 1.1));
+  glowPath.setAttribute('fill', 'none');
+  glowPath.setAttribute('stroke', '#8ef0b4');
+  glowPath.setAttribute('stroke-width', '1');
+  glowPath.setAttribute('stroke-opacity', '0.9');
+  glowSvg.appendChild(glowPath);
+
+  var glasswin = document.createElement('span');
+  glasswin.className = 'pl-glasswin pl-glasswin--thumb';
+  glasswin.appendChild(glowSvg);
+
+  var cueRow = document.createElement('div');
+  cueRow.className = 'demo-inline';
+  cueRow.appendChild(glasswin);
+  var cueNote = document.createElement('span');
+  cueNote.className = 'pl-note';
+  cueNote.textContent = 'CUE 05 \u00b7 CRYSTAL';
+  cueRow.appendChild(cueNote);
+  var sigLed = document.createElement('i');
+  sigLed.className = 'pl-led is-on';
+  cueRow.appendChild(sigLed);
+  var jack = document.createElement('i');
+  jack.className = 'pl-jack';
+  cueRow.appendChild(jack);
+
+  var trg1 = document.createElement('div');
+  trg1.className = 'pl-trg pl-mt8';
+  trg1.innerHTML =
+    '<i class="pl-jack"></i>' +
+    '<span class="pl-trg-src">TRIG IN 1</span>' +
+    '<span class="pl-trg-act">\u2192 Cue <b>01</b></span>' +
+    '<i class="pl-led is-on"></i>';
+  var trg2 = document.createElement('div');
+  trg2.className = 'pl-trg';
+  trg2.innerHTML =
+    '<i class="pl-jack"></i>' +
+    '<span class="pl-trg-src">TRIG IN 2</span>' +
+    '<span class="pl-trg-act">\u2192 Cue <b>05</b></span>' +
+    '<i class="pl-led"></i>';
+
+  var panelT = P.panel({
+    index: 'T',
+    title: 'Triggers',
+    chip: 'SIGNAL',
+    children: [cueRow, trg1, trg2]
+  });
+
+  var panelA = P.panel({
+    index: 'A',
+    title: 'Source',
+    chip: 'SIGNAL',
+    children: [
+      P.rocker({ id: 'source.kind', label: 'Source', options: ['TEXT', 'FILE'], value: 'FILE' }).el,
+      (function () {
+        var n = document.createElement('div');
+        n.className = 'pl-note pl-mt6';
+        n.textContent = 'SOURCE.HEIGHT 1.00 \u2014 HIDDEN BY FIT NODE';
+        return n;
+      })()
+    ]
+  });
+
+  $('col-right').appendChild(panelA.el);
+  $('col-right').appendChild(inset.el);
+  $('col-right').appendChild(panelF.el);
+  $('col-right').appendChild(panelT.el);
+
+  /* ---- status strip ---- */
+  var status = P.statusStrip({
+    led: true,
+    message: 'READY \u00b7 9 CUES \u00b7 68.0 BEATS \u00b7 LOOP ON',
+    legend: true,
+    file: 'cold-start-showcase.owb',
+    tempo: '120.0 BPM \u00b7 4/4 \u00b7 1600 SMP/FRAME @ 96 KHZ'
+  });
+  $('status-slot').appendChild(status.el);
+})();
+</script>
+</body>
+</html>
