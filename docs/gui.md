@@ -199,8 +199,8 @@ generated from the `owb-params` registry or is a fixed static view over a regist
   the audible play thread; `←`/`→` step a frame, `Home` rewinds.
 - **States**: boot (`#bootRing` pre-frame, status `READY`); empty source (`#scopeScreen.is-empty`,
   Play disabled, `READY · NO SOURCE`); playing (`PLAYING · …`, pause glyph); paused; rendering;
-  error (red panel chip, `ERROR · …` in the strip, shared banner for project errors); no
-  project on SEQ (`#wbEmpty` `NO PROJECT` + `#wbHint`).
+  error (red panel chip, `ERROR · …` in the strip, shared banner for project errors); SEQ with
+  no document yet (`#wbEmpty` `NO PROJECT` + `#wbHint`) and the untitled empty document below.
 - **Reset**: the nameplate `RESET` key (`#rackReset`) calls `reset_params` — every registry id
   back to its spec default, the live transform to its identity, the cached plan dropped,
   controls re-seeded; `LOOK DEFAULTS` (`#btnTubeReset`) writes only the four look ids and
@@ -277,7 +277,8 @@ the same plate vocabulary.
   / n · name · bpm`). `#seqStatus` (`#seqStatusSlot`) carries the READY/flash/ERROR line, file
   cell with dirty `•` and the muted badge — the same four cells as the Rack strip.
 - **CRT** (`#seqCrtSlot`): `#wbScreen` with `.has-frame`, `#wbCanvas` (preview channel with
-  `surface:"project"`), `#wbEmpty` (`NO PROJECT`, `.boot-ring`), the OSD spans `#wbOsdCue`,
+  `surface:"project"`), `#wbEmpty` (`NO PROJECT` without a document, `EMPTY PROJECT` on the
+  untitled draft, `.boot-ring`), the OSD spans `#wbOsdCue`,
   `#wbOsdBeat`, `#wbOsdRes`, `#wbOsdProfile`, `#seqScopeHz`, `#wbBeatLine` and `#wbOsdMs`.
 - **Cue field** (`#seqCuePanel`, title `#seqCueTitle`): `+ CUE` (`#seqCueAdd`), reorder
   (`#seqCueMovePrev`/`#seqCueMoveNext`), delete (`#seqCueDel`), `+ OSC` (`#seqOscAdd`) and
@@ -301,7 +302,9 @@ the same plate vocabulary.
   made unique the same way. `oscAdd` refuses a name the project already uses, an unknown
   profile, an invalid look/motion/mix, and a graph that does not compile (checked against
   the catalog in `apply_project_edit` before the write). With no project open both buttons
-  are disabled.
+  are disabled; on the untitled empty draft they are live — they are how the draft gets its
+  first oscillation and cue. `+ CUE` needs a cue to copy, or an oscillation to point at
+  (it appends on `oscillations[0]` while the draft has no cue).
 - **Scene signal** (`#seqSigPanel`, `#seqSceneIx`, `#seqSignalGrid`, `#seqChainNote`): `SCENE
   SIGNAL` knobs `fit.margin`, `warp.amount`, `motion.amp`, `motion.period_beats`, editing the
   selected cue's scene override. A cue with no scene first creates `<oscillation>-scene`
@@ -458,7 +461,11 @@ the same plate vocabulary.
 - **States**: booting (`BOOTING`; failure `OFFLINE` + banner), loading (`RENDERING…`),
   running (`PAUSED`/`PLAYING`), live (`LIVE`; `#wbLiveState` `● LIVE (<clock>, quantise <mode>)
   · cue <n> · beat <b>`, Go live disabled, Stop enabled, SEQ transport and advanced fields
-  disabled), error, and SEQ empty (`#wbEmpty` `NO PROJECT`, `#wbHint`).
+  disabled), error, SEQ with no document yet (`#wbEmpty` `NO PROJECT`), and the untitled empty
+  draft (`#wbEmpty` `EMPTY PROJECT`, `#wbHint` "Untitled — + OSC or IMPORT .osc adds the first
+  cue · SAVE writes the .owb"): deck reads zero, cue-dependent controls disabled, `+ OSC` /
+  `IMPORT .osc` live, Play/Go live disabled until a cue exists, LCD right reads
+  `EMPTY · <bpm> BPM`.
 
 ### Registry-driven controls
 
@@ -550,7 +557,8 @@ unchanged, the other 17 are additive.
 | `osc_open` | `{ path }` → `OscOpen { oscillation: Oscillation, mix: OscMix \| null, graph: Graph }`: parse a `.osc` (format tag + field validation), returning the oscillation, its mixer block and graph for the Rack. |
 | `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, mix, cc bindings, look). |
 | `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes }], triggers }`. Validates/compiles and checks imports. |
-| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. |
+| `project_new` | no args → the same `ProjectDoc` for the **untitled empty draft**: `path` empty, `name: "untitled"`, zero cues, zero oscillations, `bpm 120`. SEQ calls it when it opens with no document, so the cue field is live before any `.owb` exists. The draft validates under the draft rule (`Project::validate_draft`: every rule except "needs at least one cue"); `frame_at` refuses it with `project "untitled" has no cues`. |
+| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
 | `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |
 | `project_render` | `{ req: ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset?, exposure?, bloom?, halo?, persistence?, music?, mixShape?, mixMusic?, mixFrame?, cc? } }` → the `render_raw` layout (`[u32 meta][RGB8]`) whose meta adds `beat`, `totalBeats`, `bpm`, `cueIndex`, `cueOscillation`, `beatInCue`, `transitionKind`, `transitionProgress`, `transitionAmount`, `outgoingCue`. The preserved raw single-frame project path (the live SEQ preview uses `preview_start`/`preview_update` with a project surface request). |
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |

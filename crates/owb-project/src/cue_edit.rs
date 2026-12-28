@@ -41,8 +41,19 @@ fn check_cue_index(project: &Project, index: usize) -> Result<(), String> {
 
 /// Validate `candidate` through [`Project::validate`] and swap it in; an error leaves
 /// `project` untouched.
+///
+/// A project with **no cue yet** is the workbench's untitled draft (`project_new`): the
+/// steps that build its first cue — add the oscillation (`add_oscillation`), then the cue
+/// that plays it (`add_cue(None, …)`) — validate under [`Project::validate_draft`], whose
+/// only difference is that an empty cue list is not an error (every cue a candidate does
+/// hold is still checked in full). Once a cue exists every edit is the strict document
+/// rule again.
 fn commit(project: &mut Project, candidate: Project) -> Result<(), String> {
-    candidate.validate()?;
+    if project.cues.is_empty() {
+        candidate.validate_draft()?;
+    } else {
+        candidate.validate()?;
+    }
     *project = candidate;
     Ok(())
 }

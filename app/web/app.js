@@ -6700,10 +6700,11 @@
         updateSeqDoc();
         renderProjectFrame(true);
       } else {
-        // No SEQ frame to show: stop the preview thread while the deck (empty
-        // state) is in front.
+        // No document yet: show the empty deck, stop the Rack preview thread, and open
+        // the default untitled draft (`project_new`) so the cue field is live.
         updateSeqDoc();
         stopPreview();
+        ensureWbDraft();
       }
     } else {
       if (wbp().playing) wbStop(false);
@@ -6755,7 +6756,8 @@
   }
 
   async function renderProjectFrame(reset = false) {
-    if (!wbp().doc || !(state.workbench || state.stage.active)) return;
+    if (!wbp().doc || !wbp().doc.cues.length) return; // no cue: nothing to render
+    if (!(state.workbench || state.stage.active)) return;
     if (activeSurface() !== 'project') return;
     // Same push transport as the Rack: a snapshot update (coalesced to one animation
     // frame) or, for the first frame / a surface switch, `preview_start`. Playback
@@ -6774,7 +6776,7 @@
   // Playback advances in the preview thread (one deadline grid on the Rust side, see
   // preview.rs); the front end only owns pause/seek/stop and the readouts.
   function wbStart() {
-    if (!wbp().doc || wbp().playing) return;
+    if (!wbp().doc || !wbp().doc.cues.length || wbp().playing) return;
     if (liveActive()) {
       wbMsg('a live run owns the transport: Stop it first');
       return;
@@ -6866,7 +6868,12 @@
     if (seqUi.loopKey) seqUi.loopKey.setDisabled(disabled || !wbp().doc);
     if (seqUi.quantKey) seqUi.quantKey.setDisabled(disabled || !wbp().doc);
     // Cue-field writes are refused while a live run owns the transport.
-    seqSetCueControlsDisabled(disabled || !wbp().doc);
+    const doc = wbp().doc;
+    const hasCue = Boolean(doc && doc.cues.length);
+    seqSetCueControlsDisabled(disabled || !doc, {
+      hasCue: !disabled && hasCue,
+      canAdd: !disabled && Boolean(doc && (hasCue || doc.oscillations.length)),
+    });
     const start = $('#wbLiveStart');
     const stop = $('#wbLiveStop');
     if (start) start.disabled = disabled || !wbp().doc;
@@ -7281,7 +7288,7 @@
     seqUi.lcd.setRight(
       cue
         ? `CUE ${seqPad2(cue.index + 1)} / ${seqPad2(n)} · ${cueLabel(cue).toUpperCase()} · ${bpm.toFixed(1)} BPM`
-        : ''
+        : `EMPTY · ${bpm.toFixed(1)} BPM`
     );
   }
 
@@ -7405,15 +7412,26 @@
     setText('#seqFactLook', String(look).toUpperCase());
   }
 
-  function seqSetCueControlsDisabled(disabled) {
+  // Cue-field gating. A cue-dependent control (kind / ease / beats / len / scene / look /
+  // delete / move) needs a selected cue; `+ OSC` and `IMPORT .osc` need only a document
+  // (the untitled draft has no cue yet — they add the first oscillation and its cue);
+  // `+ CUE` needs a cue to copy or an oscillation to point at.
+  function seqSetCueControlsDisabled(disabled, opts = {}) {
+    const noCue = Boolean(disabled) || !opts.hasCue;
     for (const h of [seqUi.kindSw, seqUi.easeSw, seqUi.beatsKnob, seqUi.lenKnob]) {
-      if (h && typeof h.setDisabled === 'function') h.setDisabled(disabled);
+      if (h && typeof h.setDisabled === 'function') h.setDisabled(noCue);
     }
-    for (const ent of Object.values(seqUi.sceneKnobs || {})) ent.knob.setDisabled(disabled);
-    for (const ent of Object.values(seqUi.lookKnobs || {})) ent.knob.setDisabled(disabled);
-    for (const id of ['#seqCueAdd', '#seqCueMovePrev', '#seqCueMoveNext', '#seqCueDel', '#seqOscAdd', '#seqOscImport']) {
+    for (const ent of Object.values(seqUi.sceneKnobs || {})) ent.knob.setDisabled(noCue);
+    for (const ent of Object.values(seqUi.lookKnobs || {})) ent.knob.setDisabled(noCue);
+    for (const id of ['#seqCueMovePrev', '#seqCueMoveNext', '#seqCueDel']) {
       const el = $(id);
-      if (el) el.disabled = disabled;
+      if (el) el.disabled = noCue;
+    }
+    const add = $('#seqCueAdd');
+    if (add) add.disabled = Boolean(disabled) || !opts.canAdd;
+    for (const id of ['#seqOscAdd', '#seqOscImport']) {
+      const el = $(id);
+      if (el) el.disabled = Boolean(disabled);
     }
   }
 
@@ -7432,18 +7450,20 @@
       seqUi.loopKey.setDisabled(!doc || live);
     }
     if (seqUi.quantKey) seqUi.quantKey.setDisabled(!doc || live);
+    // Play / step need a cue: the untitled draft has none until `+ OSC` / `IMPORT .osc`.
+    const hasCues = Boolean(doc && doc.cues.length);
     const play = $('#wbPlay');
-    if (play) play.disabled = !doc || live;
+    if (play) play.disabled = !hasCues || live;
     const rew = $('#wbRewind');
-    if (rew) rew.disabled = !doc || live;
+    if (rew) rew.disabled = !hasCues || live;
     const prev = $('#wbPrev');
-    if (prev) prev.disabled = !doc;
+    if (prev) prev.disabled = !hasCues;
     const next = $('#wbNext');
-    if (next) next.disabled = !doc;
+    if (next) next.disabled = !hasCues;
     const slider = $('#wbBeat');
-    if (slider) slider.disabled = !doc || live;
+    if (slider) slider.disabled = !hasCues || live;
     const liveStart = $('#wbLiveStart');
-    if (liveStart) liveStart.disabled = !doc || live;
+    if (liveStart) liveStart.disabled = !hasCues || live;
     const liveStop = $('#wbLiveStop');
     if (liveStop) liveStop.disabled = !live;
     updateSeqLiveSub();
@@ -7472,6 +7492,23 @@
   }
 
   function renderSeqRuler(doc) {
+    if (!doc.cues.length) {
+      // Empty draft: no span to rule — same clean ruler as the no-document deck.
+      wbp().rulerKey = '';
+      const nums = $('#seqRulerNums');
+      if (nums) nums.innerHTML = '';
+      const ticks = $('#seqRulerTicks');
+      if (ticks) {
+        ticks.style.setProperty('--sd-bars', '1');
+        ticks.style.setProperty('--sd-ticks', '1');
+      }
+      const slider = $('#wbBeat');
+      if (slider) {
+        slider.max = '0';
+        slider.value = '0';
+      }
+      return;
+    }
     const total = Math.max(0.001, Number(doc.totalBeats) || 0);
     const meter = Array.isArray(doc.meter) && Number(doc.meter[0]) > 0 ? doc.meter : [4, 4];
     const barLen = Number(meter[0]) || 4;
@@ -7715,7 +7752,7 @@
   function updateSeqSceneUi(doc) {
     if (!seqUi.built) return;
     const docNow = doc || wbp().doc;
-    if (!docNow) {
+    if (!docNow || !docNow.cues.length) {
       for (const ent of Object.values(seqUi.sceneKnobs || {})) ent.knob.setDisabled(true);
       for (const ent of Object.values(seqUi.lookKnobs || {})) ent.knob.setDisabled(true);
       setText('#seqSceneIx', '00');
@@ -7808,9 +7845,13 @@
     const doc = wbp().doc;
     const hint = $('#wbHint');
     if (!doc) {
-      if (hint) hint.hidden = false;
+      if (hint) {
+        hint.hidden = false;
+        hint.textContent = 'Open a .owb to load its cues';
+      }
       setText('#seqCueTitle', 'Cue —');
       setText('#wbCueCount', '0 CUE MODULES · 0.0 BEATS · 4/4');
+      setText('#wbEmpty span', 'NO PROJECT');
       setText('#seqCueStart', '0.00');
       setText('#seqCueEnd', '0.00');
       setText('#seqAfterIx', '—');
@@ -7864,7 +7905,14 @@
       updateWbTransport();
       return;
     }
-    if (hint) hint.hidden = true;
+    const hasCue = doc.cues.length > 0;
+    if (hint) {
+      // The untitled draft (`project_new`) has no cue yet: point at the two controls that
+      // add the first one.
+      hint.hidden = hasCue;
+      hint.textContent = 'Untitled — + OSC or IMPORT .osc adds the first cue · SAVE writes the .owb';
+    }
+    if (!hasCue) setText('#wbEmpty span', 'EMPTY PROJECT');
     if (!Number.isFinite(Number(wbp().bpm))) wbp().bpm = Number(doc.bpm) || 120;
     if (typeof wbp().looping !== 'boolean') wbp().looping = Boolean(doc.looping);
     if (!Array.isArray(wbp().triggers)) wbp().triggers = (doc.triggers || []).map(parseTriggerRow);
@@ -7874,8 +7922,34 @@
     updateSeqDeckHeader(doc);
     renderSeqRuler(doc);
     updateSeqRail(doc);
-    wbp().cue = Math.max(0, Math.min(doc.cues.length - 1, Number(wbp().cue) || 0));
-    updateSeqSelection(wbp().cue, { force: true, skipRail: true, keepPage: true });
+    if (hasCue) {
+      wbp().cue = Math.max(0, Math.min(doc.cues.length - 1, Number(wbp().cue) || 0));
+      updateSeqSelection(wbp().cue, { force: true, skipRail: true, keepPage: true });
+    } else {
+      // Empty draft: the deck reads zero and the cue field is blank; only `+ OSC` /
+      // `IMPORT .osc` (and `+ CUE` once an oscillation is there) are enabled.
+      wbp().cue = 0;
+      wbp().selCue = -1;
+      setText('#seqCueTitle', 'Cue —');
+      setText('#seqCueStart', '0.00');
+      setText('#seqCueEnd', '0.00');
+      setText('#seqAfterIx', '—');
+      setText('#seqFootLeft', 'RAIL — · SPAN 0.0 B');
+      setText('#seqFootRight', 'CUE — · IN — · LEN —');
+      setText('#wbCueRead', 'CUE —');
+      setText('#seqBarRead', 'BAR 1.1 / 1');
+      setText('#wbOsdCue', 'SCENE —');
+      const after = $('#seqAfterList');
+      if (after) after.innerHTML = '';
+      updateSeqSceneUi(null);
+      const slider = $('#wbBeat');
+      if (slider) {
+        slider.max = '0';
+        slider.value = '0';
+      }
+      const pageCtl = $('#seqPageCtl');
+      if (pageCtl) pageCtl.hidden = true;
+    }
     const tk = JSON.stringify(doc.triggers || []);
     if (tk !== wbp().triggersKey) {
       wbp().triggersKey = tk;
@@ -7883,7 +7957,10 @@
     }
     renderSeqJackBay();
     renderSeqTriggerTableIfOpen();
-    seqSetCueControlsDisabled(false);
+    seqSetCueControlsDisabled(false, {
+      hasCue,
+      canAdd: hasCue || doc.oscillations.length > 0,
+    });
     updateSeqTransportWidgets();
     updateSeqLiveSub();
     refreshSeqStatus();
@@ -8017,7 +8094,7 @@
   async function flushSeqEdits() {
     if (seqEdits.inflight || !seqEdits.pending.size) return;
     const doc = wbp().doc;
-    if (!doc || !doc.path) return;
+    if (!doc) return; // no document: no edit to send
     const first = seqEdits.pending.entries().next().value;
     const key = first[0];
     const item = first[1];
@@ -8539,6 +8616,17 @@
       seqEdits.raf = 0;
     }
     const doc = await invoke('project_open', { path });
+    adoptWbDoc(doc);
+    wbMsg(`opened ${doc.path} — ${doc.cues.length} cues, ${doc.totalBeats} beats`);
+    await renderProjectFrame(true);
+    wbRefreshLiveInputs();
+    return true;
+  }
+
+  // Install `doc` as the open SEQ document: reset the transport, selection, dirty and
+  // error state the way OPEN does. Shared by `wbLoad` and the untitled draft
+  // (`ensureWbDraft`): both start with no frame on the screen.
+  function adoptWbDoc(doc) {
     wbp().doc = doc;
     wbp().beat = 0;
     wbp().cue = 0;
@@ -8568,10 +8656,41 @@
     hideError();
     updateSeqDoc();
     updateWbLiveUi();
-    wbMsg(`opened ${doc.path} — ${doc.cues.length} cues, ${doc.totalBeats} beats`);
-    await renderProjectFrame(true);
-    wbRefreshLiveInputs();
-    return true;
+  }
+
+  // SEQ opens on an untitled, empty `.owb` (`project_new`) when no document is open: the
+  // cue field is live (`+ OSC` / `IMPORT .osc` add the first oscillation and its cue),
+  // the edits land in memory on the empty path, and SAVE picks a path and writes the
+  // first file. A no-op when a document is already open or opening.
+  let wbDraftPending = null;
+  async function ensureWbDraft() {
+    if (wbp().doc) return;
+    if (wbDraftPending) return wbDraftPending;
+    wbDraftPending = (async () => {
+      try {
+        const doc = await invoke('project_new');
+        // A real OPEN (or a reply for a document that landed meanwhile) wins.
+        if (wbp().doc) return;
+        wbp().liveGen += 1;
+        wbp().live = null;
+        seqEdits.gen += 1;
+        seqEdits.pending.clear();
+        if (seqEdits.raf) {
+          cancelAnimationFrame(seqEdits.raf);
+          seqEdits.raf = 0;
+        }
+        adoptWbDoc(doc);
+        if (state.workbench) {
+          updateSeqDoc();
+          renderProjectFrame(true);
+        }
+      } catch (err) {
+        wbShowError(errText(err));
+      } finally {
+        wbDraftPending = null;
+      }
+    })();
+    return wbDraftPending;
   }
 
   function clampWbBpm(value, fallback) {
@@ -8588,6 +8707,12 @@
     const doc = wbp().doc;
     if (!doc) {
       wbMsg('no project open');
+      return false;
+    }
+    if (!doc.cues.length) {
+      // An empty project is never written (the backend refuses it too): the draft's
+      // first cue comes from `+ OSC` / `IMPORT .osc`.
+      wbMsg('nothing to save yet — + OSC or IMPORT .osc adds the first cue');
       return false;
     }
     try {
@@ -8921,14 +9046,21 @@
     // Cue field: add / delete / reorder (one validated project_save batch each).
     $('#seqCueAdd').addEventListener('click', () => {
       const doc = wbp().doc;
-      if (!doc || !doc.cues.length) return;
+      if (!doc) return;
+      // The empty draft has no cue to copy: `+ CUE` appends one on the first oscillation
+      // (`+ OSC` / `IMPORT .osc` normally add the oscillation and a cue together).
+      const empty = !doc.cues.length;
+      if (empty && !doc.oscillations.length) return;
       const at = Math.max(0, Math.min(doc.cues.length - 1, wbp().cue));
-      const source = doc.cues[at];
-      const osc = source.resolvedOscillation || source.oscillation || '';
+      const source = empty ? null : doc.cues[at];
+      const osc = source
+        ? (source.resolvedOscillation || source.oscillation || '')
+        : (doc.oscillations[0] && (doc.oscillations[0].name || '')) || '';
+      if (!osc) return;
       queueSeqEdit('structure:add', () => {
         const d = wbp().doc;
         if (!d) return [];
-        const after = Math.max(0, Math.min(d.cues.length - 1, at));
+        const after = d.cues.length ? Math.max(0, Math.min(d.cues.length - 1, at)) : null;
         return [{
           op: 'cueAdd',
           after,
@@ -8938,7 +9070,7 @@
           transition: { kind: 'cut', beats: 0, ease: 'linear' },
         }];
       }, {
-        select: (next) => Math.max(0, Math.min(next.cues.length - 1, at + 1)),
+        select: (next) => Math.max(0, Math.min(next.cues.length - 1, empty ? 0 : at + 1)),
         seekToSelected: true,
       });
     });
@@ -8954,7 +9086,8 @@
       queueSeqEdit('structure:oscAdd', () => {
         const d = wbp().doc;
         if (!d) return [];
-        const after = Math.max(0, Math.min(d.cues.length - 1, at));
+        // An empty draft appends (`after: null`): it has no cue to insert after.
+        const after = d.cues.length ? Math.max(0, Math.min(d.cues.length - 1, at)) : null;
         return [
           { op: 'oscAdd', oscillation: osc },
           {
@@ -8967,7 +9100,7 @@
           },
         ];
       }, {
-        select: (next) => Math.max(0, Math.min(next.cues.length - 1, at + 1)),
+        select: (next) => Math.max(0, Math.min(next.cues.length - 1, doc.cues.length ? at + 1 : 0)),
         seekToSelected: true,
       });
       wbMsg(`+ OSC ${osc.name}`);
