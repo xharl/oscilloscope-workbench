@@ -389,6 +389,10 @@
     clearExactTimer();
     editState.exactTimer = setTimeout(() => {
       editState.exactTimer = 0;
+      // While the transport runs, keep the fast-seek path: an exact replay from frame 0 is
+      // an O(frames) stall in the middle of playback, and the fast-seek drift is bounded
+      // (≤ 4 LSB, `issue_46_fast_seek_bound`). Space-stop and export run the exact frame.
+      if (state.playing) return;
       editState.fastSeekWanted = false;
       editState.exactPending = true;
       editState.exactSentAt = 0;
@@ -758,7 +762,13 @@
         debug: false,
         preview: true,
         previewResolution: previewRes,
-        fastSeek: !playing && editState.fastSeekWanted && !editState.exactPending,
+        // Fast-seek while a signal edit is moving, whether the transport is playing or
+        // paused. A playing edit used to fall back to an exact replay from frame 0 on
+        // every drag tick (frame × ~2 ms at 512²: a stall of 100–250 ms per tick mid-loop
+        // while the audio thread kept playing), so modulating a 3D transform knob during
+        // playback froze the preview. The exact frame runs on Space-stop (`stopPlay`) and
+        // before an export (`ensureExactReplay`).
+        fastSeek: editState.fastSeekWanted && !editState.exactPending,
       };
       if (state.tube) {
         req.exposure = numberOrUndefined(state.tube.exposure);
