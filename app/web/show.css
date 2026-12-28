@@ -49,29 +49,37 @@
 }
 
 /* ── nameplate ── */
+/* Same plate chrome as the Rack: inset header content from the corner screws and
+   keep the LCD 4 px clear of the blue rule below it. */
+.sd-head {
+  height: 52px;
+  padding: 0 12px 6px;
+}
+/* Inset the status strip's content (not its rule) clear of the bottom screws. */
+#seqStatusSlot .pl-status {
+  padding-left: 15px;
+  padding-right: 15px;
+}
+/* Same nameplate as the Rack: same centred LCD slot and shared plate LCD type, so both
+   headers read and align identically. */
 .sd-lcd-slot {
-  flex: 1 1 520px;
-  max-width: 520px;
+  flex: 1 1 440px;
   min-width: 0;
-  margin: 0 10px;
+  max-width: 520px;
+  margin: 0 auto;
+  display: flex;
 }
 .sd-lcd-slot .pl-lcd {
-  width: 100%;
-  /* the slot is 520 px wide; the shared 446 cap clipped the SEQ readout */
+  flex: 1 1 auto;
   max-width: 520px;
-  padding: 0 11px;
 }
-.sd-lcd-slot .pl-lk {
-  font-size: 18px;
-}
-.sd-lcd-slot .pl-lv {
-  font-size: 21px;
-  margin-left: 10px;
-}
-.sd-lcd-slot .pl-lr {
-  padding-left: 10px;
-  font-size: 9px;
-  letter-spacing: .05em;
+/* Narrow windows: the SEQ readout is longer than the Rack's — same slot, tighter LCD
+   type so the CUE line still fits the squeezed slot. */
+@media (max-width: 1320px) {
+  .sd-lcd-slot .pl-lcd { padding: 0 10px; }
+  .sd-lcd-slot .pl-lk { font-size: 17px; }
+  .sd-lcd-slot .pl-lv { font-size: 19px; margin-left: 8px; }
+  .sd-lcd-slot .pl-lr { font-size: 8.5px; letter-spacing: .03em; padding-left: 8px; }
 }
 .pl-lcd .sd-cur {
   display: inline-block;
@@ -83,15 +91,8 @@
   opacity: .82;
 }
 .sd-head-r {
-  gap: 5px;
-}
-.sd-head-r .pl-key {
-  padding: 0 7px;
-  font-size: 9px;
-  min-width: 0;
-}
-.sd-head-r .pl-rb {
-  width: 76px;
+  /* Same key geometry as the Rack header (.pl-head-r); the SEQ bar is not compressed. */
+  gap: 8px;
 }
 
 /* ── upper deck: 296px CRT · 360px cue field · signal/look · triggers/live ── */

@@ -30,16 +30,22 @@
 }
 
 /* ── nameplate ── */
+/* Content is inset 12px each side so it clears the corner screws; the extra 6px at
+   the bottom keeps the LCD 4px clear of the blue rule under the header. */
+.rk-head {
+  height: 52px;
+  padding: 0 12px 6px;
+}
 .rk-lcd-slot {
   flex: 1 1 440px;
   min-width: 0;
-  max-width: 446px;
+  max-width: 520px;
   margin: 0 auto;
   display: flex;
 }
 .rk-lcd-slot .pl-lcd {
   flex: 1 1 auto;
-  max-width: 446px;
+  max-width: 520px;
 }
 .rk-head-r {
   flex: none;
@@ -75,17 +81,13 @@
   overflow-y: auto;
   scrollbar-width: thin;
 }
-.rk-col--left > * + * {
-  margin-top: 4px;
+/* Both side columns stack their blocks with the same rhythm. */
+.rk-col--left,
+.rk-col--right {
+  gap: 4px;
 }
 .rk-col--center {
   align-items: center;
-}
-.rk-col--right {
-  justify-content: space-between;
-}
-.rk-col--right > * + * {
-  margin-top: 0;
 }
 
 /* Narrow windows (minWidth 1120): tighter fixed columns so the 512² CRT keeps its
@@ -419,17 +421,25 @@
 .rk-crt-slot {
   display: flex;
   justify-content: center;
+  width: 100%;
 }
 .rk-col--center .pl-bezel {
+  width: 100%;
   padding: 12px 23px 0;
 }
 .rk-col--center .pl-chin {
   height: 40px;
 }
 /* The 512² glass is the one fixed-square item in the column: on a window short enough
-   that the column would scroll, it gives up size instead (keeps the 1:1 raster). */
+   that the column would scroll, it gives up size instead (keeps the 1:1 raster).
+   The size lives on .pl-crt (definite: column width and viewport height), and the
+   bezel and glass fill it. Sizing the glass from its content made the tube shrink to
+   the playback preview's smaller canvas raster (512² -> 256²) when play started. */
+.rk-col--center .pl-crt {
+  width: min(560px, 100%, calc(100vh - 254px));
+}
 .rk-col--center .pl-glass {
-  width: min(512px, 100%, calc(100vh - 302px));
+  width: 100%;
   height: auto;
   aspect-ratio: 1 / 1;
   max-width: 100%;
@@ -741,6 +751,12 @@
 #rackStatusSlot {
   flex: none;
 }
+/* Inset the strip's content (not its rule) so the first/last cells clear the bottom
+   corner screws. */
+#rackStatusSlot .pl-status {
+  padding-left: 15px;
+  padding-right: 15px;
+}
 /* The strip itself is the shared plate.css component (same height, type and cells as
    the SEQ strip: LED·message · legend · file · tempo). */
 .rk-seek {
@@ -994,8 +1010,7 @@
    512 px + bezel (declared after the base rule so it wins the cascade). */
 @media (max-width: 1320px) {
   .rk-col--center .pl-crt {
-    width: 100%;
-    max-width: 558px;
+    width: min(558px, 100%, calc(100vh - 254px));
     align-items: stretch;
   }
   .rk-col--center .pl-glass {
@@ -1011,8 +1026,9 @@
    fitting without a scrollbar; the CRT glass already gives up size (see .rk-col--center
    .pl-glass). Above 800 px every value here is the normal one. */
 @media (max-height: 800px) {
-  .rk-col--left > * + * {
-    margin-top: 2px;
+  .rk-col--left,
+  .rk-col--right {
+    gap: 2px;
   }
   .rk-subplate {
     margin-top: 2px;
