@@ -7,19 +7,7 @@ recorded in §8. Existing element ids and labels are quoted so implementers can 
 
 **Status note (2026-12-27):** the Rack Morph group (U13) was dropped because morph is a Show cue transition, and the dead/unwired controls have been removed from the app (see CHANGELOG).
 
-**[`images/mockup-sheet.png`](images/mockup-sheet.png)** — contact sheet of all three surfaces (mockup v0.1):
-
-![Rack surface](images/mockup-rack.png)
-
-*01 Rack — Source · Shape · Scan · Look, one transport; Advanced collapsed; diagnostics behind `D`.*
-
-![Show surface](images/mockup-show.png)
-
-*02 Show — cue list, selected scene params, preview + beat transport, one Go live.*
-
-![Stage output](images/mockup-stage.png)
-
-*03 Stage — full-bleed output, one-line HUD (scene → next · bar · quantise · fps).*
+**Status note (2026-12-27, implemented):** this design is now implemented in `app/web/` as the **Rack**, **Sequencer (SEQ)** and **Stage** surfaces on the TEK-2400 plate; the current captures are [`images/owb-gui-rack.png`](images/owb-gui-rack.png), [`images/owb-gui-sequencer.png`](images/owb-gui-sequencer.png) and [`images/owb-gui-stage.png`](images/owb-gui-stage.png) (the original v0.1 mockups were retired with the old UI).
 
 ## 0. Problems with the current UI
 

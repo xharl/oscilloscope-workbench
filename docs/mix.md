@@ -128,13 +128,14 @@ mixing, so a GUI run, a CLI run and the plugin at the same frame agree sample fo
 The bed loader lives in `owb_audio::music::MusicBed` (shared by the CLI, the GUI and the
 plugin's sibling tools).
 
-The preview pane draws the **post-mix** signal too: `live_status` publishes the bed path
-and gains (`music`, `mixShape`, `mixMusic`) plus the live frame counter, and the workbench
-passes `music` / `mixShape` / `mixMusic` / `mixFrame` (= `frames − 1`) on its
-`project_render` request. `Engine::project_frame_raw` loads the bed once per path (cached
-at 96 kHz) and runs the same `mix_into` with bed slice `k·n..k·n+n` before the tube — so
-the panel draws the pair the device is fed, not the shape alone. A scrubbed beat (no
-`mixFrame`) falls back to `floor(beat / bpf)`.
+The SEQ preview pane draws the **post-mix** signal too: `live_status` publishes the bed path
+and gains (`music`, `mixShape`, `mixMusic`) plus the live frame counter, and the front end
+passes `music` / `mixShape` / `mixMusic` / `mixFrame` (= `frames − 1`) on its preview request
+(`preview_start`/`preview_update`, and on `project_render` when that command is used).
+`Engine::project_frame_image` — shared by `preview_frame` and `project_frame_raw` — loads the
+bed once per path (cached at 96 kHz) and runs the same `mix_into` with bed slice `k·n..k·n+n`
+before the tube — so the panel draws the pair the device is fed, not the shape alone. A
+scrubbed beat (no `mixFrame`) falls back to `floor(beat / bpf)`.
 
 ## Rack mixer — the oscillation document block
 
@@ -159,6 +160,13 @@ in every inline oscillation of a `.owb` project:
 - `path` and `device` are omitted when unset; an **absent `mix` key** is the mixer off with
   the defaults (source `none`, law `smooth`, gains `0 dB`, xfade `0`, unmuted), and no `mix`
   key is written back — existing documents round-trip byte-identical.
+- In the desktop GUI the block is edited in the Rack **G MIXER** panel (source rocker
+  `TEXT │ FILE`, file row, gain/xfade rings and law switch; `M`/`MUTE` is the monitor mute
+  remembered with the document). The Rack play thread (`rack_play_*`) applies the same
+  `mix_gains` through a 5 ms `RampedGains` per sample so a gain or mute change does not
+  click; the offline Rack render uses `RackRequest.mix` below; the Render sheet shows the
+  resulting mixer state read-only on its `MIXER` line. `STREAM` is not offered in the GUI
+  yet — the source row is hidden until capture lands.
 - Validation (`Oscillation::validate`, errors name the oscillation) rejects a non-finite or
   out-of-range gain (`-60..=12` dB), a non-finite `xfade` or one outside `0..=1`, and
   `source = file` without a non-empty `path`; `stream` needs no device. `prepare_project`
@@ -194,8 +202,8 @@ Where it is applied:
   (`rack render: a stream cannot be rendered — choose a file or turn channel B off`); a
   missing / empty path, unreadable or non-stereo bed is an error prefixed `rack:` (`rack:
   mix file …`).
-- **`ProjectEngine::frame_at`** (the Show and every oscillation render: `owb osc render`,
-  `owb project render`, `owb project play`, `owb show`, the GUI Show preview/live run and
+- **`ProjectEngine::frame_at`** (the SEQ and every oscillation render: `owb osc render`,
+  `owb project render`, `owb project play`, `owb show`, the GUI SEQ preview/live run and
   `render_project_file`): each side's `Oscillation.mix` is applied to its scanned frame
   before the tube — the bed is cached by path at the profile's stream rate, the slice is
   the side's local frame index `k`, gains are constant. `source = stream` is Rack-only:

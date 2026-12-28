@@ -3,20 +3,16 @@
    Uses the tokens and components from plate.css; this sheet owns the Rack
    composition (nameplate slot, three columns, CRT + transport + flow, status
    strip) and the few Rack-only details. Every rule is scoped to #rackSurface
-   or an .rk- class so the legacy stylesheet stays untouched for SEQ/Stage.
+   or an .rk- class so the SEQ/Stage sheets stay untouched.
    ========================================================================== */
 
-/* ── surface switch: Rack is a full-window plate; SEQ keeps the legacy shell ── */
+/* ── surface switch: Rack is a full-window plate ── */
 .app.rack-view {
   display: block;
   position: relative;
   height: 100vh;
   min-height: 0;
   background: #1b1e1d;
-}
-.app.rack-view > .topbar,
-.app.rack-view > .statusbar {
-  display: none;
 }
 .rk-surface {
   position: absolute;
@@ -923,10 +919,10 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-family: var(--font-mono);
+  font-family: var(--pl-f-mono);
   font-size: 9px;
   letter-spacing: .04em;
-  color: var(--ink-dim);
+  color: var(--pl-ink-3);
   cursor: pointer;
 }
 .settings-check input[type="checkbox"] {
@@ -945,9 +941,9 @@
   display: flex;
   align-items: baseline;
   gap: 6px;
-  font: 500 9px/1.4 var(--font-mono);
+  font: 500 9px/1.4 var(--pl-f-mono);
   letter-spacing: .02em;
-  color: var(--ink-dim);
+  color: var(--pl-ink-3);
 }
 .cc-bind-cc {
   color: #7fd6c2;
@@ -955,22 +951,22 @@
   white-space: nowrap;
 }
 .cc-bind-arrow {
-  color: var(--faint);
+  color: var(--pl-ink-4);
 }
 .cc-bind-id {
-  color: var(--ink);
+  color: var(--pl-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .cc-bind-val {
   margin-left: auto;
-  color: var(--muted);
+  color: var(--pl-ink-3);
   white-space: nowrap;
 }
 .cc-bind-empty {
-  font-family: var(--font-mono);
+  font-family: var(--pl-f-mono);
   font-size: 8.5px;
   letter-spacing: .04em;
-  color: var(--faint);
+  color: var(--pl-ink-4);
 }

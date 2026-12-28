@@ -1814,9 +1814,9 @@ mod tests {
 
     #[test]
     fn osc_without_mix_writes_no_mix_key_and_old_documents_round_trip_byte_identically() {
-        // The shipped example is an old document: it has no `mix` key and must keep none.
-        let old = include_str!("../../../examples/apex-live-showcase/opener.osc");
-        let osc = parse_osc(old).expect("the example document parses");
+        // The legacy fixture is an old document: it has no `mix` key and must keep none.
+        let old = include_str!("../../../examples/legacy-opener.osc");
+        let osc = parse_osc(old).expect("the legacy document parses");
         assert!(osc.mix.is_none(), "the old document carries no mixer");
         let json = to_osc_json(&osc).expect("the parsed document serialises");
         assert!(

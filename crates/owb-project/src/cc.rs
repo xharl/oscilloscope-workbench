@@ -347,9 +347,9 @@ mod tests {
 
     #[test]
     fn osc_cc_bindings_round_trip_and_old_documents_stay_byte_identical() {
-        // The shipped example predates the field: it has no key and must keep none.
-        let old = include_str!("../../../examples/apex-live-showcase/opener.osc");
-        let osc = crate::parse_osc(old).expect("the example document parses");
+        // The legacy fixture predates the field: it has no key and must keep none.
+        let old = include_str!("../../../examples/legacy-opener.osc");
+        let osc = crate::parse_osc(old).expect("the legacy document parses");
         assert!(
             osc.cc_bindings.is_empty(),
             "the old document carries no bindings"

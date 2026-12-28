@@ -4,9 +4,9 @@ Design note for the timeline layer (2026-12-25). Vocabulary (user-fixed):
 
 | word | file | what it is |
 |---|---|---|
-| **oscillation** | `.osc` | One animation, self-contained: graph + tube look + motion + scanner. Opened in the **oscillation editor** (today's screen). |
+| **oscillation** | `.osc` | One animation, self-contained: graph + tube look + motion + scanner. Opened in the desktop GUI's **Rack** (instrument plate). |
 | **project** | `.owb` | A setlist: project settings, **all** its oscillations, their order, lengths (bars/beats) and transitions, the MIDI trigger map. A project is one portable file. |
-| **project workbench** | — | New app screen: timeline of cues, transitions, transport, triggers. Does not exist yet. |
+| **project workbench** | — | The desktop GUI's **Sequencer (SEQ)** surface: cue deck, scene signal/Look, transitions, transport, triggers, live config. Implemented on the TEK-2400 plate. |
 
 Transition kinds in v1: **`blend`** and **`morph`** (plus the implicit `cut` when a cue has no
 transition). Sync: internal tempo now, **MIDI clock** next; Ableton Link later.
@@ -219,7 +219,7 @@ A **pure function of beat** (no wall clock, no RNG): `frame_at(beat) -> Result<F
    `mute = true` makes the mixed frame exact zeros for every source and notes
    `note: oscillation "intro" mix mute on — output silent` once. A blend/morph transition
    therefore blends/morphs the two mixed sides. `owb osc render`, `owb project render`,
-   `owb project play`, `owb show` and the GUI's Show/preview paths all read this one
+   `owb project play`, `owb show` and the GUI's SEQ/preview paths all read this one
    `frame_at` rule; the Show's own `--music` timeline bed still sums on top of it.
 
 Caching: compiled graph plans per oscillation are kept across calls; a `ProjectEngine` is
@@ -255,21 +255,28 @@ tick stream + timestamps into a transport estimate:
 
 ## 5. Project workbench (screen) — UI contract
 
-The screen builds on this contract; the engine side provides everything in §2–§4.
+The desktop GUI's **Sequencer (SEQ)** implements this contract on the TEK-2400 plate; the
+engine side provides everything in §2–§4.
 
-- **Timeline strip**: one block per cue, width ∝ `length_beats`, labelled with the oscillation
-  name and bars/beats; transition markers on the first `beats` of each block (kind + ease,
-  editable); a beat playhead driven by the transport; loop marker at the end when `loop`.
-- **Transport row**: play/pause/stop, seek by clicking the timeline (beat = clicked beat,
-  quantised to the beat), BPM field, clock source (`internal` | `midi`), hold/resume.
-- **Cue inspector**: oscillation picker (from the project's embedded list), length in bars/beats,
-  transition kind `cut|blend|morph`, transition length in beats, ease.
-- **Trigger map** inspector: row per trigger (`note 60 → next`, `cc 21 → goto 0`), add/remove.
-- **Oscillation editor link**: double-click a block → opens that oscillation in the existing
-  editor (edit its graph/tube/motion), saving writes it back into the project.
-- **Live buttons**: next / prev / goto (each with `now | next beat | next bar` quantisation).
-- **Files**: Open/Save `.owb`; Import `.osc` into the project; export the oscillation to a
-  standalone `.osc`; render the project to WAV/PNG/mp4 via the CLI (`owb project render`).
+- **Timeline strip**: the SEQ deck shows up to nine cue modules (width ∝ `length_beats`,
+  transition glyph and label, index, length, name) with a ruler, beat scrubber, carriage and
+  loop marker; click selects + seeks, `Digit1`–`Digit9` jump to a cue (paging beyond nine).
+- **Transport row**: `#wbRewind`, `#wbPrev`, `#wbPlay`, `#wbNext`, BPM field (`#wbBpm`,
+  clamped 20–300), loop switch, quantise key, beat/BPM readouts; `Space`, `L`, `G` live.
+- **Cue field**: kind `cut|blend|morph`, ease `linear|in|out|in_out`, `BEATS`, `LEN`
+  (0.25–1024, 0.25 step), add / delete / reorder; each edit is one coalesced `project_save`
+  batch per animation frame (validation errors roll back and show the engine message).
+- **Scene panels**: signal rows (`FIT`, `WARP`, `MOTION`, `PERIOD` — cue-local scene overrides)
+  and preview-only Look rows (`look.exposure/bloom/halo/persistence`) for the selected cue.
+- **Trigger map**: the jack bay summarises up to six rows; the trigger sheet (`EDIT`) edits
+  `On / Value / Action / Target`, adds rows, keeps rows it cannot edit as read-only
+  pass-throughs verbatim and saves the map with `project_save`.
+- **Live config**: dry, clock `internal|midi`, MIDI port + refresh, OSC port, quantise
+  `now|beat|bar`, output device, live readout; **Go live / Stop** (`live_start`/`live_stop`).
+- **Files**: Open/Save `.owb`, Render sheet for WAV/MP4/PNG outputs; standalone `.osc`
+  open/save lives on the Rack (`osc_open`/`osc_save`). Importing an `.osc` into an open
+  project or opening an embedded oscillation from a cue module in the Rack editor is not wired.
+- **Stage**: `#wbStage` / `F` enters Stage from SEQ; `Esc` returns.
 
 ## 6. Scenes and the trigger table
 

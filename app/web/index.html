@@ -10,7 +10,6 @@
   <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png" />
   <link rel="manifest" href="site.webmanifest" />
   <meta name="theme-color" content="#050706" />
-  <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="plate.css" />
   <link rel="stylesheet" href="rack.css" />
   <link rel="stylesheet" href="show.css" />
@@ -37,44 +36,6 @@
   </defs>
 </svg>
 <div class="app rack-view" id="app">
-  <!-- ───────────────────────────── top bar ───────────────────────────── -->
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <span class="brand-word">OWB</span>
-    </div>
-
-    <button type="button" class="mode-switch" id="btnProjectView" role="switch" aria-checked="false" title="Switch surface — Rack (instrument) | Show (.owb timeline)">
-      <span class="mode-opts">
-        <span class="mode-opt" data-mode="rack">Rack</span>
-        <span class="mode-opt" data-mode="show">Show</span>
-      </span>
-    </button>
-
-    <span class="context-label" id="contextLabel" title="Text source">text — &quot;OWB&quot;</span>
-
-    <div class="topbar-actions">
-      <button class="btn ghost" id="btnOpen" title="Open — .owb on Show; .osc or graph JSON on Rack">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.2h4.2l1.3 1.5h7.5v6.8h-13z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M1.5 6.2h13" stroke="currentColor" stroke-width="1.1"/></svg>
-        Open
-      </button>
-      <button class="btn ghost" id="btnSave" title="Save — .osc or graph JSON on Rack; .owb on Show">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h8.6l2.4 2.4v8.6h-11z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5 2.5v3.4h5V2.5M5 13.5V9.2h6v4.3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
-        Save
-      </button>
-      <button class="btn ghost" id="btnExport" type="button" title="Export the last rendered frame as PNG (E)">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M4.8 6.8 8 10l3.2-3.2M2.5 11.8v1.7h11v-1.7" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        Export PNG
-      </button>
-      <button class="btn accent" id="btnRender" type="button" aria-haspopup="dialog" aria-controls="renderDialog" title="Render audio + video (R)">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.8h11v8.4h-11zM6.4 6v4l3.6-2z" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/></svg>
-        Render…
-      </button>
-      <span class="run-state" id="statusPill" title="Render state"><i></i><span id="statusText">BOOTING</span></span>
-      <button class="btn ghost" id="btnSettings" type="button" aria-haspopup="dialog" aria-controls="settingsDialog" title="Settings — audio output, preview, screen" aria-label="Settings">⚙</button>
-    </div>
-  </header>
-
   <!-- ───────────────────────── Rack surface — instrument plate ───────────────────────── -->
   <main class="pl-root rk-surface" id="rackSurface" aria-label="Rack — instrument plate">
     <div class="pl-app rk-app">
@@ -548,20 +509,6 @@
     <div class="stage-err" id="stageErr" role="alert" hidden></div>
   </section>
 
-  <footer class="statusbar">
-    <div class="status-left">
-      <span class="status-dot" id="footDot"></span>
-      <span id="footMsg">Initialising core…</span>
-    </div>
-    <div class="status-center">
-      <span class="status-context" id="ctxValue">512² · ideal-dc</span>
-    </div>
-    <div class="status-right">
-      <button type="button" class="dev-toggle" id="devToggle" aria-controls="devDrawer" aria-expanded="false" title="Developer drawer (D)"><span aria-hidden="true">▸</span> Developer</button>
-      <span id="footVersion">OWB GUI</span>
-    </div>
-  </footer>
-
   <!-- shared error banner (Rack · SEQ · Stage) — fixed above the status bar -->
   <div class="error-banner pl-root" id="errorBanner" role="alert" hidden>
     <div class="error-icon">!</div>
@@ -606,7 +553,7 @@
       <div class="disclosure-body dev-sec-body">
         <div class="budget">
           <div class="budget-head"><span>16.7 ms BUILDER BUDGET · EVAL ONLY</span><b id="mBudgetPct">—</b></div>
-          <div class="budget-track"><div class="budget-fill" id="budgetFill"></div><div class="budget-marker"></div></div>
+          <div class="budget-track"><div class="budget-fill" id="budgetFill"></div></div>
         </div>
       </div>
     </details>
