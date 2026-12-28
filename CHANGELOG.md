@@ -57,6 +57,34 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
     bindings leaves `values` untouched.
   - `docs/project.md` §1–§2.
 
+- **MIDI CC control in the Rack** (app + `app/web`):
+  - `midi_ports` lists the host MIDI input ports (`MidirSource::ports()`; `[]` when none),
+    and the Settings dialog gains a `MIDI IN` section (enable checkbox + input picker +
+    Refresh) persisted in `settings.json` as `midiInEnabled` / `midiInPort`. Saving opens
+    (or closes) one app-owned MIDI-IN reader thread that drains the port into a lock-free
+    `CcTap`; a port that cannot be opened is reported in the settings note and
+    `midi_learn_status`, never a failed save. The Rack preview and the audible play
+    thread share that one tap (the device is opened once).
+  - `midi_learn { id }` / `midi_learn_status` / `midi_bindings { bindings }`: the runtime
+    holds the open document's `cc_bindings`; a learn arms a signal-class id, binds the
+    next control change (validation: reserved CC 20–23, non-signal id, duplicate CC),
+    and reports the outcome once. `midi_bindings` reads or replaces the validated list —
+    right-click learn/unbind, `osc_open` and `osc_save` all use it.
+  - The preview render tick and the Rack-play frame boundary apply
+    `apply_cc_overrides` to the request's registry values before the graph / mixer gains
+    are built (the preview rebuilds the Rack graph from the overridden values, the play
+    thread reuses its 5 ms gain ramp); the preview frame header carries the `cc` echo
+    (`[{ id, value }]` for bound ids whose resolved value changed) and the CC-driven
+    mixer `gains` echo, and a paused preview is re-asked while CCs keep moving.
+  - Right-click a continuous knob to arm MIDI learn: the value slot shows `LEARN …`, the
+    LCD shows `<id> · move a CC`, the next CC binds; `Esc` or a second right-click
+    cancels, a reserved CC or a screen-class id is refused with the validation message in
+    the status strip. A bound knob shows a `CC n` sub-mark; right-clicking it unbinds
+    (`Unbind MIDI`); the knob's arc and value follow the header echo without writing the
+    registry back (fast-seek while CCs arrive, exact replay after 300 ms quiet); the `D`
+    drawer lists `CC BINDINGS` (`CC n → id`) read-only.
+  - `osc_save` / `osc_open` carry `cc_bindings`.
+
 - **Cue and scene edits, scene overrides in the engine** (`owb-project`):
   - `Project` edit API (module `cue_edit`): `add_cue`, `remove_cue` (never the last cue; a
     removal that would dangle a trigger is refused), `move_cue`, `set_cue_length`,

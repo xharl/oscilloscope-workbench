@@ -28,6 +28,7 @@
 //! and the `mix` echo (`source`, `gainA` / `gainB` in dB, `xfade`, `law`, `file`, `device`,
 //! `bufferedMs`, `underruns`, `overruns`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -45,6 +46,9 @@ use owb_dsp::mix::{MixGains, RampedGains};
 use owb_graph::{FrameCtx, Plan, Registry};
 use owb_project::osc::MixSource;
 use owb_project::rack::{frame_samples, mix_gains, rack_graph, RackRequest};
+use owb_project::apply_cc_overrides;
+
+use crate::CcRuntime;
 
 /// Gain ramp length for a live gain/law/mute change, milliseconds (`RampedGains`).
 const RAMP_MS: f64 = 5.0;
@@ -205,12 +209,13 @@ fn mix_ramped(xy: &mut [f32], music: &[f32], ramped: &mut RampedGains) {
 
 /// The mixer state a request carries, resolved through the registry specs: the `mix`
 /// echo of [`RackPlayStatus`]. Gains are the dB registry values (the document's units).
-fn mix_echo(request: &RackRequest) -> RackPlayMix {
+/// `values` is the tick's registry map with the CC overrides applied.
+fn mix_echo(request: &RackRequest, values: &BTreeMap<String, f64>) -> RackPlayMix {
     let mix = request.mix.as_ref();
     let source = mix.map_or(MixSource::None, |m| m.source);
     let table = owb_params::table::registry();
     let value = |id: &str, default: f64| -> f64 {
-        let raw = request.values.get(id).copied().unwrap_or(default);
+        let raw = values.get(id).copied().unwrap_or(default);
         match table.get(id) {
             Some(spec) => owb_params::resolve(spec, raw),
             None => raw,
@@ -273,12 +278,30 @@ pub(crate) struct RackRunner {
     plan: Option<Plan>,
     graph_key: Option<String>,
     registry: Registry,
+    /// Registry values of the current snapshot with the CC bindings applied at the top
+    /// of the frame (the graph and the mixer gains both read these).
+    values_eff: BTreeMap<String, f64>,
+    /// MIDI CC runtime shared with the app's MIDI-IN input (`None` = no CC control).
+    cc: Option<CcRuntime>,
 }
 
 impl RackRunner {
     /// Validate `request`, load its channel-B bed and compile the first frame at
     /// `from_frame`: everything a run needs except the device.
+    #[cfg(test)]
     fn prepare(request: RackRequest, from_frame: u64) -> Result<Self, String> {
+        Self::prepare_with_cc(request, from_frame, None)
+    }
+
+    /// [`RackRunner::prepare`] with the app's MIDI CC runtime: the bound CCs override
+    /// the registry values at every frame boundary (the graph and the mixer gains follow
+    /// — a gain/law change through the existing 5 ms ramp, a signal change at the frame
+    /// boundary).
+    fn prepare_with_cc(
+        request: RackRequest,
+        from_frame: u64,
+        cc: Option<CcRuntime>,
+    ) -> Result<Self, String> {
         let muted = request.mix.as_ref().is_some_and(|mix| mix.mute);
         let mut runner = Self {
             request: request.clone(),
@@ -296,6 +319,8 @@ impl RackRunner {
             plan: None,
             graph_key: None,
             registry: Registry::builtin(),
+            values_eff: request.values.clone(),
+            cc,
         };
         runner.adopt(request)?;
         let ramp = runner.ramp_samples();
@@ -310,6 +335,20 @@ impl RackRunner {
     /// changes take effect through the ramp at the next `next_frame`.
     fn update(&mut self, request: RackRequest) -> Result<(), String> {
         self.adopt(request)
+    }
+
+    /// Sample the shared CC tap at the top of the frame: clone the snapshot's registry
+    /// values and let `apply_cc_overrides` write the bound CCs' resolved values into
+    /// them (no lock held across the render; the tap itself is lock-free).
+    fn sample_cc(&mut self) {
+        let mut values = self.request.values.clone();
+        if let Some(cc) = &self.cc {
+            let bindings = cc.bindings();
+            if !bindings.is_empty() {
+                apply_cc_overrides(&mut values, bindings.as_slice(), cc.tap());
+            }
+        }
+        self.values_eff = values;
     }
 
     fn adopt(&mut self, request: RackRequest) -> Result<(), String> {
@@ -360,6 +399,7 @@ impl RackRunner {
             let ramp = self.ramp_samples();
             self.gains = RampedGains::new(current, ramp);
         }
+        self.sample_cc();
         Ok(())
     }
 
@@ -370,6 +410,7 @@ impl RackRunner {
     fn compile_for(&mut self, frame: u64) -> Result<(), String> {
         let mut req = self.request.clone();
         req.frame = frame;
+        req.values = self.values_eff.clone();
         let graph = rack_graph(&req)?;
         let json = graph
             .to_json()
@@ -389,6 +430,9 @@ impl RackRunner {
         let k = self.next_frame;
         let n = self.n;
         let fs = self.fs;
+        // Top of the frame: sample the lock-free CC tap and apply the bindings to the
+        // registry values before the graph and the mixer gains are built.
+        self.sample_cc();
         self.compile_for(k)?;
         let plan = self
             .plan
@@ -430,7 +474,7 @@ impl RackRunner {
         if self.muted {
             MixGains::new([0.0, 0.0], [0.0, 0.0])
         } else {
-            mix_gains(&self.request.values, self.source == MixSource::File)
+            mix_gains(&self.values_eff, self.source == MixSource::File)
         }
     }
 
@@ -644,7 +688,7 @@ fn runner_status(
         dropouts,
         underruns,
         error,
-        mix: mix_echo(&runner.request),
+        mix: mix_echo(&runner.request, &runner.values_eff),
     }
 }
 
@@ -656,9 +700,10 @@ fn rack_play_thread(
     options: RackPlayOptions,
     shared: Arc<RackPlayShared>,
     ready: mpsc::Sender<Result<RackPlayStatus, String>>,
+    cc: Option<CcRuntime>,
 ) {
     let from_frame = options.from_frame.unwrap_or(0);
-    let mut runner = match RackRunner::prepare(request, from_frame) {
+    let mut runner = match RackRunner::prepare_with_cc(request, from_frame, cc) {
         Ok(runner) => runner,
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -778,6 +823,8 @@ fn rack_play_thread(
 #[derive(Clone, Default)]
 pub struct RackPlayHandle {
     slot: Arc<Mutex<RackPlaySlot>>,
+    /// The app's MIDI CC runtime (bound CCs drive the played frames); `None` = no CC.
+    cc: Option<CcRuntime>,
 }
 
 #[derive(Default)]
@@ -789,6 +836,14 @@ struct RackPlaySlot {
 impl RackPlayHandle {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A player whose play thread applies the app's CC bindings at every frame boundary.
+    pub fn with_cc(cc: Option<CcRuntime>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(RackPlaySlot::default())),
+            cc,
+        }
     }
 
     /// Start a run and return its first snapshot. Blocks until the thread has prepared
@@ -809,9 +864,10 @@ impl RackPlayHandle {
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
+        let thread_cc = self.cc.clone();
         let thread = std::thread::Builder::new()
             .name("owb-rack-play".into())
-            .spawn(move || rack_play_thread(request, options, thread_shared, ready_tx))
+            .spawn(move || rack_play_thread(request, options, thread_shared, ready_tx, thread_cc))
             .map_err(|err| format!("rack: cannot spawn the play thread: {err}"))?;
         {
             let mut slot = self
@@ -1533,5 +1589,74 @@ mod tests {
         assert!((mix.xfade - 0.25).abs() < 1e-9);
         assert!(mix.mute, "the live mute flag round-trips");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bound CC drives the played frame: `xform.tx` at CC 127 renders the same frame
+    /// as the offline path with the parameter at its maximum, and a CC bound to
+    /// `mix.gain_a` moves the mixer gain target through the existing ramp.
+    #[test]
+    fn cc_bindings_drive_the_played_frame_and_the_mixer_ramp() {
+        use owb_control::midi::MidiMsg;
+        use owb_project::CcBinding;
+
+        let cc = crate::CcRuntime::new();
+        cc.set_bindings(vec![CcBinding::new(74, "xform.tx")])
+            .expect("bindings validate");
+        cc.tap().absorb(&MidiMsg::ControlChange {
+            channel: 0,
+            cc: 74,
+            value: 127,
+        });
+
+        let values = base_values();
+        let req = request(values.clone(), None);
+        let mut runner =
+            RackRunner::prepare_with_cc(req.clone(), 0, Some(cc.clone())).expect("the run prepares");
+        let frame = runner.next_frame().expect("frame 0 renders");
+
+        let spec = owb_params::table::registry()
+            .get("xform.tx")
+            .expect("the xform.tx spec");
+        let mut overridden = values.clone();
+        overridden.insert("xform.tx".to_string(), owb_params::resolve(spec, spec.max));
+        let want_req = request(overridden, None);
+        let graph = rack_graph(&want_req).expect("the reference graph builds");
+        let n = frame_samples(&want_req);
+        let mut plan = graph
+            .compile(&Registry::builtin())
+            .expect("the reference graph compiles");
+        let mut want = plan
+            .eval_frame(&FrameCtx::new(0, n, want_req.fs))
+            .expect("the reference frame evaluates");
+        mix_into(&mut want.xy, &[], mix_gains(&want_req.values, false));
+        assert_eq!(
+            frame.xy, want.xy,
+            "the CC-bound value must reach the played samples"
+        );
+
+        // A CC bound to a mixer id moves the gain target (the 5 ms ramp retargets).
+        let cc = crate::CcRuntime::new();
+        cc.set_bindings(vec![CcBinding::new(75, "mix.gain_a")])
+            .expect("bindings validate");
+        let mut runner =
+            RackRunner::prepare_with_cc(req.clone(), 0, Some(cc.clone())).expect("prepares");
+        let before = runner.target_gains();
+        cc.tap().absorb(&MidiMsg::ControlChange {
+            channel: 0,
+            cc: 75,
+            value: 127,
+        });
+        runner.next_frame().expect("the frame renders");
+        let after = runner.target_gains();
+        assert!(
+            after.shape[0] > before.shape[0] + 0.5,
+            "CC 127 on mix.gain_a must raise the shape gain: {} -> {}",
+            before.shape[0],
+            after.shape[0]
+        );
+        assert!(
+            runner.gains.target() != before,
+            "the gain target change goes through the ramp (not a second smoother)"
+        );
     }
 }

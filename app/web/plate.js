@@ -7,14 +7,17 @@
    Public surface
    -------------
    knob({ id, label, min, max, step, value, defaultValue, size, format, unit,
-          disabled, dashed, lcd, onEdit, onInput, onCommit })
+          disabled, dashed, lcd, onEdit, onInput, onCommit, onContextMenu })
      size: 52 | 46 | 40 | 34 (default 52). format(value) -> string.
      lcd: an lcd() handle — double-click types into it. onEdit({initial,
      commit}) overrides that. Vertical drag (Shift = 10x finer), wheel-free;
-     double-click edits, right-click resets to defaultValue, Arrow keys step
-     (Shift = 10x finer), Home/End to min/max, PageUp/PageDown = 10 steps.
-     Handle: { el, knobEl, valueEl, arc, getValue(), setValue(v) [silent],
-               setDisabled(b), setDashed(b), setLabel(text), focus() }
+     double-click edits, right-click resets to defaultValue (or calls
+     onContextMenu({event, handle, reset}) when the descriptor supplies one),
+     Arrow keys step (Shift = 10x finer), Home/End to min/max, PageUp/PageDown
+     = 10 steps.
+     Handle: { el, knobEl, valueEl, arc, getValue(), setValue(v, {raw}),
+               setPending(text), setSubMark(text), setDisabled(b), setDashed(b),
+               setLabel(text), focus() }
 
    switch({ id, label, options, value, size, scale, disabled, onChange })
      options: ['Linear', ...] or [{label, value}, ...]. Click cycles, click
@@ -307,12 +310,16 @@
     var lastStr = null;
     var lastNow = null;
     var lastText = null;
+    // Pending value-slot text (MIDI learn shows `LEARN …` here) and the optional
+    // sub-mark line under the label (`CC n` for a bound knob).
+    var pendingText = null;
+    var subEl = null;
 
     function render() {
       var t = max > min ? (value - min) / (max - min) : 0;
       setKnobAngle(knobEl, t);
       setArc(scale.arc, t);
-      var str = String(fmt(value));
+      var str = pendingText !== null ? pendingText : String(fmt(value));
       if (str !== lastStr) {
         lastStr = str;
         valueText.textContent = str;
@@ -347,9 +354,9 @@
       toggleClass(knobEl, 'is-dashed', dashed);
     }
 
-    function setValueSilent(v) {
+    function setValueSilent(v, raw) {
       v = clamp(num(v, value), min, max);
-      if (step > 0) v = snapTo(v, min, step);
+      if (!raw && step > 0) v = snapTo(v, min, step);
       if (v === value) return false;
       value = v;
       render();
@@ -446,11 +453,19 @@
       applyUser(next, { input: true, commit: true });
     });
 
+    function resetToDefault() {
+      var target = snapTo(clamp(defaultValue, min, max), min, unitFor(false));
+      applyUser(target, { input: true, commit: true });
+    }
+
     knobEl.addEventListener('contextmenu', function (e) {
       e.preventDefault();
       if (disabled) return;
-      var target = snapTo(clamp(defaultValue, min, max), min, unitFor(false));
-      applyUser(target, { input: true, commit: true });
+      if (typeof desc.onContextMenu === 'function') {
+        desc.onContextMenu({ event: e, handle: handle, reset: resetToDefault });
+        return;
+      }
+      resetToDefault();
     });
 
     function commitText(text) {
@@ -478,7 +493,38 @@
       valueEl: valueEl,
       arc: scale.arc,
       getValue: function () { return value; },
-      setValue: function (v) { return setValueSilent(v); },
+      setValue: function (v, opts) { return setValueSilent(v, Boolean(opts && opts.raw)); },
+      // Value-slot text override (MIDI learn shows `LEARN …`); null restores the value.
+      setPending: function (text) {
+        var next = text === null || text === undefined ? null : String(text);
+        if (next === pendingText) return handle;
+        pendingText = next;
+        toggleClass(wrap, 'is-learn', pendingText !== null);
+        toggleClass(knobEl, 'is-learn', pendingText !== null);
+        render();
+        return handle;
+      },
+      // Sub-mark line under the label (`CC n` for a MIDI-bound knob); empty hides it.
+      setSubMark: function (text) {
+        var s = text === null || text === undefined ? '' : String(text);
+        if (!s) {
+          if (subEl) subEl.hidden = true;
+          toggleClass(wrap, 'is-cc', false);
+          return handle;
+        }
+        if (!subEl) {
+          subEl = el('span', 'pl-sub');
+          if (labelEl && labelEl.parentNode === wrap) {
+            wrap.insertBefore(subEl, labelEl.nextSibling);
+          } else {
+            wrap.insertBefore(subEl, knobEl);
+          }
+        }
+        if (subEl.hidden) subEl.hidden = false;
+        if (subEl.textContent !== s) subEl.textContent = s;
+        toggleClass(wrap, 'is-cc', true);
+        return handle;
+      },
       setDisabled: function (b) { disabled = !!b; applyAriaDisabled(); return handle; },
       setDashed: function (b) { dashed = !!b; applyDashed(); return handle; },
       setLabel: function (text) {
