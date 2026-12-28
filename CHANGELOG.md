@@ -11,6 +11,7 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   component factories (knob, stepped switch, rocker, keycap, LCD, panel, strip, screen inset,
   CRT, status strip), with a static component demo at `tools/plate-demo/index.html`.
 
+- **Rack mixer core** (`owb-params`, `owb-dsp::mix`): registry rows `mix.gain_a` / `mix.gain_b` (dB, −60…+12, default 0), `mix.xfade` (0…1, default 0) and `mix.law` (`linear` / `equal_power` / `smooth`, default `smooth`); `owb_dsp::mix::{FaderLaw, fader, db_to_gain, rack_gains}` — the selectable crossfade law, the −60 dB off-detent dB→gain rule and the `MixGains` bundle (channel B absent ⇒ music gains 0, mute ⇒ all four gains 0).
 - **Shape × music mixer — offline parity** (`owb-dsp::mix`, `owb project render --music`):
   - `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — the mixer sums the stereo music pair
     into the shape XY pair per channel: `X = shape_x·shape[0] + music_l·music[0]`,
