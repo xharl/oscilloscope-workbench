@@ -378,6 +378,22 @@ fn default_true() -> bool {
     true
 }
 
+impl RenderRequest {
+    /// Replay edit policy: set `fast_seek` from the edited registry id's [`params::EditClass`]
+    /// and the interaction that produced the request. Only a moving signal edit (knob
+    /// drag or MIDI CC) may use fast seek; look/tube edits and the idle/stop/export
+    /// exact replays always build `fast_seek = false`.
+    ///
+    /// The webview computes the same flag in `editClassOf` / `noteParamEdit`; this
+    /// method is the Rust-side statement of the policy and the unit-test seam.
+    pub fn with_edit_policy(mut self, id: &str, interaction: params::EditInteraction) -> Self {
+        self.fast_seek = params::EditClass::of(id)
+            .map(|class| class.allows_fast_seek(interaction))
+            .unwrap_or(false);
+        self
+    }
+}
+
 /// Debug payload for the canvas debug view: the scanner's frame samples in
 /// frame coordinates (x, y in [-1, 1], y down), optional z blanking and the
 /// closing seam distance.
@@ -4308,6 +4324,49 @@ mod tests {
             fast_seek: false,
             seed_params: true,
         }
+    }
+
+    /// Edit policy: the built request carries `fast_seek` only for a moving signal-class edit;
+    /// every look/tube edit and every idle/stop/export replay stays exact.
+    #[test]
+    fn edit_policy_sets_fast_seek_only_for_moving_signal_edits() {
+        let base = req(test_graph("text", "HI"));
+        let drag = base.clone().with_edit_policy("fit.margin", params::EditInteraction::Dragging);
+        assert!(drag.fast_seek, "signal drag must use fast seek");
+        let cc = base.clone().with_edit_policy("scan.samples", params::EditInteraction::Cc);
+        assert!(cc.fast_seek, "signal CC edit must use fast seek");
+        for (label, interaction) in [
+            ("idle", params::EditInteraction::Idle),
+            ("stop", params::EditInteraction::Stop),
+            ("export", params::EditInteraction::Export),
+        ] {
+            let exact = base.clone().with_edit_policy("fit.margin", interaction);
+            assert!(!exact.fast_seek, "signal {label} replay must be exact");
+        }
+        for id in ["look.exposure", "look.halo", "render.preview_fps", "profile.kind", "scan.blanking"] {
+            for interaction in [
+                params::EditInteraction::Dragging,
+                params::EditInteraction::Cc,
+                params::EditInteraction::Idle,
+                params::EditInteraction::Stop,
+                params::EditInteraction::Export,
+            ] {
+                let look = base.clone().with_edit_policy(id, interaction);
+                assert!(!look.fast_seek, "look-class {id} {interaction:?} must be exact");
+            }
+        }
+        for interaction in [
+            params::EditInteraction::Dragging,
+            params::EditInteraction::Cc,
+            params::EditInteraction::Idle,
+            params::EditInteraction::Stop,
+            params::EditInteraction::Export,
+        ] {
+            let tube = base.clone().with_edit_policy("render.raster", interaction);
+            assert!(!tube.fast_seek, "tube/raster edit must be exact");
+        }
+        let unknown = base.with_edit_policy("no.such_id", params::EditInteraction::Dragging);
+        assert!(!unknown.fast_seek, "unclassified id must stay exact");
     }
 
     #[test]

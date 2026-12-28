@@ -32,6 +32,21 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   token stylesheet (Archivo + JetBrains Mono bundled as woff2 with OFL texts) and plain-DOM
   component factories (knob, stepped switch, rocker, keycap, LCD, panel, strip, screen inset,
   CRT, status strip), with a static component demo at `tools/plate-demo/index.html`.
+- **Rack on the plate + edit classes** (`app/web/index.html`, `app/web/app.js`,
+  `app/web/rack.css`, `app/src-tauri/src/params.rs`, `app/src-tauri/src/lib.rs`): the Rack is
+  rebuilt as the 1440-wide instrument plate — 58 px nameplate (badge/wordmark/model, LCD,
+  `RACK │ SEQ` rocker, OPEN/SAVE/RENDER/STAGE/RESET keys, PWR LED), left panels A Source /
+  B Shape (40 px knobs + `3D TRANSFORM` disclosure) / C Motion, the 512² CRT in its bezel
+  with chin legends, transport (`Space`, `←`/`→`, `Home`), frame line, `LOOP`/`MUTE` keys and
+  printed flow strip, right panels D Scan (52 px knobs), E Screen·Look slate inset with the
+  `LOOK DEFAULTS` key and printed facts, F Output, and the 30 px status strip. Every control
+  is still registry-driven (`set_param`; writes coalesced to one flush per animation frame),
+  the Rack error is a red chip on the affected panel head + status text (no modal), and
+  look edits are kept out of the signal path. `EditClass::of` classifies every registry id
+  (L screen/look, T tube/raster, S signal, V verb) and `RenderRequest::with_edit_policy`
+  pins the replay rule: `fast_seek` only for a moving signal drag/CC edit, one exact replay
+  after 300 ms idle, on Space-stop and before PNG export (`MOD · SEEK` while a fast-seek
+  frame is live).
 
 - **Rack mixer core** (`owb-params`, `owb-dsp::mix`): registry rows `mix.gain_a` / `mix.gain_b` (dB, −60…+12, default 0), `mix.xfade` (0…1, default 0) and `mix.law` (`linear` / `equal_power` / `smooth`, default `smooth`); `owb_dsp::mix::{FaderLaw, fader, db_to_gain, rack_gains}` — the selectable crossfade law, the −60 dB off-detent dB→gain rule and the `MixGains` bundle (channel B absent ⇒ music gains 0, mute ⇒ all four gains 0).
 - **Rack mixer — document block, offline Rack render and the engine** (`owb-project`,
