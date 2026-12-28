@@ -29,8 +29,8 @@ CRT look); and the Tauri v2 desktop GUI in `app/` on its M1 TEK-2400 Rack plate 
 and Stage surfaces are shown in [Desktop GUI](#desktop-gui)).*
 
 **Status: v0.2.0-beta.1** — headless core, audio output, the desktop GUI and the project layer
-are working. `cargo test --workspace` is green (1,481 tests at the last gate), the GUI crate's
-own suite runs on the Linux and Windows CI runners, `owb selftest` passes 9/9 against
+are working. `cargo test --workspace` is green (1,482 tests at the last gate), the GUI crate's
+own suite (126 tests) runs on the Linux and Windows CI runners, `owb selftest` passes 9/9 against
 `tests/data/numbers.json`, and the CRT accuracy gate holds at 1 LSB @ 512² / 2 LSB @ 1024². The
 live surfaces are implemented too: the **instrument** (`owb-instrument`, the 41 registry host
 parameters), the **show** (`owb-show-plug` + `owb-react`, triggers and an audio tap) and the
@@ -278,8 +278,9 @@ and flow strip. Harness capture at 1440×880 with the mock bridge (synthetic fra
   `get_params`, `set_param`): source `TEXT │ FILE` with the glyph edited in the control LCD,
   fit / transform / 3D transform + warp + camera disclosure, motion presets, scan order /
   budget / samples, the four screen-class Look rows, and **G MIXER** (`mix.gain_a`, `mix.gain_b`,
-  `mix.xfade`, `mix.law`; the document `mix` block in `.osc`/`.owb`; `M`/`MUTE`). Knobs drag,
-  take arrow keys/PageUp/PageDown/Home/End and type exact values through the LCD; **Reset**
+  `mix.xfade`, `mix.law`; the document `mix` block in `.osc`/`.owb`; `M`/`MUTE`). Knobs drag (vertical or horizontal),
+  take arrow keys/PageUp/PageDown/Home/End and open exact entry through the LCD (`Enter`,
+  double-click or a click on the value slot); **Reset**
   (`reset_params`) restores every registry default and **Look defaults** resets the four look
   ids. Right-click a signal-class knob to arm **MIDI CC learn** (`midi_learn`); a bound knob
   shows its `CC n` mark and follows the preview header echo without an extra write, and the
@@ -382,6 +383,9 @@ The docs map — every file in `docs/`:
 - [docs/mix.md](docs/mix.md) — `owb-mix-plug` reference: the shape × music mixer as a CLAP effect, offline parity rule, signal flow, install/load in a DAW, headroom, tests.
 - [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the **audio tap acceptance** and **show plugin acceptance** tables, and the real-time loopback acceptance.
 - [docs/gui.md](docs/gui.md) — desktop GUI: Rack / Sequencer (SEQ) / Stage, the Rack mixer and MIDI CC, the Render/Settings sheets, edit classes and fast-seek, the keyboard map, the full Tauri command contract, measured perf numbers and the **known limits**.
+- [docs/rack-mixer.md](docs/rack-mixer.md) — Rack mixer design spec: channel A × channel B, gains, crossfade law, audible play; implemented through slice 2 (stream capture, slice 3, is not built).
+- [docs/ui-review-gui-refactor-c936338.md](docs/ui-review-gui-refactor-c936338.md) — laptop UI review of the GUI refactor (48 findings B01–B48, ThinkPad T530).
+- [docs/gui-refactor-bug-report-c936338.md](docs/gui-refactor-bug-report-c936338.md) — consolidated GUI defect report (adds B49 and the Windows 11 pass); the fixes are merged — the hardware-bound re-checks are §11 of `docs/laptop-test.md`.
 - [docs/laptop-test.md](docs/laptop-test.md) — manual run sheet for the new UI and the hardware checklist (audio, MIDI, ffmpeg export, fullscreen, scaling) on a Linux or Windows laptop.
 - [docs/live-design.md](docs/live-design.md) — design spec for the live **instrument** and **show**: one core, three surfaces, signal/screen split, 3D geometry, motion, oscillation morph; decisions D1–D22 closed.
 - [docs/ui-redesign.md](docs/ui-redesign.md) — interface redesign: Rack / Sequencer / Stage wireframes, control inventory → disposition, keyboard map, UI decisions U1–U14 closed; *implemented* status line.
@@ -424,7 +428,8 @@ The docs map — every file in `docs/`:
   only `TEXT`/`FILE` sources and the document `mix` file bed exist. MIDI CC can bind
   signal-class ids only (screen- and verb-class ids are refused) and CC 20–23 are reserved for
   the mixer; a loaded `.osc`/custom graph follows a CC on the audible play thread and the knob
-  echo but the preview frame does not rebuild the custom graph. The paused look-edit path is
+  echo but the preview frame does not rebuild the custom graph — a custom graph is
+  preview-only: audible Play and the Rack render refuse it with an explicit message. The paused look-edit path is
   over the 20 ms UI budget (47.5 ms in the headless mock: 30 ms look coalescing + exact frame);
   signal-class edits stay inside the 40 ms fast-seek budget. `Export PNG` (E) writes the current
   frame; the **Render** sheet (R) writes a full-definition WAV and, with **Audio + video**, an

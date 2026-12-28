@@ -1,6 +1,10 @@
-# Rack mixer — channel A × channel B (design spec, draft)
+# Rack mixer — channel A × channel B (design spec)
 
-Status: **draft** (2026-12-27, rev 3) — for review, nothing implemented.
+Status: **implemented** (rev 5, merged 2026-12-28) — slices 1–2 are in `main`: the registry
+rows `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law`, `owb-dsp::mix` (`FaderLaw`, `fader`,
+`db_to_gain`, `rack_gains`), the document `mix` block in `.osc`/`.owb`, the Rack **G MIXER**
+panel, the audible `rack_play_*` thread with the 5 ms mute ramp, and the Render sheet's mixer
+line. **Slice 3 (stream capture) is not built** — the `STREAM` source stays hidden (O6).
 Scope: the Rack's instrument-level mixer — channel A (the generator) × channel B (an audio
 file or an audio input stream), per-channel gain, a crossfade fader with a **selectable
 law**, the channel-B source, audible Rack play with a mute toggle, and the mixer state

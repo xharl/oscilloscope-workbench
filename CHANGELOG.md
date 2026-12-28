@@ -96,11 +96,11 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 ### Changed
 
 - **Show is now Sequencer (SEQ)** throughout the GUI and docs: the `Rack │ SEQ` rocker, SEQ
-  surface, stage and drawer copy. The command handler exposes 45 commands: the original 29 names
-  unchanged plus 16 additive ones (`osc_open`, `osc_save`, `preview_start`, `preview_update`,
+  surface, stage and drawer copy. The command handler exposes 46 commands: the original 29 names
+  unchanged plus 17 additive ones (`osc_open`, `osc_save`, `preview_start`, `preview_update`,
   `preview_stop`, `preview_ack`, `rack_play_start`, `rack_play_update`, `rack_play_mute`,
   `rack_play_stop`, `rack_play_status`, `midi_ports`, `midi_learn`, `midi_learn_status`,
-  `midi_bindings`, `set_fullscreen`).
+  `midi_bindings`, `set_fullscreen`, `project_transport`).
 - `AppSettings` gains `midiInEnabled` / `midiInPort`; `save_settings` applies the MIDI input
   open/close to the CC runtime.
 - The Rack graph is built per request by `rack_graph` from the registry values (source →
@@ -117,6 +117,31 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **GUI defect pass — laptop reports at `c936338` (49 findings, B01–B49)** — fixed in five
+  commits merged to `main` (PR #1, `ad1a212`). Layout and contrast: Rack grid tracks
+  `minmax(300px,340px) minmax(0,1fr) minmax(300px,330px)`, columns scroll, the SEQ upper deck
+  drops to a scrolling after-list at ≤1320 px, the centre CRT scales instead of clipping,
+  `show.css` fonts raised to 9 px, the 3D disclosure body is capped and in-flow at ≤800 px
+  height, the LCD row ellipsizes and the status strip no longer overflows. Readouts: the
+  playing header now drives the beat/OSD/cue readouts (~15 Hz), the bar readout clamps at the
+  last beat and the Stage HUD uses the document meter; a new engine-only `project_transport
+  { bpm, looping }` command puts BPM/LOOP edits on an open preview without writing the file.
+  Widgets: `parseNumber` end-anchored (trailing junk refused, single comma accepted), knob snap
+  anchored at the default with clamp after snap, Home/End to the ends, LCD entry grows its input
+  and restores focus to the sheet/control it came from, rocker rollback on a refused
+  `onChange`, knob exact entry on `Enter` / value-slot click and horizontal drag. Keyboard and
+  focus: the Trigger Map sheet owns the keyboard, `?` opens Key Map from the base layer only,
+  the four modal sheets take focus and trap Tab (restoring the opener on close), range sliders
+  no longer swallow shortcuts, Space/Enter on a focused LCD opens the editor only, and a
+  surface-switching rocker focuses the new surface's rocker. State layer: opening a `.osc`/
+  graph JSON stops the audible play thread and clears an accepted discard; concurrent
+  bpm/loop/trigger edits survive an in-flight cue-edit reply; cancel/refusal of MIDI learn
+  restores the LCD and a silent cancel still disarms the backend arm; SEQ knobs ignore
+  right-click; SAVE refuses `.osc` too; the transition BEATS knob grows its max for longer
+  loaded transitions; a custom graph refuses audible Play and the Rack render with an explicit
+  message; a failed `live_stop` clears the local running flag; the live run locks Prev/Next,
+  arrows/Home/digit jumps, `L` and rail clicks; trigger `+ROW` is inert without a project;
+  `showError` also writes the drawer Session Log (deduped).
 - **Rack advanced blanking row** — opening the screen disclosure referenced a non-existent
   constant; it now points at `RACK_ADVANCED_SCREEN_IDS`, so `scan.blanking` is wired instead of
   throwing during Rack init.
@@ -187,9 +212,10 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Tests
 
-- `cargo test --workspace`: **1,481 passed, 0 failed** at the last full gate; `owb selftest` ALL
-  PASS (9/9); `cargo metadata --locked` clean. The GUI crate's own suite (`app/src-tauri`, 124
-  test functions at this tree) runs in the `windows` and `app-linux` CI jobs.
+- `cargo test --workspace`: **1,482 passed, 0 failed** at the last full gate, plus 191
+  link-feature tests; `owb selftest` ALL PASS (9/9); `cargo metadata --locked` clean. The GUI
+  crate's own suite (`app/src-tauri`, 126 test functions at this tree) runs in the `windows`
+  and `app-linux` CI jobs.
 - Static: `node --check` on `app/web/app.js`, `plate.js`, `preview-worker.js`; selector audit
   321 ids / 0 duplicate / 0 missing; 349 functions / 0 dead; `perf/gui_profile.py --self-test`
   exits 0.

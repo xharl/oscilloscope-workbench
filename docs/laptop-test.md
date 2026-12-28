@@ -358,7 +358,7 @@ commit:             <git log -1 --oneline>
 
 | # | check | expected | observed | pass |
 |---|---|---|---|---|
-| 2.1 | `cargo test --workspace` | 1,481 passed, 0 failed | | |
+| 2.1 | `cargo test --workspace` | 1,482 passed, 0 failed | | |
 | 2.2 | `owb selftest` | ALL PASS (9/9) | | |
 | 2.3 | `node --check app/web/*.js` | exit 0 | | |
 | 2.4 | `perf/gui_profile.py --self-test` | `self-test: ok`, exit 0 | | |
@@ -404,3 +404,17 @@ commit:             <git log -1 --oneline>
 
 File one issue per failure: what you ran, the verbatim output (or the DOM state / step number
 and console text), the commit, the OS and rustc version.
+
+## 11. Defect-pass re-check (laptop reports at c936338)
+
+The B01–B49 fixes are merged; these items can only be confirmed on real WebKitGTK (Linux) /
+WebView2 (Windows) or with hardware:
+
+| # | check | pass criteria | Windows | Linux |
+|---|---|---|---|---|
+| R1 | B03 — SEQ/Stage readouts while the preview plays (beat, OSD, cue, bar) | values move during playback and match on pause; no stale beat | | |
+| R2 | B05 / B11 — SEQ after-list and SEQ LCD at ≤1320 px and narrow widths | after-list scrolls, LCD ellipsizes, no overlap with the tempo cell | | |
+| R3 | B49 — long status-strip flash message | message ellipsizes inside the strip, no overflow | | |
+| R4 | B17 — MIDI CC learn cancel (Esc / right-click) with a real controller or loopMIDI | LCD returns to the idle readout; next CC does not bind the old knob | | |
+| R5 | B26 — audible tempo change before SAVE | playing Rack follows the BPM knob; the `.osc`/`.owb` file changes only on SAVE | | |
+| R6 | W3/W4 keyboard and state flows — modal Tab trap, `?` from base layer, range slider shortcuts, custom-graph Play/Render refusal, live lock | behave as in `docs/gui.md` | | |

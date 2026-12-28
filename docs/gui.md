@@ -222,14 +222,18 @@ generated from the `owb-params` registry or is a fixed static view over a regist
   same `RackRequest` through the simulator and writes to the cpal sink (ALSA/WASAPI) through a
   5 ms `RampedGains` per-sample ramp, so gain and mute changes do not click. `M`/`MUTE` toggles
   the thread mute (seeded from the document `mix.mute`; the badge shows `MUTED`). A refused
-  start never blocks the preview: the audio line reads `audio: preview only — <error>`.
+  start never blocks the preview: the audio line reads `audio: preview only — <error>`. With a
+  custom `.osc`/graph loaded, audible Play refuses with `custom graph — preview only` and the
+  Rack render with the same note — a custom graph is preview-only.
 - **MIDI CC learn** (right-click a continuous Rack signal knob): `midi_learn {id}` arms the
   learn; the value slot shows `LEARN …`, the LCD `<id> · move a CC`, the strip
   `<id> · move a CC`. The next control change on the enabled MIDI-IN input binds it
   (`midi_learn_status` returns the outcome once), the knob gains a `CC n` sub-mark, and the
   `D` drawer's `CC BINDINGS` lists it. Right-click a bound knob → `Unbind MIDI`; `Esc` or a
   second right-click cancels a learn; a reserved CC 20–23 or a screen/verb-class id is refused
-  with the validation message. `midi_bindings` mirrors the document's list to the backend CC
+  with the validation message. A cancel or a refused CC restores the LCD idle readout and its
+  idle timer, and a silent cancel (re-target) still disarms the backend arm
+  (`midi_learn {id: null}`). `midi_bindings` mirrors the document's list to the backend CC
   runtime; each frame header echoes only changed bound ids (`cc: [{id, value}]`), the knob arc
   and value follow the echo without writing the registry, and the moving edit uses fast-seek
   while CCs arrive with one exact replay 300 ms after the last one. Settings → **MIDI IN**
@@ -304,8 +308,19 @@ the same plate vocabulary.
   cue transition. `Digit3`–`Digit9` jump to a cue.
 - **Save**: `SAVE` writes the `.owb` through `project_save` (bpm, loop, cue lengths/ops,
   triggers) and flashes `saved <path> — bpm …, N cues, M trigger rows`; an unsaved `.owb` asks
-  for a path (`pick_save_path`, extension `owb`), refuses the graph extension and asks before
-  discarding dirty edits.
+  for a path (`pick_save_path`, extension `owb`), refuses the graph JSON and `.osc` extensions
+  and asks before discarding dirty edits.
+- **Live lock**: while a live run is on, `#wbPrev`/`#wbNext` are disabled and the cue
+  seek/jump keys (`←`/`→`, `Home`, `3`–`9`), `L` and rail clicks are ignored; `Space` still
+  toggles the run.
+- **Editing invariants**: a loaded transition may span more than 64 beats — the BEATS knob
+  raises its max to the loaded span instead of truncating it on the next edit; the reply of an
+  in-flight cue-edit batch only applies to fields unchanged since it was sent (concurrent
+  BPM/loop/trigger edits survive and keep the dirty flag); an accepted discard after opening
+  another file clears the old SEQ document first; opening a `.osc`/graph JSON stops the
+  audible play thread and the preview transport; `+ROW` in the trigger sheet is inert without
+  a project; a refused `live_stop` clears the local running flag instead of leaving the strip
+  in LIVE.
 
 ### Stage — the full-bleed tube
 
@@ -380,7 +395,12 @@ the same plate vocabulary.
   1–60.
 - **`?` key map** (`#helpOverlay`, `#helpTitle`, `#helpClose`; Esc/`×`/backdrop close): the table
   has `Key │ Rack │ SEQ │ Stage` columns and the footer `owb-core · deterministic`; while open
-  only `?` and `Esc` act.
+  only `?` and `Esc` act. `?` opens the key map from the base layer only (ignored while
+  Settings, Render or the Trigger map sheet is up).
+- **Modal focus**: Settings, Render, the `?` key map and the Trigger map sheet take focus when
+  they open, trap `Tab`/`Shift+Tab` inside the sheet and return focus to the opener on close.
+  The Trigger map sheet owns the global keyboard while it is open; `Esc` closes the topmost
+  sheet (Render → Settings → Key Map → Trigger map → drawer → Stage → blur field).
 - **Trigger-map sheet** (`#wbTriggers`): `#wbTrigTag`, `#wbTrigTable` (`On / Value / Action /
   Target`), `#wbAddTrigger`, `#wbSaveTrig`, `#seqTrigClose`; saves through `project_save`'s
   `triggers` replacement; uneditable rows are read-only pass-throughs saved verbatim.
@@ -429,14 +449,27 @@ The only Rack rows that are not built from the registry are the static source co
 shown as a key). The Rack resets through `reset_params`; the look reset writes the four look ids
 to their defaults.
 
+- **Knob contract** (`plate.js`): a knob drags vertically or horizontally (the dominant axis
+  wins; `Shift` drags fine), takes arrow keys, `PageUp`/`PageDown` and `Home`/`End` (the ends),
+  and opens exact text entry with `Enter`, a double-click or a click on the value slot (the
+  shared LCD editor). Typed values are parsed whole (`12abc` is refused; a single comma is the
+  decimal point), snapped on a grid anchored at the spec default, then clamped. Right-click on a
+  Rack registry knob resets it to the default; the SEQ deck knobs (beats, length, BPM) have no
+  default and ignore the context menu.
+
 ## Keyboard map
 
 The global `keydown` handler routes `Esc` → cc-learn cancel → Render → Settings → `?` overlay →
 trigger sheet → drawer → Stage exit → blur field; then `?`; then the Stage branch (which returns
 before the Rack/SEQ branches); then `F`, `D`, `E`, `R`, `L`, `M`, `S`; then `1`/`2`; then the
-SEQ branch; then Rack. While `?` or a sheet is open the surface keys are swallowed. Typing in an
-`input`/`textarea`/`select` never triggers surface keys, and `Space` on a focused button/keycap
-activates that control (the handler prevents the native double-fire).
+SEQ branch; then Rack. While `?` or any sheet (Settings, Render, Key Map, Trigger map) is open
+the surface keys are swallowed and `?` only opens from the base layer. Typing in an
+`input`/`textarea`/`select` never triggers surface keys — a focused range slider is not a
+typing field and shortcuts keep working — and while a live run is on the SEQ cue navigation keys
+(`←`/`→`, `Home`, `3`–`9`, `L`) are refused. `Space` on a focused button/keycap activates that
+control (the handler prevents the native double-fire); `Space`/`Enter` on a focused Rack LCD or
+glyph opens the editor only (`stopPropagation`), and `→` on a rocker that switched surfaces
+moves focus to the new surface's rocker.
 
 | Key | Rack | SEQ | Stage |
 |---|---|---|---|
@@ -465,8 +498,8 @@ edits at the field level.
 `app/src-tauri/src/lib.rs` exposes the engine over Tauri IPC. The webview bridge is
 `window.__TAURI__.core.invoke(command, args)`; the names below are the **wire names** (two
 commands are Rust functions renamed to `preview_start`/`preview_update` so the front end sees the
-same names as before the CC echo wrapper). 45 commands total; the original 29 names are
-unchanged, the other 16 are additive.
+same names as before the CC echo wrapper). 46 commands total; the original 29 names are
+unchanged, the other 17 are additive.
 
 | Command | Request → response |
 |---|---|
@@ -490,6 +523,7 @@ unchanged, the other 16 are additive.
 | `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, mix, cc bindings, look). |
 | `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes }], triggers }`. Validates/compiles and checks imports. |
 | `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. |
+| `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |
 | `project_render` | `{ req: ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset?, exposure?, bloom?, halo?, persistence?, music?, mixShape?, mixMusic?, mixFrame?, cc? } }` → the `render_raw` layout (`[u32 meta][RGB8]`) whose meta adds `beat`, `totalBeats`, `bpm`, `cueIndex`, `cueOscillation`, `beatInCue`, `transitionKind`, `transitionProgress`, `transitionAmount`, `outgoingCue`. The preserved raw single-frame project path (the live SEQ preview uses `preview_start`/`preview_update` with a project surface request). |
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
@@ -696,10 +730,11 @@ for the current UI.
 
 ### What has been run
 
-- **CI / workspace.** The last full gate ran `cargo test --workspace` with **1,481 passed, 0
-  failed** (all crates, including `owb-project` mix/CC/scene tests and the CLI `project_render`
-  showcase tests), `owb selftest` **ALL PASS (9/9)**, and `cargo metadata --locked` clean. The
-  GUI crate's own suite (124 `#[test]` functions in `app/src-tauri/src/*.rs` at this tree) runs
+- **CI / workspace.** The last full gate ran `cargo test --workspace` with **1,482 passed, 0
+  failed** (all crates, including `owb-project` mix/CC/scene tests, `project_transport` and the
+  CLI `project_render` showcase tests), `owb selftest` **ALL PASS (9/9)**, and `cargo metadata
+  --locked` clean. The GUI crate's own suite (126 `#[test]` functions in
+  `app/src-tauri/src/*.rs` at this tree) runs
   in the `windows` and `app-linux` CI jobs (`cd app/src-tauri && cargo test --no-fail-fast`);
   those jobs' `test result:` lines are the authority for the GUI suite.
 - **Static checks** (this tree): `node --check app/web/app.js`, `plate.js`, `preview-worker.js`
@@ -720,6 +755,12 @@ for the current UI.
   fades with `H`, exits to `rackVisible:true`; SEQ trigger sheet opens; SEQ save calls
   `project_save` once and flashes `saved /fake/showcase.owb — bpm 120, 3 cues, 8 trigger rows`;
   `errors: []`.
+- **GUI defect pass (2026-12-28).** The two laptop reports at `c936338` (48 + 1 findings,
+  B01–B49) were fixed in five commits merged to `main` (`ad1a212`): CI gate green (1,482
+  workspace tests, 191 link-feature tests, 126 GUI crate tests), `node --check` clean, the
+  headless-Chromium plate probe 13/13 and the CSS harness at 1120×800 / 1240×872 / 1440×900
+  green. Items that need real WebKitGTK/WebView2 rendering or hardware are the re-check list
+  in `docs/laptop-test.md` §11 (B03, B05, B11, B49, B17 real loopMIDI, B26).
 - **`perf/gui_profile.py`** — `--self-test` exits 0 (`self-test: ok`); `--step-ids` lists the
   plate control ids; the step list covers Rack boot, source LCD editing, shape/3D rows, motion,
   mixer, play, settings, render, CC learn, SEQ cue field, stage.
@@ -759,8 +800,9 @@ deleted only after every row had a new anchor.
 - **MIDI CC limits.** Bindings are signal-class ids only; screen/verb ids are refused, CC 20–23
   are reserved for the mixer, and the mapping is `0..=127 → [min,max]`. A loaded `.osc`/custom
   graph follows a CC on the audible play thread and the knob echo, but the preview frame does
-  not rebuild the custom graph. Real-hardware MIDI-in latency and the `CC → audible` budget are
-  not measured in the headless environment.
+  not rebuild the custom graph; a custom graph is preview-only (audible Play and the Rack render
+  refuse it with an explicit message). Real-hardware MIDI-in latency and the `CC → audible`
+  budget are not measured in the headless environment.
 - **Paused look-edit latency** is over the 20 ms UI budget (47.5 ms in the headless mock: 30 ms
   look coalescing + exact frame). Fast-seek signal edits stay comfortably inside 40 ms.
 - **Render hardware.** MP4 output needs `ffmpeg` on `PATH`; without it the sheet says so and
@@ -776,6 +818,11 @@ deleted only after every row had a new anchor.
   a run's clock/bpm/device/quantise are fixed at Go live (the preview BPM edits the document, it
   does not re-tempo a running session), `oscPort` 0 means off, and there is no live control-track
   recording or scene triggering. `live_stop` keeps the last snapshot.
+- **Laptop re-check pending.** The defect-pass fixes that only show on real WebKitGTK /
+  WebView2 rendering or hardware — B03 (readouts while playing), B05/B11 (SEQ after-list and
+  LCD overlap), B49 (status strip message), B17 (loopMIDI learn cancel), B26 (audible tempo
+  change before SAVE) — are verified in the headless Chromium harness and unit tests, not yet
+  on the laptop (§11 of `docs/laptop-test.md`).
 - **SEQ editing** covers cue add/remove/reorder/kind/ease/length, scene signal overrides, scene
   Look, preview-only Look overrides, trigger map with pass-through rows, bpm/loop and live
   config. Importing an `.osc` into an open project and opening an embedded oscillation from a
