@@ -9,7 +9,9 @@ devices and the render worker.
 Three surfaces share the plate: **Rack** (the instrument), **Sequencer (SEQ)** (the `.owb`
 timeline deck) and **Stage** (full-bleed tube). There is no top bar and no bottom status bar:
 the nameplate carries the surface rocker `RACK │ SEQ`, the `OPEN` / `SAVE` / `RENDER` / `STAGE`
-keys (plus `RESET` on the Rack and `DEV` on both), each surface has its own status strip, and
+keys (plus `RESET` on the Rack — SEQ keeps an invisible `RESET` slot so the key cluster, the
+LCD and the rocker sit at the same x on both surfaces — and `DEV` on both), each surface has
+its own status strip, and
 the **Render** / **Settings** sheets, the `?` key map and the `D` developer drawer ride over the
 plate.
 

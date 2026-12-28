@@ -3896,6 +3896,17 @@
       const stageKey = P.keycap({ id: 'stage', label: 'STAGE', onClick: () => enterStage('show') });
       stageKey.el.id = 'wbStage';
       headR.appendChild(stageKey.el);
+      // Slot parity with the Rack head (B07): [rocker, OPEN, SAVE, RENDER, STAGE, RESET,
+      // DEV]. RESET only means something on the Rack, so SEQ carries an invisible RESET
+      // slot: same key cluster width, so the LCD slot and the RACK|SEQ rocker sit at the
+      // same x on both surfaces instead of sliding by one keycap.
+      const resetSlot = P.keycap({ id: 'reset-slot', label: 'RESET', onClick: () => {} });
+      resetSlot.el.id = 'seqResetSlot';
+      resetSlot.el.style.visibility = 'hidden';
+      resetSlot.el.style.pointerEvents = 'none';
+      resetSlot.el.tabIndex = -1;
+      resetSlot.el.setAttribute('aria-hidden', 'true');
+      headR.appendChild(resetSlot.el);
       const devKey = P.keycap({ id: 'dev', label: 'DEV', onClick: () => setDevDrawer(!drawerOpen) });
       devKey.el.id = 'seqDevToggle';
       devKey.el.title = 'Developer drawer (D)';
