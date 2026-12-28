@@ -1,11 +1,15 @@
 name: release
 
 # Tag push (`v0.1.0-beta.1`, `v0.2.0`, ...) builds the Linux and Windows binaries and
-# attaches them to a GitHub release (prerelease when the tag contains a hyphen).
-# Plain binaries, not installers: `bundle.active` is false in app/src-tauri/tauri.conf.json.
+# installers — an NSIS setup .exe on Windows, a .deb and an .AppImage on Linux — and attaches
+# them to a GitHub release (prerelease when the tag contains a hyphen). Portable archives and
+# checksums are published beside the installers.
+# `workflow_dispatch` runs the same build and uploads the workflow artifacts WITHOUT creating a
+# release: the pre-tag check that the installers bundle on both runners.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -13,6 +17,12 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  # Pinned to the `tauri` crate version in app/src-tauri/Cargo.lock (2.13.1): `tauri build`
+  # refuses a CLI whose version does not match the crate. Prebuilt binary via npm — no
+  # `cargo install tauri-cli` compile on every run.
+  TAURI_CLI: "@tauri-apps/cli@2.13.1"
 
 jobs:
   linux:
@@ -24,23 +34,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: System dependencies (ALSA for the CLI, GTK/WebKitGTK for the GUI)
+      - name: System dependencies (ALSA, GTK/WebKitGTK, libfuse2 for the AppImage tooling)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq pkg-config libasound2-dev \
             libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev libsoup-3.0-dev
+            librsvg2-dev libsoup-3.0-dev libfuse2
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
             app/src-tauri -> target
+      - name: Install Tauri CLI (prebuilt, via npm)
+        run: npm install -g "$TAURI_CLI"
       - name: Build CLI (release)
         run: cargo build --release --locked -p owb-cli
-      - name: Build GUI (release)
+      - name: Build GUI + bundles (.deb, .AppImage)
         run: |
           cd app/src-tauri
-          cargo build --release --locked
+          tauri build --bundles deb appimage -- --locked
       - name: Smoke the built CLI
         run: |
           ./target/release/owb selftest
@@ -56,13 +68,19 @@ jobs:
           cp app/src-tauri/target/release/owb-gui "dist/$PKG/owb-gui"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/$PKG/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "$PKG"
+          cp app/src-tauri/target/release/bundle/deb/*.deb "dist/${PKG}.deb"
+          cp app/src-tauri/target/release/bundle/appimage/*.AppImage "dist/${PKG}.AppImage"
           ( cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256" )
+          ( cd dist && sha256sum "${PKG}.deb" > "${PKG}.deb.sha256" )
+          ( cd dist && sha256sum "${PKG}.AppImage" > "${PKG}.AppImage.sha256" )
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: linux
           path: |
             dist/*.tar.gz
+            dist/*.deb
+            dist/*.AppImage
             dist/*.sha256
           if-no-files-found: error
 
@@ -80,12 +98,14 @@ jobs:
           workspaces: |
             . -> target
             app/src-tauri -> target
+      - name: Install Tauri CLI (prebuilt, via npm)
+        run: npm install -g "$TAURI_CLI"
       - name: Build CLI (release)
         run: cargo build --release --locked -p owb-cli
-      - name: Build GUI (release)
+      - name: Build GUI + NSIS installer
         run: |
           cd app/src-tauri
-          cargo build --release --locked
+          tauri build --bundles nsis -- --locked
       - name: Package
         run: |
           set -euo pipefail
@@ -96,18 +116,23 @@ jobs:
           cp app/src-tauri/target/release/owb-gui.exe "dist/$PKG/owb-gui.exe"
           cp LICENSE-MIT LICENSE-APACHE README.md "dist/$PKG/"
           pwsh -NoProfile -Command "Compress-Archive -Path 'dist/$PKG' -DestinationPath 'dist/${PKG}.zip' -Force"
+          cp app/src-tauri/target/release/bundle/nsis/*-setup.exe "dist/${PKG}-setup.exe"
           ( cd dist && sha256sum "${PKG}.zip" > "${PKG}.zip.sha256" )
+          ( cd dist && sha256sum "${PKG}-setup.exe" > "${PKG}-setup.exe.sha256" )
           ls -l dist
       - uses: actions/upload-artifact@v4
         with:
           name: windows
           path: |
             dist/*.zip
+            dist/*-setup.exe
             dist/*.sha256
           if-no-files-found: error
 
   release:
     needs: [linux, windows]
+    # workflow_dispatch builds and uploads the workflow artifacts only; a tag push publishes.
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

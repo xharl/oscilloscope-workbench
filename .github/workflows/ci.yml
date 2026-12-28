@@ -116,8 +116,9 @@ jobs:
         run: |
           cd app/src-tauri
           cargo test --no-fail-fast
-      # `bundle.active` is false in app/src-tauri/tauri.conf.json, so this links
-      # owb-gui.exe against the runner's WebView2 — it builds no installer. The app is
+      # `bundle.active` is true in app/src-tauri/tauri.conf.json, but this step runs plain
+      # `cargo build --release` — it links owb-gui.exe against the runner's WebView2 and builds
+      # no installer (bundling is release.yml's job). The app is
       # outside the root workspace and carries its own committed Cargo.lock.
       #
       # 2026-12-26 (Xavier): the release link is the 11 min long pole of this job and is
@@ -170,8 +171,9 @@ jobs:
         run: |
           cd app/src-tauri
           cargo test --no-fail-fast
-      # `bundle.active` is false in app/src-tauri/tauri.conf.json, so this links the owb-gui
-      # binary only — no installer, no bundling tooling.
+      # `bundle.active` is true in app/src-tauri/tauri.conf.json, but this step runs plain
+      # `cargo build --release` — it links the owb-gui binary only: no installer, no bundling
+      # tooling (release.yml bundles on tags).
       #
       # 2026-12-27 (Xavier): same rule as the windows job — a per-commit run does not link the
       # release binary. release.yml builds and packages it on a tag; this step is the manual

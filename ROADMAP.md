@@ -21,8 +21,10 @@ Directions for the next releases:
   (D7/D9): the plugins ship the host-free preview core and `owb scope` is the standalone
   preview window. Hardware verification (real CLAP host, audio device, MIDI controller)
   is tracked in #31.
-- **Installers** — Tauri bundling: MSI/NSIS on Windows, AppImage/deb on Linux (the plain
-  binaries and release workflow exist already).
+- **Installers — NSIS + `.deb` + `.AppImage` shipped** (`release.yml`, v0.3.0-beta.1): per-user
+  NSIS setup `.exe` (no admin prompt, Start Menu shortcut, WebView2 bootstrapper when missing),
+  Debian/Ubuntu `.deb`, AppImage. Left: MSI (WiX) and code signing — SmartScreen warns until the
+  Windows binaries are signed.
 - **Windows re-measure** — re-profile the GUI and simulator on an 8-thread Windows laptop and
   refresh `perf/RESULTS.md`.
 - **Windows binaries signed** and release provenance (checksums are published per archive).

@@ -32,10 +32,12 @@ cargo build --release
 target\release\owb-gui.exe
 ```
 
-`cargo run --release` does the same. `bundle.active` is `false` in `tauri.conf.json`, so there is
-no installer and no `cargo tauri build` step: `owb-gui.exe` *is* the app (the `web/` frontend and
-`icons/icon.ico` are embedded at build time; `tauri-build` needs the `.ico`, so keep it
-committed). Prerequisites, the CLI build, the perf expectations and a troubleshooting table:
+`cargo run --release` does the same. `bundle.active` is `true` in `tauri.conf.json`, so `cargo
+tauri build` (Tauri CLI 2.13.x, matching the `tauri` crate) also produces the installers — NSIS
+`.exe` on Windows, `.deb`/`.AppImage` on Linux — which is what `release.yml` publishes; plain
+`cargo build --release` still builds just `owb-gui`, with the `web/` frontend and `icons/icon.ico`
+embedded at build time (`tauri-build` needs the `.ico`, so keep it committed). Prerequisites, the
+CLI build, the perf expectations and a troubleshooting table:
 [`../docs/windows.md`](../docs/windows.md).
 
 ## What it does

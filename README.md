@@ -46,19 +46,30 @@ roadmap in [ROADMAP.md](ROADMAP.md).
 
 ## Download (beta)
 
-Prebuilt binaries for the current beta are on the
-[Releases page](https://github.com/xharl/oscilloscope-workbench/releases) (prerelease):
-`owb-0.3.0-beta.1-linux-x86_64.tar.gz` and `owb-0.3.0-beta.1-windows-x86_64.zip`, each with a
-`.sha256` checksum. Each archive contains the `owb` CLI, the `owb-gui` desktop app and the
-licenses.
+Installers for the current beta are on the
+[Releases page](https://github.com/xharl/oscilloscope-workbench/releases) (prerelease). Pick the
+file for your machine:
 
-| platform | `owb` (CLI) needs | `owb-gui` needs |
+| platform | file | how to install |
 |---|---|---|
-| Linux x86_64 | glibc; `libasound2` for `owb play` | WebKitGTK 4.1 + GTK 3 (`libwebkit2gtk-4.1-0`, `libgtk-3-0`, `libayatana-appindicator3-1`, `librsvg2-2`) |
-| Windows x86_64 | nothing extra | WebView2 runtime (present on Windows 11 / recent Windows 10) |
+| Windows x86_64 | `owb-0.3.0-beta.1-windows-x86_64-setup.exe` | Double-click it and follow the wizard. Installs for the current user (no administrator prompt), adds a Start Menu shortcut, and uninstalls from *Settings → Apps*. |
+| Linux x86_64, Debian/Ubuntu | `owb-0.3.0-beta.1-linux-x86_64.deb` | `sudo apt install ./owb-0.3.0-beta.1-linux-x86_64.deb` (apt pulls the WebKitGTK runtime), or double-click it in your app store. |
+| Linux x86_64, other distros | `owb-0.3.0-beta.1-linux-x86_64.AppImage` | `chmod +x owb-0.3.0-beta.1-linux-x86_64.AppImage && ./owb-0.3.0-beta.1-linux-x86_64.AppImage` (needs FUSE 2: `libfuse2` / `fuse2`). |
+
+The installers install the desktop app (`owb-gui`). The `owb` command-line tool ships in the
+portable archives, `owb-0.3.0-beta.1-linux-x86_64.tar.gz` and
+`owb-0.3.0-beta.1-windows-x86_64.zip` (CLI + GUI + licenses, nothing to install: extract and
+run) — take those if you want the CLI or a self-contained folder. Every file has a `.sha256`
+checksum published beside it.
+
+The Windows installer is **not code-signed**, so SmartScreen shows *Windows protected your PC* on
+first launch: click *More info → Run anyway* — the `.sha256` beside the file proves it is the
+exact archive published here. The Windows build needs the WebView2 runtime; the installer
+fetches it only if the machine lacks it. The Linux `.deb` declares WebKitGTK 4.1 and GTK 3 as
+package dependencies; the AppImage bundles them.
 
 ```sh
-# Linux
+# Linux portable archive
 tar -xzf owb-0.3.0-beta.1-linux-x86_64.tar.gz && cd owb-0.3.0-beta.1-linux-x86_64
 sha256sum -c ../owb-0.3.0-beta.1-linux-x86_64.tar.gz.sha256   # if you kept the file next to it
 ./owb selftest
@@ -67,7 +78,7 @@ sha256sum -c ../owb-0.3.0-beta.1-linux-x86_64.tar.gz.sha256   # if you kept the 
 ```
 
 ```powershell
-# Windows (after extracting the zip)
+# Windows portable archive (after extracting the zip)
 .\owb.exe selftest
 .\owb.exe render --text HELLO --out hello.png --wav hello.wav
 .\owb-gui.exe
@@ -439,7 +450,9 @@ The docs map — every file in `docs/`:
   `owb project render --video`. The embedded plugin editor windows (Stage in the show plugin,
   the instrument scope preview) are deferred; Stage is the app's window surface only (NDI/Spout
   and recording are later work).
-- No installers yet (plain binaries; see [ROADMAP.md](ROADMAP.md)); Windows binaries are unsigned.
+- Installers exist (NSIS setup `.exe` on Windows, `.deb` + `.AppImage` on Linux; no MSI and no
+  macOS artifacts yet) but no binary is code-signed — Windows SmartScreen needs *More info → Run
+  anyway* (see [ROADMAP.md](ROADMAP.md)).
 - Ableton Link is an optional `owb-control` feature (`--features link`: `LinkPeer` over the
   pure-Rust `ablink` backend, MIT) — the CLI and GUI transports do not switch to a Link session
   yet. Real-scope calibration needs a physical oscilloscope.

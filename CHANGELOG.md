@@ -6,6 +6,15 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Installers** — `release.yml` now bundles and publishes `owb-<ver>-windows-x86_64-setup.exe`
+  (Tauri NSIS: per-user install, no administrator prompt, Start Menu shortcut, uninstaller,
+  WebView2 bootstrapper only when the runtime is missing), `owb-<ver>-linux-x86_64.deb`
+  (WebKitGTK/GTK dependencies declared) and `owb-<ver>-linux-x86_64.AppImage`, each with a
+  `.sha256`, beside the unchanged portable `.zip`/`.tar.gz` archives. `bundle.active` is `true`
+  in `app/src-tauri/tauri.conf.json`; the workflow installs `@tauri-apps/cli@2.13.1` (matched to
+  the `tauri` crate) and gained a `workflow_dispatch` trigger that builds and uploads the
+  artifacts without publishing a release. Binaries are still unsigned (SmartScreen *More info →
+  Run anyway*). README install section rewritten around the installers.
 - **TEK-2400 plate interface** — the desktop GUI is rebuilt on one instrument-plate design
   (`app/web/plate.css`, `plate.js`, `rack.css`, `show.css`, `stage.css`, `dialogs.css`):
   shared tokens and a base reset, a nameplate carrying the surface rocker `RACK │ SEQ` and the

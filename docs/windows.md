@@ -134,9 +134,11 @@ MIDI — the way to smoke-test a project file on a machine with no rig attached.
 ## 6. The desktop GUI (`owb-gui.exe`)
 
 Tauri v2 app: zero-build static frontend in `app/web/`, Rust engine in `app/src-tauri/`.
-`bundle.active` is `false` in `tauri.conf.json`, so there is no installer step and no need for
-`cargo tauri build` — `cargo build --release` links the executable against the WebView2 runtime
-already on the machine.
+`bundle.active` is `true` in `tauri.conf.json`: `cargo build --release` links `owb-gui.exe` against
+the WebView2 runtime already on the machine, and `cargo tauri build --bundles nsis` (Tauri CLI
+2.13.x) also produces the NSIS setup `.exe` that `release.yml` publishes. A non-technical user
+installs from that `.exe`: per-user (no administrator prompt), Start Menu shortcut, uninstaller
+under *Settings → Apps*, WebView2 fetched only when missing.
 
 ```bat
 cd app\src-tauri
@@ -189,8 +191,9 @@ Measured on a Windows test laptop (i7-10875H, 16 threads, Windows 11, MSVC relea
 `crt_profile` harness at 256², a CLI smoke pair (`render --text HI` then `sim` on the WAV,
 files in `$RUNNER_TEMP`, checked non-empty — no `file`/`ffprobe` on the runner), then
 `cd app/src-tauri && cargo test --no-fail-fast` for the 9 GUI lib tests, and finally
-`cd app/src-tauri && cargo build --release` for `owb-gui.exe`. No installers, no
-`cargo tauri build`, no bundling.
+`cd app/src-tauri && cargo build --release` for `owb-gui.exe`. No installer in CI — the NSIS
+bundle runs in `release.yml` (tag pushes, and a manual dispatch of that workflow for a pre-tag
+check).
 
 The `GUI lib tests (app/src-tauri)` step exists because the root workspace `exclude`s `app/`, so
 neither `cargo test --workspace` run in CI ever built those tests: they are the engine parity
@@ -237,7 +240,8 @@ cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
 
 ## Known limits on this platform
 
-- No installer, no code signing: `owb-gui.exe` plus the WebView2 runtime is the whole app.
+- No code signing: the NSIS installer works (per-user, no admin prompt) but SmartScreen shows
+  *Windows protected your PC* on first launch — *More info → Run anyway*. No MSI installer.
 - WASAPI **shared** mode only (no exclusive/ASIO backend), so the audio path is not
   phase-exact — see §4.
 - GUI audio/MIDI wiring and scene recall are still deferred (`README.md` → *Deferred*).
