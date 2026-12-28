@@ -152,6 +152,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # Verbatim from release.yml's linux job, which builds owb-gui on this runner.
       - name: System dependencies (GTK/WebKitGTK for the GUI, ALSA for the workspace)
+        timeout-minutes: 10
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq pkg-config libasound2-dev \
