@@ -153,6 +153,7 @@
       raf: 0,
       frameTimes: [],     // arrival timestamps of drawn stage frames (1 s window)
       fps: 0,
+      fullscreen: false,  // OS window fullscreen (set_fullscreen; WebView API fallback)
     },
     project: {
       doc: null,
@@ -1236,6 +1237,8 @@
         state.profileLog = Boolean(info.profileLog);
         fillProfiles(info.profiles || []);
         $('#footVersion').textContent = `OWB GUI v${info.version || '0'}`;
+        setText('#settingsVersion', `OWB GUI v${info.version || '0'}`);
+        setText('#devVersion', `OWB GUI v${info.version || '0'}`);
         // Build the registry-driven Rack and seed the render state before the first
         // graph is built, so every row and every rendered frame reads the same store.
         // `booted` stays false until both finish: an early edit can never hit a null
@@ -1443,6 +1446,7 @@
     state.lastError = text;
     pv.active = false;
     showError(text);
+    showStageError(text);
     pushLogError(text);
     if (state.playing) stopPlay(false);
     if (wbp().playing) {
@@ -1490,10 +1494,13 @@
     pv.framesRx++;
     pv.lastHeader = header;
     // Clearing a previous error is a DOM write: only do it when there is one, so
-    // steady-state playback never dirties style (the read is free).
-    if (state.lastError !== null || state.rackUiError || !$('#errorBanner').hidden) {
+    // steady-state playback never dirties style (the read is free). A Stage error
+    // badge clears on the next frame that lands, so a failed update never sticks.
+    if (state.lastError !== null || state.rackUiError || !$('#errorBanner').hidden
+        || (state.stage.active && !$('#stageErr').hidden)) {
       state.lastError = null;
       hideError();
+      hideStageError();
     }
     syncPreviewState(header);
     if (header.surface !== 'project' && Array.isArray(header.cc) && header.cc.length) {
@@ -2544,6 +2551,12 @@
     drawer.hidden = !drawerOpen;
     const btn = $('#devToggle');
     if (btn) btn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+    for (const sel of ['#rackDevToggle', '#seqDevToggle']) {
+      const el = $(sel);
+      if (!el) continue;
+      el.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
+      el.classList.toggle('is-on', drawerOpen);
+    }
     if (drawerOpen) {
       renderCcBindings();
       // The debug pane was display:none: drop the cached size so drawDebug() re-measures
@@ -3401,6 +3414,7 @@
     updateMixReadout();
     syncRenderMixerLine();
     updateRackAudioLine();
+    if (state.stage.active) updateStageHud();
   }
 
   function afterMixChanged() {
@@ -3673,13 +3687,22 @@
       };
       addKey('open', 'OPEN', () => openProject());
       addKey('save', 'SAVE', () => saveProject());
-      addKey('render', 'RENDER', () => openRender());
+      rackUi.renderKey = addKey('render', 'RENDER', () => openRender());
       addKey('stage', 'STAGE', () => enterStage('rack'));
       const resetKey = P.keycap({ id: 'reset', label: 'RESET', onClick: () => resetRackParams() });
       resetKey.el.id = 'rackReset';
       resetKey.el.title = 'Reset all parameters to their defaults';
       headR.appendChild(resetKey.el);
       rackUi.resetKey = resetKey;
+      // Developer drawer toggle on the plate (the `D` key is the primary path; the
+      // old footer toggle is hidden with the legacy status bar).
+      const devKey = P.keycap({ id: 'dev', label: 'DEV', onClick: () => setDevDrawer(!drawerOpen) });
+      devKey.el.id = 'rackDevToggle';
+      devKey.el.title = 'Developer drawer (D)';
+      devKey.el.setAttribute('aria-controls', 'devDrawer');
+      devKey.el.setAttribute('aria-expanded', 'false');
+      headR.appendChild(devKey.el);
+      rackUi.devToggle = devKey.el;
     }
 
     // Source rocker in panel A.
@@ -3909,10 +3932,17 @@
       };
       addKey('open', 'OPEN', () => openProject());
       addKey('save', 'SAVE', () => saveProject());
-      addKey('render', 'RENDER', () => openRender());
+      seqUi.renderKey = addKey('render', 'RENDER', () => openRender());
       const stageKey = P.keycap({ id: 'stage', label: 'STAGE', onClick: () => enterStage('show') });
       stageKey.el.id = 'wbStage';
       headR.appendChild(stageKey.el);
+      const devKey = P.keycap({ id: 'dev', label: 'DEV', onClick: () => setDevDrawer(!drawerOpen) });
+      devKey.el.id = 'seqDevToggle';
+      devKey.el.title = 'Developer drawer (D)';
+      devKey.el.setAttribute('aria-controls', 'devDrawer');
+      devKey.el.setAttribute('aria-expanded', 'false');
+      headR.appendChild(devKey.el);
+      seqUi.devToggle = devKey.el;
     }
 
     const crtSlot = $('#seqCrtSlot');
@@ -5262,7 +5292,7 @@
       b.setAttribute('aria-selected', on ? 'true' : 'false');
       if (b.dataset.src === 'project') {
         b.disabled = !projectOk || renderUi.running;
-        b.title = projectOk ? 'Render the saved .owb whole set' : 'no saved .owb open — open a Show project first';
+        b.title = projectOk ? 'Render the saved .owb whole set' : 'no saved .owb open — open a SEQ project first';
       } else {
         b.disabled = renderUi.running;
       }
@@ -5270,10 +5300,10 @@
     let sourceNote = '';
     if (!projectOk) {
       sourceNote = wbp().doc
-        ? 'Save the Show first — the timeline render reads the saved .owb file'
-        : 'No Show project open — open a .owb to render its timeline';
+        ? 'Save the SEQ first — the timeline render reads the saved .owb file'
+        : 'No SEQ project open — open a .owb to render its timeline';
     } else if (wbp().dirty) {
-      sourceNote = 'Renders the saved .owb — unsaved Show edits are not included';
+      sourceNote = 'Renders the saved .owb — unsaved SEQ edits are not included';
     }
     setNote('#renderSourceNote', sourceNote);
 
@@ -5340,6 +5370,9 @@
     if (close) close.disabled = renderUi.running;
     const closeX = $('#renderCloseX');
     if (closeX) closeX.disabled = renderUi.running;
+    for (const key of [rackUi.renderKey, seqUi.renderKey]) {
+      if (key && key.el) key.el.classList.toggle('is-on', renderUi.running);
+    }
   }
 
   function renderStageText(st) {
@@ -5931,9 +5964,9 @@
         return;
       }
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
-      // Space on a focused button/link activates it instead of toggling the transport (J19).
-      if (e.code === 'Space' && e.target && typeof e.target.closest === 'function'
-          && e.target.closest('button, a, [role="button"]')) return;
+      // Space is the transport key on every surface: a focused button/keycap/role=button
+      // must not swallow it (the native Space activation is prevented below). Text
+      // fields keep Space for typing; Esc blurs them.
       // Any key in Stage brings the HUD back (H itself is the toggle and must not
       // reset it first).
       if (state.stage.active && e.code !== 'KeyH') noteStageInput();
@@ -7312,6 +7345,7 @@
     seqUi.status.setMuted(muted);
     const badge = $('#seqMutedBadge');
     if (badge) badge.hidden = !muted;
+    if (state.stage.active) updateStageHud();
   }
 
   function updateSeqFacts() {
@@ -8500,13 +8534,13 @@
     }
   }
 
-  // ── Stage surface: full-bleed output over the current surface ──
-  // No bezel, no top bar, no status bar: `#stageView` is the canvas only with a
-  // 12-px HUD line bottom-left (auto-fade 5 s, H toggles) and a red error badge.
-  // Stage is an extra target of the preview worker: the frame the preview thread
-  // pushes is painted to `#stageCanvas` as well as to its own surface at the
-  // raster's intrinsic size; CSS contain-fits it on black (same pixel-aspect rule
-  // as `#wbCanvas` / `#scopeCanvas`).
+  // ── Stage surface: full-bleed tube on the M1 ground, over the current surface ──
+  // No bezel chrome, no top bar, no status bar: `#stageView` is the plate ground with
+  // the tube (charcoal bezel + glass, centred), the HUD chip row bottom-left (auto-fade
+  // 5 s, H toggles) and the key hints bottom-right. Stage is an extra target of the
+  // preview worker: the frame the preview thread pushes is painted to `#stageCanvas`
+  // at the raster's intrinsic size; CSS contain-fits it in the glass. A failed render
+  // keeps the last frame on the glass and shows the red error badge.
   function enterStage(prev) {
     if (state.stage.active) return;
     const from = prev || (state.workbench ? 'show' : 'rack');
@@ -8516,9 +8550,10 @@
     state.stage.lastInput = performance.now();
     state.stage.frameTimes = [];
     state.stage.fps = 0;
-    // Entered from Show: the Show preview continues on the Stage. Entered from Rack
-    // (U7): the Rack is the source — keep its playback running and keep presenting
-    // every Rack render below; only a Show-Stage stops the (hidden) Rack loop.
+    state.stage.fullscreen = false;
+    // Entered from SEQ: the SEQ preview continues on the Stage. Entered from Rack:
+    // the Rack is the source — keep its playback running and keep presenting every
+    // Rack render below; only a SEQ-Stage stops the (hidden) Rack loop.
     if (from === 'show' && state.playing) stopPlay(false);
     const app = $('#app');
     if (app) app.classList.add('stage-on');
@@ -8566,6 +8601,10 @@
     if (app) app.classList.remove('stage-on');
     state.stage.frameTimes = [];
     state.stage.fps = 0;
+    if (state.stage.fullscreen) {
+      state.stage.fullscreen = false;
+      invoke('set_fullscreen', { fullscreen: false }).catch(() => {});
+    }
     if (document.fullscreenElement && document.exitFullscreen) {
       const p = document.exitFullscreen();
       if (p && p.catch) p.catch(() => {});
@@ -8589,7 +8628,12 @@
     const times = state.stage.frameTimes;
     const last = times.length ? times[times.length - 1] : 0;
     const stale = !last || now - last > 1500;
-    setText('#stageFps', stale ? '— fps' : `${state.stage.fps.toFixed(1)} fps`);
+    // No frames flowing (paused preview): show the scope's frame rate rather than a
+    // bare dash — the tube still refreshes at the scope rate.
+    const shown = state.lastShown || state.lastResp || null;
+    const scopeHz = Number(shown && shown.scopeFps) || 60;
+    const liveFps = times.length >= 2 && !stale && state.stage.fps > 0 ? state.stage.fps : scopeHz;
+    setText('#stageFps', `${Math.round(liveFps)} FPS`);
     state.stage.raf = requestAnimationFrame(stageLoop);
   }
 
@@ -8609,21 +8653,50 @@
     if (hud) hud.classList.toggle('faded', !state.stage.hudOn);
   }
 
-  // HUD line: live dot, scene → next, bar/beat, quantise mode (fps comes from stageLoop).
+  // The live mix mute state the Stage HUD reflects: the Rack document's monitor mute
+  // on a Rack Stage, any muted oscillation on a SEQ Stage (same rule as the SEQ badge).
+  function stageMixMuted() {
+    if (state.stage.prev === 'rack') return Boolean(state.mix && state.mix.mute);
+    const doc = wbp().doc;
+    return Boolean(doc && (doc.oscillations || []).some((o) => o.mix && o.mix.mute));
+  }
+
+  // HUD chip: live dot, scene → transition/next cue, beat, bar, quantise mode, fps
+  // (fps is written by stageLoop); the mute tag follows the live mix; the nameplate
+  // chip and the chin legends carry the current scene/raster facts.
   function updateStageHud() {
     if (!state.stage.active) return;
+    const res = Math.max(1, Math.round(Number(state.preview.res) || 512));
+    const muted = stageMixMuted();
+    const muteTag = $('#stageMuteTag');
+    if (muteTag) {
+      muteTag.hidden = !muted;
+      muteTag.classList.toggle('is-on', muted);
+    }
+    setText('#stageMuteText', 'MUTED');
+    setText('#stageBezelLegend', `OWB 2400 · P31 PHOSPHOR · ${res}² RASTER`);
+    const shown = state.lastShown || state.lastResp || null;
+    const scopeHz = Number(shown && shown.scopeFps) || 60;
     if (state.stage.prev === 'rack') {
-      // Rack full-screen preview (U7): the HUD carries the Rack source and frame, not
-      // the Show timeline.
+      // Rack full-screen tube: the HUD carries the Rack source and frame, not the
+      // SEQ timeline.
       const liveEl = $('#stageLive');
       if (liveEl) {
-        if (liveEl.textContent !== '●') liveEl.textContent = '●';
-        liveEl.classList.remove('on');
+        if (liveEl.textContent !== '● LIVE') liveEl.textContent = '● LIVE';
+        liveEl.classList.toggle('on', state.playing);
       }
-      setText('#stageCue', sourceLabel());
-      const total = Math.max(1, state.motion.loop);
-      setText('#stageBar', `frame ${String(state.frame).padStart(3, '0')} / ${total - 1}`);
+      const src = sourceLabel();
+      setText('#stageTagScene', `RACK · ${src}`.toUpperCase());
+      setText('#stageCue', src);
+      const total = Math.max(1, Number(state.motion.loop) || 120);
+      const frame = String(state.frame).padStart(3, '0');
+      setText('#stageBeat', `FRAME ${frame} / ${total - 1}`);
+      const loopSec = (total * sampleBudget()) / 96000;
+      setText('#stageBar', `LOOP ${loopSec.toFixed(2)} S`);
       setText('#stageQuant', 'Q —');
+      setText('#stageChinL', `${src} · FRAME ${frame} / ${total - 1}`.toUpperCase());
+      const profile = String(state.preview.profile || 'ideal-dc').toUpperCase();
+      setText('#stageChinR', `${res}² · ${profile} · ${scopeHz.toFixed(2)} HZ SCOPE`);
       return;
     }
     const doc = wbp().doc;
@@ -8634,8 +8707,7 @@
     const live = liveActive();
     const liveEl = $('#stageLive');
     if (liveEl) {
-      const label = live ? '● LIVE' : '●';
-      if (liveEl.textContent !== label) liveEl.textContent = label;
+      if (liveEl.textContent !== '● LIVE') liveEl.textContent = '● LIVE';
       liveEl.classList.toggle('on', live);
     }
     const cue = doc ? wbCueFor(b) : null;
@@ -8643,14 +8715,19 @@
     const curName = cue ? cueLabel(cue) : '—';
     const nextName = cue && cue.index + 1 < cues.length ? cueLabel(cues[cue.index + 1]) : '—';
     setText('#stageCue', `${curName} → ${nextName}`);
+    setText('#stageTagScene', cue ? `SCENE ${seqPad2(cue.index + 1)} ${curName}`.toUpperCase() : 'NO PROJECT');
+    setText('#stageBeat', `BEAT ${b.toFixed(2)}`);
     const bars = Math.max(1, Math.round(total / 4));
     const barNo = Math.floor(b / 4) + 1;
     const inBar = b - (barNo - 1) * 4;
-    setText('#stageBar', `bar ${barNo}.${inBar.toFixed(1)} / ${bars}`);
+    setText('#stageBar', `BAR ${barNo}.${Math.floor(inBar) + 1} / ${bars}`);
     const quantEl = $('#wbQuantise');
     const liveQ = wbp().live && wbp().live.running ? wbp().live.quantise : null;
     const q = liveQ || (quantEl ? quantEl.value : 'now');
     setText('#stageQuant', `Q ${q}`);
+    const profile = String((cue && cue.profile) || state.preview.profile || 'ideal-dc').toUpperCase();
+    setText('#stageChinL', cue ? `SCENE ${seqPad2(cue.index + 1)} · ${curName} · BEAT ${b.toFixed(2)}`.toUpperCase() : 'SCENE —');
+    setText('#stageChinR', `${res}² · ${profile} · ${scopeHz.toFixed(2)} HZ SCOPE`);
   }
 
   function showStageError(msg) {
@@ -8666,22 +8743,38 @@
     if (el) el.hidden = true;
   }
 
-  function toggleStageFullscreen() {
-    // No native Tauri `setFullscreen` invoke exists and `core:default` does not grant
-    // `core:window:allow-set-fullscreen`, so use the WebView Fullscreen API.
+  // Window fullscreen: the `set_fullscreen` command flips the Tauri window itself
+  // (the WebView Fullscreen API only fills the webview). Without the command — a
+  // bridge that cannot reach the window, or a refused call — fall back to the
+  // document fullscreen API so the key still does something in every host.
+  async function setStageFullscreen(on) {
+    const want = Boolean(on);
     try {
-      if (document.fullscreenElement) {
-        if (document.exitFullscreen) {
-          const p = document.exitFullscreen();
-          if (p && p.catch) p.catch(() => {});
+      const res = await invoke('set_fullscreen', { fullscreen: want });
+      state.stage.fullscreen = typeof res === 'boolean' ? res : want;
+      return;
+    } catch (err) {
+      // fall through to the WebView Fullscreen API
+    }
+    try {
+      if (want) {
+        if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+          const p = document.documentElement.requestFullscreen();
+          if (p && p.catch) p.catch((err) => showStageError(`fullscreen: ${errText(err)}`));
         }
-      } else if (document.documentElement.requestFullscreen) {
-        const p = document.documentElement.requestFullscreen();
-        if (p && p.catch) p.catch((err) => showStageError(`fullscreen: ${errText(err)}`));
+      } else if (document.fullscreenElement && document.exitFullscreen) {
+        const p = document.exitFullscreen();
+        if (p && p.catch) p.catch(() => {});
       }
+      state.stage.fullscreen = want;
     } catch (err) {
       showStageError(`fullscreen: ${errText(err)}`);
     }
+  }
+
+  function toggleStageFullscreen() {
+    const on = Boolean(state.stage.fullscreen || document.fullscreenElement);
+    setStageFullscreen(!on);
   }
 
   // Prev/next cue in Stage: snaps to the cue boundary (its start beat).

@@ -298,6 +298,28 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   beat k·dt whether prefilled or paced. `owb play` is ring-paced — it never sleeps on a
   wall-clock grid, so the ring stays full instead of one frame deep.
 
+- **Stage surface and system sheets on the plate** (`app/web/index.html`, `app/web/app.js`,
+  `app/web/stage.css`, `app/web/dialogs.css`, `app/src-tauri/src/lib.rs`):
+  - Stage is the M1 TEK-2400 ground: a centred tube (charcoal bezel, corner ticks, phosphor
+    glass, raster legend and chin facts) painted by the same preview-worker canvas path; the
+    top-left nameplate chip, HUD chip (`● LIVE · <SCENE> → <TRANSITION> · BEAT … · BAR x.y / n ·
+    Q <mode> · <fps> FPS`; auto-fades after 5 s, `H` toggles, any key or pointer wakes it), a
+    `MUTED` tag when the live mix is muted (Rack mute or a muted SEQ oscillation), the
+    `H HUD · F FULLSCREEN · ESC BENCH` hints, and the red error badge while a failed render
+    keeps the last frame. `F` calls the new `set_fullscreen` command (Tauri window
+    `set_fullscreen`; falls back to the WebView Fullscreen API when unavailable); `Esc` leaves
+    Stage; `Space`, `←`/`→` and `Home` keep the surface's transport; `D`/`?` open over Stage.
+  - The Render sheet, Settings sheet, `?` key map and `D` developer drawer are restyled onto
+    the anodized plate (segmented rockers, recessed inputs, keycap buttons, LCD wells) with
+    every old field, id, validation, disabled state, polling loop and persistence path kept:
+    Render keeps both sources, both outputs, 512²–4096² rasters, 30/60/120 fps, Rack loop
+    repeats, destination picker, planned-file list, progress/elapsed/ETA/cancel and the
+    read-only MIXER line; Settings keeps audio output, preview raster/fps, the MIDI IN block,
+    the registry-driven SCREEN·LOOK controls, version (new row reading `OWB GUI v…`) and
+    save/reset. The drawer keeps all eleven sections plus CC BINDINGS; the `?` map lists
+    every surface's keys in a `Key | Rack | SEQ | Stage` table. `Space` is no longer swallowed
+    by a focused button/keycap; a nameplate `DEV` key opens the drawer from Rack and SEQ.
+
 ### Fixed
 
 - **`owb-project` cross-cue morph indexed `cue_osc` twice** (`ProjectEngine::frame_at`): the

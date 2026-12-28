@@ -5570,6 +5570,19 @@ async fn pick_save_path(
         .map(|p| ensure_extension(&p.display().to_string(), &extension)))
 }
 
+/// Toggle the main window's fullscreen state (Stage surface, `F`).
+#[tauri::command]
+fn set_fullscreen(app: tauri::AppHandle, fullscreen: bool) -> Result<bool, String> {
+    use tauri::Manager;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| format!("fullscreen: {e}"))?;
+    Ok(fullscreen)
+}
+
 /// Small helper so the UI can flag unused-looking modules? Kept for tests.
 #[allow(dead_code)]
 fn module_map() -> HashMap<String, ModuleInfo> {
@@ -5639,6 +5652,7 @@ pub fn run() {
             live_devices,
             pick_file,
             pick_save_path,
+            set_fullscreen,
             profile_note,
             param_registry,
             get_params,
