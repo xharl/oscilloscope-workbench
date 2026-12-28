@@ -72,11 +72,13 @@
 
 use std::collections::BTreeMap;
 
+use owb_dsp::mix::{FaderLaw, MixGains};
 use owb_graph::{Graph, Node};
-use owb_params::table::{registry, MOTION_PRESETS, WARP_KINDS};
+use owb_params::table::{registry, MIX_LAWS, MOTION_PRESETS, WARP_KINDS};
 use serde::{Deserialize, Serialize};
 
 use crate::motion::{eval_tracks, preset_tracks, MotionPreset, TrackMode};
+use crate::osc::MixSource;
 use crate::targets;
 
 /// Where the Rack's single shape comes from (the app's source tab).
@@ -89,6 +91,28 @@ pub enum RackSource {
     /// A file importer node (`node_kind` e.g. `"import-svg"`; `path` = the file).
     #[serde(rename_all = "camelCase")]
     File { node_kind: String, path: String },
+}
+
+/// The Rack request's optional channel-B mixer block (`docs/rack-mixer.md` §7).
+///
+/// Absent on [`RackRequest`] = source `none` with `mute = false`, so old payloads are
+/// unchanged. The four registry ids (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`)
+/// travel in [`RackRequest::values`] like every other Rack fader.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RackMix {
+    /// Channel B source; absent = `none`.
+    #[serde(default)]
+    pub source: MixSource,
+    /// `source = file`: the stereo WAV bed path (the CLI resolves it against its CWD).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// `source = stream`: host-local cpal device id; absent = the default input.
+    #[serde(default)]
+    pub device: Option<String>,
+    /// Monitor mute; `true` makes the output silence.
+    #[serde(default)]
+    pub mute: bool,
 }
 
 /// One Rack render request: the source, every registry id with its current value, and
@@ -107,6 +131,9 @@ pub struct RackRequest {
     pub fs: f64,
     #[serde(default = "default_bpm")]
     pub bpm: f64,
+    /// Optional channel-B mixer block; absent = none with `mute = false`.
+    #[serde(default)]
+    pub mix: Option<RackMix>,
 }
 
 fn default_samples() -> u32 {
@@ -256,6 +283,30 @@ fn discrete_index(values: &BTreeMap<String, f64>, id: &str, max: usize) -> usize
     value.round().clamp(0.0, max as f64) as usize
 }
 
+/// The mixer gains for `values` with channel B present or absent (`docs/rack-mixer.md` §1).
+///
+/// Resolves `mix.gain_a`, `mix.gain_b`, `mix.xfade` and `mix.law` through their registry
+/// specs (out-of-range clamps, non-finite falls back to the spec default), then builds the
+/// [`MixGains`] through [`owb_dsp::mix::rack_gains`]: `has_b = false` forces the channel-B
+/// gains to 0 whatever the fader says. The monitor mute is not a registry id — a document
+/// or a request carries it (`OscMix.mute` / `RackMix.mute`), and its caller passes `mute`
+/// to `rack_gains`.
+///
+/// With the defaults (`0 dB`, `0 dB`, `xfade = 0`, law `smooth`) the result is
+/// [`MixGains::SHAPE_ONLY`] for either value of `has_b` — the identity contract.
+pub fn mix_gains(values: &BTreeMap<String, f64>, has_b: bool) -> MixGains {
+    let db_a = registry_value(values, "mix.gain_a") as f32;
+    let db_b = registry_value(values, "mix.gain_b") as f32;
+    let xfade = registry_value(values, "mix.xfade") as f32;
+    let law_idx = discrete_index(values, "mix.law", MIX_LAWS.len() - 1);
+    let law = match MIX_LAWS[law_idx] {
+        "linear" => FaderLaw::Linear,
+        "equal_power" => FaderLaw::EqualPower,
+        _ => FaderLaw::Smooth,
+    };
+    owb_dsp::mix::rack_gains(db_a, db_b, xfade, law, has_b, false)
+}
+
 /// The `MotionPreset` for a `MOTION_PRESETS` label (every one of the fourteen names).
 pub fn preset_for(label: &str) -> MotionPreset {
     match label {
@@ -301,6 +352,7 @@ mod tests {
             samples: 1600,
             fs: 96_000.0,
             bpm: 120.0,
+            mix: None,
         }
     }
 
@@ -480,6 +532,7 @@ mod tests {
             samples: 1600,
             fs: 96_000.0,
             bpm: 120.0,
+            mix: None,
         };
         let graph = rack_graph(&req).expect("the file rack graph builds");
         let mut plan = graph
@@ -767,5 +820,175 @@ mod tests {
         assert_eq!(back.frame, req.frame);
         assert_eq!(back.source, req.source);
         assert_eq!(back.values, req.values);
+    }
+
+    #[test]
+    fn rack_request_mix_block_deserializes_and_old_payloads_are_unchanged() {
+        // An old payload has no `mix` key: None, mixer off.
+        let old: RackRequest = serde_json::from_str(
+            r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{"mix.gain_a":0.0,"mix.gain_b":-1.9,"mix.xfade":0.25,"mix.law":2},"frame":12}"#,
+        )
+        .expect("the old payload parses");
+        assert!(old.mix.is_none());
+        assert_eq!(old.values.get("mix.gain_b"), Some(&-1.9));
+
+        // A file mix block parses with the camelCase contract.
+        let file: RackRequest = serde_json::from_str(
+            r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{},"frame":0,"mix":{"source":"file","path":"/tmp/bed.wav","mute":true}}"#,
+        )
+        .expect("the file mix payload parses");
+        assert_eq!(
+            file.mix,
+            Some(RackMix {
+                source: MixSource::File,
+                path: Some("/tmp/bed.wav".to_string()),
+                device: None,
+                mute: true,
+            })
+        );
+
+        // A stream mix carries the device and defaults path/mute.
+        let stream: RackRequest = serde_json::from_str(
+            r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{},"frame":0,"mix":{"source":"stream","device":"alsa:hw:1,0"}}"#,
+        )
+        .expect("the stream mix payload parses");
+        assert_eq!(
+            stream.mix,
+            Some(RackMix {
+                source: MixSource::Stream,
+                path: None,
+                device: Some("alsa:hw:1,0".to_string()),
+                mute: false,
+            })
+        );
+
+        // An empty mix object is source none, mute false.
+        let empty: RackRequest = serde_json::from_str(
+            r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{},"frame":0,"mix":{}}"#,
+        )
+        .expect("an empty mix block parses");
+        assert_eq!(empty.mix, Some(RackMix::default()));
+
+        // Round trip preserves the block.
+        let round = serde_json::to_string(&file).expect("the request serialises");
+        let back: RackRequest = serde_json::from_str(&round).expect("round trip parses");
+        assert_eq!(back.mix, file.mix);
+
+        // Unknown keys and bad sources inside the block are rejected.
+        assert!(
+            serde_json::from_str::<RackRequest>(
+                r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{},"frame":0,"mix":{"source":"file","path":"x.wav","bogus":1}}"#
+            )
+            .is_err(),
+            "RackMix denies unknown fields"
+        );
+        let err = serde_json::from_str::<RackRequest>(
+            r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{},"frame":0,"mix":{"source":"mic"}}"#,
+        )
+        .expect_err("an unknown source must fail");
+        assert!(err.to_string().contains("mic"), "{err}");
+    }
+
+    #[test]
+    fn mix_ids_and_the_request_mix_leave_the_graph_unchanged() {
+        let base = default_values();
+        let plain = rack_graph(&text_request(base.clone(), 0)).expect("the base graph builds");
+
+        let mut with_mix_ids = base.clone();
+        for (id, value) in [
+            ("mix.gain_a", -12.0),
+            ("mix.gain_b", 6.0),
+            ("mix.xfade", 0.5),
+            ("mix.law", 0.0),
+        ] {
+            with_mix_ids.insert(id.to_string(), value);
+        }
+        let mut req = text_request(with_mix_ids, 0);
+        req.mix = Some(RackMix {
+            source: MixSource::File,
+            path: Some("/tmp/bed.wav".to_string()),
+            device: None,
+            mute: true,
+        });
+        let with_extras = rack_graph(&req).expect("the mix ids and block do not fail the build");
+        assert_eq!(
+            with_extras, plain,
+            "mix.* ids and RackRequest.mix are post-scan: the graph is untouched"
+        );
+    }
+
+    #[test]
+    fn mix_gains_defaults_are_shape_only() {
+        // Spec pin: the registry defaults (0 dB, 0 dB, xfade 0, law smooth) give the
+        // identity contract for either value of `has_b`.
+        let defaults = default_values();
+        assert_eq!(mix_gains(&defaults, false), MixGains::SHAPE_ONLY);
+        assert_eq!(mix_gains(&defaults, true), MixGains::SHAPE_ONLY);
+        // Absent keys take the registry defaults too.
+        let empty = BTreeMap::new();
+        assert_eq!(mix_gains(&empty, false), MixGains::SHAPE_ONLY);
+        assert_eq!(mix_gains(&empty, true), MixGains::SHAPE_ONLY);
+    }
+
+    #[test]
+    fn mix_gains_resolves_the_four_registry_ids() {
+        let mut values = default_values();
+
+        // Mid-fader with both gains at 0 dB: the law index picks the curve.
+        values.insert("mix.xfade".to_string(), 0.5);
+        for (idx, law) in [
+            (0.0, FaderLaw::Linear),
+            (1.0, FaderLaw::EqualPower),
+            (2.0, FaderLaw::Smooth),
+        ] {
+            values.insert("mix.law".to_string(), idx);
+            assert_eq!(
+                mix_gains(&values, true),
+                owb_dsp::mix::rack_gains(0.0, 0.0, 0.5, law, true, false),
+                "law index {idx} selects {law:?}"
+            );
+            // Channel B absent forces the music gains to 0 whatever the fader says.
+            let gains = mix_gains(&values, false);
+            assert_eq!(gains.music, [0.0, 0.0], "has_b = false: {law:?}");
+            assert_eq!(
+                gains.shape[0],
+                owb_dsp::mix::rack_gains(0.0, 0.0, 0.5, law, true, false).shape[0]
+            );
+        }
+
+        // Out-of-range values clamp through the registry specs.
+        values.insert("mix.gain_a".to_string(), 99.0);
+        values.insert("mix.gain_b".to_string(), -99.0);
+        values.insert("mix.xfade".to_string(), 5.0);
+        values.insert("mix.law".to_string(), 9.0);
+        assert_eq!(
+            mix_gains(&values, true),
+            owb_dsp::mix::rack_gains(12.0, -60.0, 1.0, FaderLaw::Smooth, true, false),
+            "clamped to +12 dB / -60 dB / xfade 1 / law smooth"
+        );
+
+        // Non-finite values fall back to the spec defaults (0 dB, xfade 0, smooth).
+        values.insert("mix.gain_a".to_string(), f64::NAN);
+        values.insert("mix.gain_b".to_string(), f64::INFINITY);
+        values.insert("mix.xfade".to_string(), f64::NEG_INFINITY);
+        values.insert("mix.law".to_string(), f64::NAN);
+        assert_eq!(
+            mix_gains(&values, true),
+            MixGains::SHAPE_ONLY,
+            "non-finite values resolve to the defaults"
+        );
+
+        // The mute flag is the caller's: `mix_gains` never zeroes the gains by itself.
+        let mut shaped = default_values();
+        shaped.insert("mix.gain_a".to_string(), -6.0);
+        let gains = mix_gains(&shaped, true);
+        assert_eq!(
+            gains,
+            owb_dsp::mix::rack_gains(-6.0, 0.0, 0.0, FaderLaw::Smooth, true, false)
+        );
+        assert!(
+            (gains.shape[0] - 0.501_187_2).abs() < 1e-4,
+            "0 dB default fader keeps -6 dB on A: {gains:?}"
+        );
     }
 }

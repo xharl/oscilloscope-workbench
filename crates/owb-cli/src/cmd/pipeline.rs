@@ -647,6 +647,9 @@ pub(crate) struct Outcome {
     pub(crate) fps: f64,
     /// The frame containing `--beat`.
     pub(crate) frame_index: u64,
+    /// The document mixer notes (a `stream` source is Rack-only; a `mute` silences the
+    /// output), one line per oscillation, for the command to print once per render.
+    pub(crate) mix_notes: Vec<String>,
 }
 
 /// Which pass a render is in, for [`Progress`] reports.
@@ -714,6 +717,7 @@ pub(crate) fn render_with(
     let mut engine = ProjectEngine::new(project)
         .map_err(|e| Fail::failed(format!("cannot render {}: {e}", origin.display())))?;
     let n = engine.samples_per_frame();
+    let mix_notes = engine.mix_notes().to_vec();
 
     // The project's own frame budget, before the grid and before any scan: a project's
     // `settings.resolution` (or a scan node's `n`) used to reach the renderer unchecked,
@@ -859,6 +863,7 @@ pub(crate) fn render_with(
         bpm: plan.bpm,
         fps: plan.fps(),
         frame_index,
+        mix_notes,
     })
 }
 

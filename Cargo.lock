@@ -1784,6 +1784,7 @@ dependencies = [
  "owb-audio",
  "owb-control",
  "owb-core",
+ "owb-dsp",
  "owb-geom",
  "owb-graph",
  "owb-params",

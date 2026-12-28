@@ -455,6 +455,9 @@ impl Preview {
             .map_err(|e| Fail::failed(format!("cannot preview {}: {e}", input.display())))?;
         pipeline::frame_samples(n, pipeline::Subject::Project)?;
         let raster = Rasterizer::new(&project, res, look)?;
+        for note in project.mix_notes() {
+            eprintln!("{note}");
+        }
         let mut show = ShowRuntime::new(project, ShowClock::Internal)
             .map_err(|e| Fail::failed(format!("cannot preview {}: {e}", input.display())))?;
         show.transport_start(0.0);
