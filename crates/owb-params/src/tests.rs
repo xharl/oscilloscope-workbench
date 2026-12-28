@@ -894,15 +894,12 @@ fn host_param_sets_follow_the_class_rules() {
         "scan.samples",
         "inst.gain",
         "inst.pitch_mode",
-        "mix.gain_a",
-        "mix.gain_b",
-        "mix.xfade",
-        "mix.law",
     ] {
         assert!(inst.contains(&id), "{id} must be an instrument host param");
     }
-    // 47 signal entries minus the two Scene-state (non-automatable) ones.
-    assert_eq!(inst.len(), 45);
+    // 47 signal entries minus the two Scene-state (non-automatable) ones and the four
+    // mix.* mixer ids (registry signal params, not CLAP instrument host params).
+    assert_eq!(inst.len(), 41);
 
     // The show plugin's host params are exactly the six show verbs.
     let show = ids(r.host_params_show());

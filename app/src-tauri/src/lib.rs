@@ -6560,7 +6560,7 @@ mod tests {
                 other => panic!("class {other:?} is not lowercase signal|screen|verb"),
             }
         }
-        assert_eq!((signal, screen, verb), (43, 9, 6));
+        assert_eq!((signal, screen, verb), (47, 9, 6));
 
         let motion = views.iter().find(|v| v.id == "motion.preset").unwrap();
         let presets = motion.discrete.as_ref().expect("motion.preset is stepped");

@@ -309,7 +309,7 @@ impl Registry {
     /// Dense index of the entry with `id`, in table order — the key a
     /// [`resolve::ParamStore`] row uses.
     ///
-    /// A linear scan over the table (58 entries): cheap enough for the resolver path
+    /// A linear scan over the table (62 entries): cheap enough for the resolver path
     /// and free of hashing; callers that hit the same id every frame can cache the
     /// index and use the `*_index` accessors instead.
     pub fn index(&self, id: &str) -> Option<usize> {
@@ -321,11 +321,14 @@ impl Registry {
         self.specs.iter().filter(move |s| s.class == class)
     }
 
-    /// The instrument's host-parameter list: `class == Signal && automatable`.
+    /// The instrument's host-parameter list: `class == Signal && automatable`,
+    /// excluding the `mix.*` mixer ids (signal-class and automatable in the registry —
+    /// the Rack reads them through it — but not wired into the CLAP instrument's host
+    /// parameters).
     pub fn host_params_instrument(&self) -> impl Iterator<Item = &'static ParamSpec> {
         self.specs
             .iter()
-            .filter(|s| s.class == ParamClass::Signal && s.automatable)
+            .filter(|s| s.class == ParamClass::Signal && s.automatable && !s.id.starts_with("mix."))
     }
 
     /// The `owb-show` host-verb ids: every `show.*` entry, in table order.
