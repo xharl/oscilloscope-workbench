@@ -188,7 +188,10 @@ cargo run --release -p owb-cli -- show demo.owb --dry --out show.png --control s
 cargo run --release -p owb-cli -- scope demo.owb --port 8099                     # live show preview, http://127.0.0.1:8099/
 ```
 
-`tests/data/showcase/showcase.owb` is a complete project to try; `demo.osc`, `demo.owb`,
+`tests/data/showcase/showcase.owb` is a complete project to try, and
+`examples/owb-showcase/owb-showcase.owb` is the flagship 17-cue demo (292 beats,
+all five profiles, every importer and motion preset — see its
+[README](examples/owb-showcase/README.md)); `demo.osc`, `demo.owb`,
 `project.json` and `star.svg` in the examples above stand for your own files.
 
 `render` also takes `--profile`, `--fs`, `--fps`, `--frames`, `--video out.mp4`, `--look`,
@@ -366,7 +369,8 @@ Sources, formulas and calibrated defaults: [`docs/crt-display.md`](docs/crt-disp
 
 `tests/data/numbers.json` is the calibration oracle; `tests/golden/sim/` holds the simulator
 goldens; `tests/data/showcase/` is a 9-cue / 68-beat showcase project hitting every built-in
-module, importer, profile, motion and transition. Also in the tree: `examples/legacy-opener.osc`
+module, importer, profile, motion and transition, and `examples/owb-showcase/` is the
+flagship 17-cue / 292-beat demo project with its own assets. Also in the tree: `examples/legacy-opener.osc`
 (old-document round-trip fixture), `perf/` (benchmarks and measured baselines), `scripts/` (build
 and test helpers), `assets/` (test fixtures).
 
