@@ -859,7 +859,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 }
             }
             if action.is_none() {
-                let _ = wait_timeout(st, &inner.wake, wait);
+                drop(wait_timeout(st, &inner.wake, wait));
                 continue;
             }
         }
