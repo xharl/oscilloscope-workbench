@@ -331,7 +331,6 @@
     lookKnobs: {},
     lcdIdle: true,
     lcdIdleTimer: 0,
-    mixChip: null,
   };
   // Cue-field writes: coalesced per animation frame, serialized one `project_save`
   // batch in flight, so a knob drag never races a second write to the same `.owb`.
@@ -4058,15 +4057,7 @@
       st.el.id = 'seqStatus';
       st.el.classList.add('sd-status');
       statusSlot.appendChild(st.el);
-      const mix = seqEl('span', 'pl-mixread');
-      const mk = seqEl('span', 'pl-mk', 'MIX');
-      const mt = seqEl('span', 'pl-mixread-t', 'mix: off');
-      mix.append(mk, mt);
-      const leg = st.el.querySelector('.pl-leg');
-      if (leg) st.el.insertBefore(mix, leg);
-      else st.el.appendChild(mix);
       seqUi.status = st;
-      seqUi.mixChip = { el: mix, text: mt };
     }
     seqUi.built = true;
   }
@@ -7331,7 +7322,6 @@
       seqUi.status.setFile('no project');
       seqUi.status.setTempo('');
       seqUi.status.setMuted(false);
-      if (seqUi.mixChip) seqUi.mixChip.text.textContent = 'mix: off';
       const badge = $('#seqMutedBadge');
       if (badge) badge.hidden = true;
       return;
@@ -7348,30 +7338,49 @@
     seqUi.status.setTempo(
       `${bpm.toFixed(1)} BPM · ${meter[0]}/${meter[1]} · ${doc.samplesPerFrame} SMP/FRAME @ 96 KHZ`
     );
-    // Read-only mixer readout: the selected cue's resolved oscillation, else the
-    // document-level note. The Sequencer never edits the mix (the Rack owns it).
-    const cue = doc.cues[wbp().cue] || null;
-    const osc = cue ? cueOsc(cue) : null;
-    const mixList = (doc.oscillations || []).filter((o) => o.mix && o.mix.source && o.mix.source !== 'none');
+    // Muted badge: any muted oscillation in the document. The mix readout itself lives in
+    // the drawer's SEQ · CUE FACTS (`#wbCueMix`) — the status strip is the same four cells
+    // on every surface (message · legend · file · tempo).
     const anyMuted = (doc.oscillations || []).some((o) => o.mix && o.mix.mute);
-    let mixText = 'mix: off';
-    if (osc && osc.mix && osc.mix.source && osc.mix.source !== 'none') {
-      const m = osc.mix;
-      const base = String(m.path || '').split(/[\\/]/).pop() || 'bed.wav';
-      const src = m.source === 'stream' ? `stream ${m.device || 'default'}` : `${m.source} ${base}`;
-      mixText = `mix ${src} · ${m.law} · A ${Number(m.gainA).toFixed(1)} dB · B ${Number(m.gainB).toFixed(1)} dB · xfade ${Number(m.xfade).toFixed(2)}`;
-    } else if (mixList.length) {
-      mixText = 'mix: per oscillation (document)';
-    }
-    if (seqUi.mixChip) {
-      if (seqUi.mixChip.text.textContent !== mixText) seqUi.mixChip.text.textContent = mixText;
-      seqUi.mixChip.el.title = mixText;
-    }
     const muted = anyMuted;
     seqUi.status.setMuted(muted);
     const badge = $('#seqMutedBadge');
     if (badge) badge.hidden = !muted;
     if (state.stage.active) updateStageHud();
+  }
+
+  // The read-only mixer summary of the selected cue's oscillation (else the document note):
+  // `mix: off`, `mix file bed.wav · smooth · A 0.0 dB · B −1.9 dB · xfade 0.25`, or
+  // `mix: per oscillation (document)`. Shown in the drawer's SEQ · CUE FACTS.
+  function seqMixSummary(doc) {
+    const cue = doc.cues[wbp().cue] || null;
+    const osc = cue ? cueOsc(cue) : null;
+    const mixList = (doc.oscillations || []).filter((o) => o.mix && o.mix.source && o.mix.source !== 'none');
+    if (osc && osc.mix && osc.mix.source && osc.mix.source !== 'none') {
+      const m = osc.mix;
+      const base = String(m.path || '').split(/[\\/]/).pop() || 'bed.wav';
+      const src = m.source === 'stream' ? `stream ${m.device || 'default'}` : `${m.source} ${base}`;
+      return `mix ${src} · ${m.law} · A ${Number(m.gainA).toFixed(1)} dB · B ${Number(m.gainB).toFixed(1)} dB · xfade ${Number(m.xfade).toFixed(2)}`;
+    }
+    return mixList.length ? 'mix: per oscillation (document)' : 'mix: off';
+  }
+
+  // A free oscillation name for the open project: `base` when free, else `base-2`,
+  // `base-3`, … (the same rule as `Project::unique_oscillation_name`).
+  function uniqueOscName(doc, base) {
+    const names = new Set((doc.oscillations || []).map((o) => String(o.name)));
+    const stem = String(base || '').trim() || 'osc';
+    if (!names.has(stem)) return stem;
+    let n = 2;
+    while (names.has(`${stem}-${n}`)) n += 1;
+    return `${stem}-${n}`;
+  }
+
+  // The `+ OSC` name base: the Rack's loaded document stem (never `rack` / `untitled`).
+  function rackOscBaseName() {
+    const pn = state.projectName && state.projectName !== 'untitled.owbproj' ? state.projectName : '';
+    const stem = pn ? oscStem(pn) : '';
+    return stem && stem !== 'rack' ? stem : 'osc';
   }
 
   function updateSeqFacts() {
@@ -7392,7 +7401,7 @@
     }
     for (const ent of Object.values(seqUi.sceneKnobs || {})) ent.knob.setDisabled(disabled);
     for (const ent of Object.values(seqUi.lookKnobs || {})) ent.knob.setDisabled(disabled);
-    for (const id of ['#seqCueAdd', '#seqCueMovePrev', '#seqCueMoveNext', '#seqCueDel']) {
+    for (const id of ['#seqCueAdd', '#seqCueMovePrev', '#seqCueMoveNext', '#seqCueDel', '#seqOscAdd', '#seqOscImport']) {
       const el = $(id);
       if (el) el.disabled = disabled;
     }
@@ -7659,6 +7668,7 @@
     setText('#wbCueTag', `CUE ${i + 1}`);
     setText('#wbCueOsc', cue.scene ? `${cueLabel(cue)} (scene ${cue.scene})` : cueLabel(cue));
     setText('#wbCueProfile', cue.profile || '—');
+    setText('#wbCueMix', seqMixSummary(doc));
     setText(
       '#wbCueMotion',
       motion
@@ -8921,6 +8931,63 @@
         select: (next) => Math.max(0, Math.min(next.cues.length - 1, at + 1)),
         seekToSelected: true,
       });
+    });
+
+    // + OSC / IMPORT .osc: add an oscillation to the open project (oscAdd), plus a cue
+    // that plays it after the selected cue — one validated project_save batch. `+ OSC`
+    // snapshots the Rack's current instrument; `IMPORT .osc` takes an `.osc` document.
+    // The name is made unique in the project first (the backend refuses a duplicate).
+    const addOscAndCue = (osc) => {
+      const doc = wbp().doc;
+      if (!doc || !osc) return;
+      const at = Math.max(0, Math.min(doc.cues.length - 1, wbp().cue));
+      queueSeqEdit('structure:oscAdd', () => {
+        const d = wbp().doc;
+        if (!d) return [];
+        const after = Math.max(0, Math.min(d.cues.length - 1, at));
+        return [
+          { op: 'oscAdd', oscillation: osc },
+          {
+            op: 'cueAdd',
+            after,
+            oscillation: osc.name,
+            scene: null,
+            lengthBeats: 4,
+            transition: { kind: 'cut', beats: 0, ease: 'linear' },
+          },
+        ];
+      }, {
+        select: (next) => Math.max(0, Math.min(next.cues.length - 1, at + 1)),
+        seekToSelected: true,
+      });
+      wbMsg(`+ OSC ${osc.name}`);
+    };
+    $('#seqOscAdd').addEventListener('click', async () => {
+      const doc = wbp().doc;
+      if (!doc) return;
+      try {
+        const osc = await buildOscillation(doc.path || '');
+        if (!osc) return;
+        osc.name = uniqueOscName(doc, rackOscBaseName());
+        addOscAndCue(osc);
+      } catch (err) {
+        wbShowError(errText(err));
+      }
+    });
+    $('#seqOscImport').addEventListener('click', async () => {
+      const doc = wbp().doc;
+      if (!doc) return;
+      try {
+        const path = await invoke('pick_file', { kind: 'osc' });
+        if (!path) return;
+        const res = await invoke('osc_open', { path });
+        const osc = res && res.oscillation;
+        if (!osc) return;
+        osc.name = uniqueOscName(doc, oscStem(path));
+        addOscAndCue(osc);
+      } catch (err) {
+        wbShowError(errText(err));
+      }
     });
     $('#seqCueDel').addEventListener('click', () => {
       const doc = wbp().doc;

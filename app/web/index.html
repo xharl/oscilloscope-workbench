@@ -51,7 +51,6 @@
               <span class="pl-tag">Oscilloscope Workbench</span>
             </span>
           </div>
-          <span class="pl-model"><b>OWB 2400</b><i>XY scope · P31</i></span>
           <div class="rk-lcd-slot" id="rackLcdSlot"></div>
           <div class="pl-head-r rk-head-r" id="rackHeadR"></div>
           <span class="pl-pwr"><i class="pl-led pl-led--red is-on"></i>PWR</span>
@@ -261,9 +260,9 @@
           <header class="pl-head sd-head">
             <div class="pl-brand">
               <span class="pl-badge"><img src="favicon-48x48.png" alt="OWB badge" /></span>
-              <span class="pl-brand-txt">
-                <span class="pl-wm">Oscilloscope Workbench</span>
-                <span class="pl-tag">SEQ Deck · 01</span>
+              <span>
+                <span class="pl-wm">OWB</span>
+                <span class="pl-tag">Oscilloscope Workbench</span>
               </span>
             </div>
             <div class="sd-lcd-slot" id="seqLcdSlot"></div>
@@ -287,6 +286,8 @@
                 <button type="button" class="pl-key pl-key--sq sd-arrow" id="seqCueMovePrev" disabled title="Move the selected cue earlier" aria-label="Move cue earlier">◂</button>
                 <button type="button" class="pl-key pl-key--sq sd-arrow" id="seqCueMoveNext" disabled title="Move the selected cue later" aria-label="Move cue later">▸</button>
                 <button type="button" class="pl-key pl-key--sq sd-arrow" id="seqCueDel" disabled title="Delete the selected cue" aria-label="Delete cue">×</button>
+                <button type="button" class="pl-key" id="seqOscAdd" disabled title="Add the Rack's current instrument as a new OSC in this project (and a cue for it)">+ OSC</button>
+                <button type="button" class="pl-key" id="seqOscImport" disabled title="Import an .osc file into this project (and a cue for it)">IMPORT .osc</button>
                 <span class="sd-cue-hint" id="wbHint">Open a .owb to load its cues</span>
               </div>
               <div class="sd-swrow">
@@ -708,6 +709,7 @@
         </div>
         <div class="facts">
           <div><span>Oscillation</span><b id="wbCueOsc">—</b></div>
+          <div><span>Mix</span><b id="wbCueMix">—</b></div>
           <div><span>Profile</span><b id="wbCueProfile">—</b></div>
           <div><span>Motion</span><b id="wbCueMotion">—</b></div>
           <div><span>Look</span><b id="wbCueLook">—</b></div>

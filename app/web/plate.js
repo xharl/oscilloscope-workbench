@@ -20,8 +20,10 @@
                setLabel(text), focus() }
 
    switch({ id, label, options, value, size, scale, disabled, onChange })
-     options: ['Linear', ...] or [{label, value}, ...]. Click cycles, click
-     the printed scale to pick, Arrow keys step, Home/End. onChange(value, i).
+     options: ['Linear', ...] or [{label, value}, ...]. Click cycles, vertical or
+     horizontal drag steps one option per DETENT pixels (up/right = next), mouse
+     wheel steps, click the printed scale or the value window to pick, Arrow keys
+     step, Home/End. onChange(value, i).
      Handle: { el, knobEl, winEl, getValue(), getIndex(), setValue(v) [silent],
                setIndex(i) [silent], setDisabled(b), focus() }
 
@@ -686,6 +688,65 @@
     knobEl.addEventListener('click', function (e) {
       if (disabled) return;
       e.preventDefault();
+      // A drag that stepped the switch also fires a click on pointerup: swallow it so
+      // the release does not bump the value one more option.
+      if (suppressClick) { suppressClick = false; return; }
+      select(idx + 1, true);
+    });
+
+    // Drag to step (up / right = next), the way a detented rotary switch turns. One
+    // detent per DETENT px on the dominant axis; the pointer is captured so the drag
+    // keeps working outside the 34 px knob. A click without travel still cycles.
+    var DETENT = 14;
+    var drag = null;
+    var suppressClick = false;
+    knobEl.addEventListener('pointerdown', function (e) {
+      if (disabled) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, applied: 0, moved: false };
+      try { knobEl.setPointerCapture(e.pointerId); } catch (err) { /* older engines */ }
+      knobEl.classList.add('is-dragging');
+      knobEl.focus({ preventScroll: true });
+    });
+    knobEl.addEventListener('pointermove', function (e) {
+      if (!drag || e.pointerId !== drag.id) return;
+      var dy = drag.y - e.clientY;
+      var dx = e.clientX - drag.x;
+      if (dy === 0 && dx === 0) return;
+      var travel = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+      if (Math.abs(travel) >= 3) drag.moved = true;
+      var steps = Math.trunc(travel / DETENT);
+      if (steps !== drag.applied) {
+        var delta = steps - drag.applied;
+        drag.applied = steps;
+        select(idx + delta, true);
+      }
+    });
+    function endDrag(e) {
+      if (!drag || (e && e.pointerId !== drag.id)) return;
+      try { knobEl.releasePointerCapture(drag.id); } catch (err) { /* already released */ }
+      knobEl.classList.remove('is-dragging');
+      if (drag.moved) {
+        suppressClick = true;
+        setTimeout(function () { suppressClick = false; }, 0);
+      }
+      drag = null;
+    }
+    knobEl.addEventListener('pointerup', endDrag);
+    knobEl.addEventListener('pointercancel', endDrag);
+    knobEl.addEventListener('wheel', function (e) {
+      if (disabled) return;
+      var dir = e.deltaY < 0 ? 1 : (e.deltaY > 0 ? -1 : 0);
+      if (!dir) return;
+      e.preventDefault();
+      select(idx + dir, true);
+    }, { passive: false });
+
+    // The value window is the largest hit area of a small switch: click cycles too.
+    winEl.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (disabled) return;
       select(idx + 1, true);
     });
 

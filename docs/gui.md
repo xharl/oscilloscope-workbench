@@ -2,7 +2,7 @@
 
 The Tauri v2 GUI wraps the deterministic headless core in an instrument-style workbench: the
 **TEK-2400 plate** — a dark instrument front panel with a nameplate, panel legends, plate knobs,
-a phosphor CRT and a 30 px status strip. It is a static web frontend (HTML + CSS + vanilla JS, no
+a phosphor CRT and a 26 px status strip. It is a static web frontend (HTML + CSS + vanilla JS, no
 npm build) inside a Rust shell that owns the compiled graph plan, the simulator state, audio
 devices and the render worker.
 
@@ -44,7 +44,8 @@ moved into `plate.css`. There are no legacy top-bar/status-bar elements in the D
   window (`1440×880` at 100 %, `overflow: hidden`, ground `#1b1e1d`, no text selection);
   `button/input/select/textarea` inherit the font and colour; `[hidden]` is `display: none !important`;
   thin dark scrollbars. No surface scrolls at 1440×880; only the drawer's body scrolls.
-- **Nameplate** (`.pl-head`): brand block (`OWB 2400 · XY SCOPE · P31`), the LCD slot
+- **Nameplate** (`.pl-head`): brand block (`OWB` over `OSCILLOSCOPE WORKBENCH` — the same on
+  Rack and SEQ; the plate is compacted to a 46 px header, the plate inset is 5 px), the LCD slot
   (`#rackLcd` on Rack, `#seqLcd` on SEQ), the surface rocker (`#rackRocker` / `#seqRocker`) and
   the keycaps. The Rack keys are `OPEN`, `SAVE`, `RENDER`, `STAGE`, `RESET` (`#rackReset`) and
   `DEV` (`#rackDevToggle`); the SEQ keys are `OPEN`, `SAVE`, `RENDER`, `STAGE` (`#wbStage`) and
@@ -59,16 +60,22 @@ moved into `plate.css`. There are no legacy top-bar/status-bar elements in the D
   (fine with Shift), arrow keys ±1 step, PageUp/PageDown ±10 steps, Home/End to the ends,
   double-click/click the value slot (or `Enter`) opens exact entry in the LCD where `Enter`
   commits and `Esc` cancels; right-click is the MIDI-learn gesture on Rack signal knobs.
-  `rocker` is a two/three-way segmented switch; `switch` is a plate toggle; `lcd` edits text
-  inline; `statusStrip` has a LED, message, `SIGNAL · IN THE AUDIO` / `SCREEN · PREVIEW ONLY`
-  legend, file cell and tempo cell, plus the optional `MOD · SEEK` tag (`#rackSeekTag`) and mix
-  `MUTED` marker.
-- **Status strips** (30 px, bottom of each surface): `#rackStatus` in `#rackStatusSlot` and
-  `#seqStatus` in `#seqStatusSlot`. Rack reads `READY · LOOP ON · 120 FR`, `PLAYING · …`,
+  `rocker` is a two/three-way segmented switch; `switch` is a plate toggle — click to advance
+  one detent, drag 14 px (pointer capture) to step, wheel to step, with a wide hit area; `lcd`
+  edits text inline; `statusStrip` has a LED, message, `SIGNAL · IN THE AUDIO` /
+  `SCREEN · PREVIEW ONLY` legend, file cell and tempo cell, plus the optional `MOD · SEEK` tag
+  (`#rackSeekTag`) and `MUTED` marker.
+- **Status strips** (26 px, bottom of each surface): `#rackStatus` in `#rackStatusSlot` and
+  `#seqStatus` in `#seqStatusSlot`. Both are the same four cells in the same order — LED +
+  message, legend, file, tempo — the only style is `plate.css`; neither surface overrides its
+  height, type size or spacing. Rack reads `READY · LOOP ON · 120 FR`, `PLAYING · …`,
   `RENDERING · …`, `ERROR · …` or `PAUSED` with the file cell (`text — "OWB"` or
   `file — name`) and `120.0 BPM · 4/4 · 1600 SMP/FRAME @ 96 KHZ`; SEQ reads
   `READY · 9 CUES · 68.0 BEATS · LOOP ON` (or `READY · NO PROJECT`, flash messages, `ERROR · …`)
-  with the open file cell, dirty `•`, `MIX` chip and muted badge (`#seqMutedBadge`).
+  with the open file cell, dirty `•` and the muted badge (`#seqMutedBadge`). The SEQ mix readout
+  is not in the strip: it is the `Mix` row of the drawer's `SEQ · CUE FACTS` (`#wbCueMix`,
+  `mix: off` / `mix file bed.wav · smooth · A 0.0 dB · B −1.9 dB · xfade 0.25` /
+  `mix: per oscillation (document)`).
 - **Sheets**: all dialogs are `.overlay` + `.pl-sheet` centred over a dimmed backdrop, with
   `role="dialog"`, `aria-modal="true"`, an accessible title, a close `×`, Esc and backdrop
   close (inert while a render runs). Sections are numbered uppercase legends (`01 SOURCE` …).
@@ -261,19 +268,33 @@ the same plate vocabulary.
 - **Nameplate** (`#seqHeadR`): rocker `RACK │ SEQ` (`#seqRocker`), `OPEN`, `SAVE`, `RENDER`,
   `STAGE` (`#wbStage`), `DEV` (`#seqDevToggle`), and the LCD `#seqLcd` (`BEAT n / total · CUE i
   / n · name · bpm`). `#seqStatus` (`#seqStatusSlot`) carries the READY/flash/ERROR line, file
-  cell with dirty `•`, `MIX` chip and muted badge.
+  cell with dirty `•` and the muted badge — the same four cells as the Rack strip.
 - **CRT** (`#seqCrtSlot`): `#wbScreen` with `.has-frame`, `#wbCanvas` (preview channel with
   `surface:"project"`), `#wbEmpty` (`NO PROJECT`, `.boot-ring`), the OSD spans `#wbOsdCue`,
   `#wbOsdBeat`, `#wbOsdRes`, `#wbOsdProfile`, `#seqScopeHz`, `#wbBeatLine` and `#wbOsdMs`.
 - **Cue field** (`#seqCuePanel`, title `#seqCueTitle`): `+ CUE` (`#seqCueAdd`), reorder
-  (`#seqCueMovePrev`/`#seqCueMoveNext`), delete (`#seqCueDel`), the first-run hint `#wbHint`;
+  (`#seqCueMovePrev`/`#seqCueMoveNext`), delete (`#seqCueDel`), `+ OSC` (`#seqOscAdd`) and
+  `IMPORT .osc` (`#seqOscImport`), the first-run hint `#wbHint`;
   per-cue `KIND` (`#seqCueKindSlot`: cut / blend / morph), `EASE` (`#seqCueEaseSlot`: linear /
   in / out / in_out), `BEATS` (`#seqCueBeatsSlot`), `LEN` (`#seqCueLenSlot`, 0.25–1024 beats in
   0.25 steps), `START`/`END` (`#seqCueStart`/`#seqCueEnd`), and the `AFTER THIS CUE` list
   (`#seqAfterList`, `#seqAfterIx`). Every edit is one validated `project_save` batch
-  (`ops`: `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`,
+  (`ops`: `oscAdd`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`,
   `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`); a refused op writes nothing, shows the
   engine message on the banner/strip, and snaps the widgets back.
+- **`+ OSC` / `IMPORT .osc`** — the only way a new oscillation enters an `.owb` from the GUI. Both
+  send one `project_save` batch: `{op:'oscAdd', oscillation}` with the full `.osc` body
+  (`name`, `profile`, `graph`, `motion`, `look`, `mix`, `cc_bindings`), followed by
+  `{op:'cueAdd', after:<selected>, oscillation:<name>, lengthBeats:4, transition:cut}` so the
+  new oscillation is immediately playable; the cue after the selected one is selected and
+  parked at its start. `+ OSC` snapshots the Rack's current instrument
+  (`buildOscillation`); its name base is the Rack's loaded document stem (`osc` when the Rack
+  is on `untitled.owbproj`), made unique with `base`, `base-2`, `base-3`… (`uniqueOscName`).
+  `IMPORT .osc` calls `pick_file {kind:'osc'}` → `osc_open` and names it after the file stem,
+  made unique the same way. `oscAdd` refuses a name the project already uses, an unknown
+  profile, an invalid look/motion/mix, and a graph that does not compile (checked against
+  the catalog in `apply_project_edit` before the write). With no project open both buttons
+  are disabled.
 - **Scene signal** (`#seqSigPanel`, `#seqSceneIx`, `#seqSignalGrid`, `#seqChainNote`): `SCENE
   SIGNAL` knobs `fit.margin`, `warp.amount`, `motion.amp`, `motion.period_beats`, editing the
   selected cue's scene override. A cue with no scene first creates `<oscillation>-scene`
@@ -417,7 +438,7 @@ the same plate vocabulary.
   `#debugEmpty`, `#debugTooltip`, `#legendSeam`), **Graph JSON** (`#devSecGraphJson`:
   `#projectNameSide`, `#btnCopyJson`, `#projectJson`, `#btnApplyJson`, `#btnRebuildRack`,
   `#projectModeTag`, `#factNodes`, `#factSink`, `#factPath`, `#wbCueGraph`), **Show facts**
-  (`#devSecShow`, open: `#wbCueTag`, `#wbCueOsc`, `#wbCueProfile`, `#wbCueMotion`, `#wbCueLook`,
+  (`#devSecShow`, open: `#wbCueTag`, `#wbCueOsc`, `#wbCueMix`, `#wbCueProfile`, `#wbCueMotion`, `#wbCueLook`,
   `#wbCueBeats`, `#wbCueTrans`, `#wbCueNodes`, `#wbTrigFireTag`, `#wbDevFire`, `#lookTag`,
   `#factComposite` and the tube facts) and **CC BINDINGS** (`#devSecCc`: one line per binding,
   `CC n → id`). Opening Debug trace re-measures and redraws the canvas; Graph JSON refreshes the
@@ -515,14 +536,14 @@ unchanged, the other 17 are additive.
 | `render_raw` | `{ req: RenderRequest }` → binary `tauri::ipc::Response`: `[u32 LE meta_len][meta JSON][RGB8]`; the raw preview payload (`preview` RGB8 only; oracle rejects preview). |
 | `save_rendered_png` | `{ path, frame? }` → `()`. Writes the last rendered frame as PNG; refuses a stale `frame` naming both frames; the job runs at the head of the worker queue. The app passes the shown project frame index on SEQ/Stage and the Rack frame on Rack; `project_frame_raw` records project frames in the same export slots. |
 | `profile_note` | `{ line }` → `()`; appends a JSONL line when `OWB_GUI_PROFILE_LOG` is set, otherwise a no-op. |
-| `pick_file` | `{ kind }` → `string \| null`. Native open dialog: `graph` → `.osc`/`.json`/`.owbproj` (Rack OPEN; a picked `.owb` routes to SEQ), `project` → `.owb`/`.owbproj`, `source` → SVG/DXF/G-code/NC/STL/OBJ/GLB/PNG/JPG/JPEG/CSV, `music` → `.wav` (mixer bed), unknown kind → unfiltered. |
+| `pick_file` | `{ kind }` → `string \| null`. Native open dialog: `graph` → `.osc`/`.json`/`.owbproj` (Rack OPEN; a picked `.owb` routes to SEQ), `project` → `.owb`/`.owbproj`, `source` → SVG/DXF/G-code/NC/STL/OBJ/GLB/PNG/JPG/JPEG/CSV, `music` → `.wav` (mixer bed), `osc` → `.osc` (SEQ `IMPORT .osc`), unknown kind → unfiltered. |
 | `pick_save_path` | `{ defaultName, extension }` → `string \| null`; native save dialog; appends `.<extension>` when the chosen name has none (and leaves an existing extension alone). Rack uses `osc`/`png`; SEQ uses `owb`; Render uses `wav` (`defaultName:'owb-render'`). |
 | `load_project` | `{ path }` → the file's raw text. The Rack OPEN path uses it for a bare graph JSON custom graph (`nodes`/`edges`); `.osc` files go to `osc_open` and `.owb` files to `project_open`. Errors name the path. |
 | `save_project` | `{ path, graph }` → `()`. Parses, compiles against the registry, checks import files, then writes pretty JSON atomically; refuses a graph that cannot compile or whose imports are missing; refuses an `.owb` extension at the UI. |
 | `osc_open` | `{ path }` → `OscOpen { oscillation: Oscillation, mix: OscMix \| null, graph: Graph }`: parse a `.osc` (format tag + field validation), returning the oscillation, its mixer block and graph for the Rack. |
 | `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, mix, cc bindings, look). |
 | `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes }], triggers }`. Validates/compiles and checks imports. |
-| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. |
+| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. |
 | `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |
 | `project_render` | `{ req: ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset?, exposure?, bloom?, halo?, persistence?, music?, mixShape?, mixMusic?, mixFrame?, cc? } }` → the `render_raw` layout (`[u32 meta][RGB8]`) whose meta adds `beat`, `totalBeats`, `bpm`, `cueIndex`, `cueOscillation`, `beatInCue`, `transitionKind`, `transitionProgress`, `transitionAmount`, `outgoingCue`. The preserved raw single-frame project path (the live SEQ preview uses `preview_start`/`preview_update` with a project surface request). |
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |

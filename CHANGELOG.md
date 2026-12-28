@@ -10,7 +10,7 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   (`app/web/plate.css`, `plate.js`, `rack.css`, `show.css`, `stage.css`, `dialogs.css`):
   shared tokens and a base reset, a nameplate carrying the surface rocker `RACK │ SEQ` and the
   `OPEN` / `SAVE` / `RENDER` / `STAGE` / `RESET` / `DEV` keys, an editable LCD, registry-built
-  plate knobs and rockers, panel legends, a 30 px status strip per surface, and sheets on the
+  plate knobs and rockers, panel legends, a 26 px status strip per surface, and sheets on the
   same plate. There is no top bar and no bottom status bar; the old `styles.css`, the legacy
   toolbar/status-bar DOM, `#btnProjectView`, `#devToggle`, `#footVersion`, `#footMsg` and the
   header gear are gone (dead markup, CSS, JS and constants removed; selector audit 321 ids,
@@ -93,7 +93,30 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   screenshots at 1440×880 (`owb-gui-rack/sequencer/stage/render/settings/drawer.png`) replace the
   old UI set and mockups.
 
+- **SEQ `+ OSC` / `IMPORT .osc`** — the SEQ cue field can put a new oscillation into the open
+  `.owb`: `+ OSC` (`#seqOscAdd`) snapshots the Rack's current instrument, `IMPORT .osc`
+  (`#seqOscImport`) takes an `.osc` file through the new `pick_file` kind `osc` → `osc_open`.
+  Both send one `project_save` batch — `{op:'oscAdd', oscillation}` then
+  `{op:'cueAdd', after:<selected>, oscillation:<name>, lengthBeats:4, transition:cut}` — and
+  select the new cue. New `ProjectEdit::OscAdd` (`oscAdd`) → `Project::add_oscillation` /
+  `unique_oscillation_name` in `owb-project`'s `cue_edit` (a duplicate or blank name, an
+  unknown profile, an invalid look/motion/mix is refused and nothing changes); the app also
+  compiles the graph against the catalog and checks its imports before the write. Names are
+  made unique `base`, `base-2`, `base-3`… (`uniqueOscName`).
 ### Changed
+
+- **GUI tweak pass** (laptop-build review): the plate reclaims its dead border — inset 12→5 px,
+  padding 16/18→9/12/8, nameplate 58→46 px — and the three Rack columns no longer scroll from
+  1440×880 down to 1366×768 (panel rhythm tightens at ≤800 px height; the CRT glass shrinks
+  with the window instead of pushing a scrollbar: `width: min(512px, 100%, 100vh − 302px)`).
+  The black `OWB 2400` nameplate tag is gone: both surfaces read `OWB` /
+  `OSCILLOSCOPE WORKBENCH`. The SEQ status strip drops the boxed `MIX` readout (it moved to
+  the drawer's `SEQ · CUE FACTS` `Mix` row, `#wbCueMix`, fed by `seqMixSummary`) — both strips
+  are now the same four cells from `plate.css` at 26 px with no per-surface type overrides; the
+  SEQ LCD uses its full 520 px slot (`max-width` unclamped from the shared 446 px). Plate
+  switches (`plate.js`) drag across a 14 px detent with pointer capture, take the wheel, cycle
+  on click and have wider hit areas; the knob skirt is a smooth 4-lobe conic sheen instead of
+  a 1 px knurl (the speckle at 27–34 px caps).
 
 - **Show is now Sequencer (SEQ)** throughout the GUI and docs: the `Rack │ SEQ` rocker, SEQ
   surface, stage and drawer copy. The command handler exposes 46 commands: the original 29 names
@@ -116,6 +139,12 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   `[data-param="look.exposure"] .pl-knob`, `#settingsDialog`, sequence deck/cue field ids).
 
 ### Fixed
+
+- **Plate layout and chrome fixes** (tweak pass): the status LED's ring and glow are no longer
+  clipped by `.pl-status-msg` (`overflow` moved to `.pl-status-text`; only the message text
+  ellipsizes); `START`/`END` value slots are vertically centred in their boxes
+  (`.pl-slot { align-items: center }`); the SEQ LCD no longer ellipsizes `BEAT n / total` and
+  the cue line; the Rack columns fit without scrollbars at 1366×768 and above.
 
 - **SEQ `AFTER THIS CUE` list still clipped by the deck (B05 follow-up, `main` at `3641d7b`)** —
   `.sd-cue` is a grid item with `min-height: auto`: its content grew the 340 px `.sd-upper` row

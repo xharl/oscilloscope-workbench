@@ -57,6 +57,8 @@
 }
 .sd-lcd-slot .pl-lcd {
   width: 100%;
+  /* the slot is 520 px wide; the shared 446 cap clipped the SEQ readout */
+  max-width: 520px;
   padding: 0 11px;
 }
 .sd-lcd-slot .pl-lk {
@@ -1324,43 +1326,12 @@
   text-overflow: ellipsis;
 }
 
-/* ── status strip: reuse plate.css; place the read-only mixer chip ── */
-.sd-status .pl-mixread {
-  flex: 0 1 auto;
-  max-width: 36%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  margin-left: 4px;
-}
-.pl-mixread-t {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 9px;
-  letter-spacing: .01em;
-}
+/* ── status strip: reuse plate.css as-is (same four cells as the Rack strip) ── */
 .sd-trig-note {
   margin-left: 5px;
   font: 500 9px/1 var(--pl-f-mono);
   color: var(--pl-ink-3);
   white-space: nowrap;
-}
-.sd-status .pl-file,
-.sd-status .pl-tempo {
-  font-size: 9px;
-  letter-spacing: .02em;
-}
-.sd-status .pl-status-msg {
-  font-size: 9px;
-  letter-spacing: .1em;
-}
-.sd-status .pl-leg {
-  font-size: 9px;
-  letter-spacing: .1em;
-  gap: 5px;
-}
-.sd-status .pl-file {
-  margin-left: auto;
 }
 
 /* ── trigger map sheet ── */

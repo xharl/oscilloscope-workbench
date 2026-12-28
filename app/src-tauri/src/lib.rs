@@ -815,6 +815,15 @@ pub enum ProjectEdit {
         #[serde(default)]
         scene: Option<String>,
     },
+    /// Add an oscillation to the project's table (the SEQ `+ OSC` / `IMPORT .osc`).
+    ///
+    /// The oscillation is the `.osc` body itself (`name`, `profile`, `graph`, `motion`,
+    /// `look`, `mix`, `cc_bindings`, …). A name the project already uses, an unknown
+    /// profile, an invalid look/motion/mix or a graph that does not compile is refused
+    /// and the file is not written.
+    OscAdd {
+        oscillation: owb_project::osc::Oscillation,
+    },
     SceneEnsure {
         name: String,
         #[serde(default)]
@@ -1005,6 +1014,19 @@ fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), S
         }
         ProjectEdit::CueScene { index, scene } => {
             project.set_cue_scene(*index, scene.as_deref())?;
+        }
+        ProjectEdit::OscAdd { oscillation } => {
+            // A new oscillation must draw something before the document is written:
+            // `to_project_json` only runs the document rules, the engine compiles the
+            // graphs when the session reopens — compile and check the imports here so a
+            // bad graph is refused instead of bricking the file.
+            let registry = catalog_registry();
+            oscillation
+                .graph
+                .compile(&registry)
+                .map_err(|e| format!("oscillation {:?}: graph compile: {e}", oscillation.name))?;
+            check_graph_imports(&oscillation.graph)?;
+            project.add_oscillation(oscillation.clone())?;
         }
         ProjectEdit::SceneEnsure { name, oscillation } => {
             project.ensure_scene(name, oscillation.as_deref())?;
@@ -5621,6 +5643,7 @@ fn save_project(path: String, graph: String) -> Result<(), String> {
 fn pick_file_filter(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
     match kind {
         "graph" => Some(("Graph or oscillation", &["osc", "json", "owbproj"])),
+        "osc" => Some(("Oscillation", &["osc"])),
         "project" => Some(("OWB project", &["owb", "owbproj"])),
         "source" => Some((
             "Scope source",
@@ -7804,6 +7827,118 @@ mod tests {
         assert!(matches!(&edits.ops[13], ProjectEdit::SceneRemove { .. }));
     }
 
+    /// The SEQ `+ OSC` / `IMPORT .osc` op: `oscAdd` puts a new oscillation into the
+    /// document and a cue in the same save can already name it. The wire shape is the
+    /// `.osc` body `osc_open` returns; a duplicate name or a graph that does not compile
+    /// is refused and the file is left as it was.
+    #[test]
+    fn project_save_osc_add_op_adds_an_oscillation_and_a_cue_plays_it() {
+        let path = scratch_showcase("test-oscadd");
+        let mut e = Engine::new();
+        let doc = e
+            .project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+        let before_count = doc.oscillations.len();
+        // The Rack's `buildOscillation` sends a `.osc` body: clone the first embedded
+        // oscillation (a graph known to compile) under a free name.
+        let mut fresh = e
+            .project()
+            .expect("open project")
+            .oscillations[0]
+            .clone();
+        fresh.name = "fresh-osc".into();
+        let last = doc.cues.len() - 1;
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::OscAdd {
+                            oscillation: fresh.clone(),
+                        },
+                        ProjectEdit::CueAdd {
+                            after: Some(last),
+                            oscillation: "fresh-osc".into(),
+                            scene: None,
+                            length_beats: 4.0,
+                            transition: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("oscAdd + cueAdd saves");
+        assert_eq!(saved.oscillations.len(), before_count + 1);
+        let added = saved.oscillations.last().expect("the new oscillation");
+        assert_eq!(added.name, "fresh-osc");
+        assert_eq!(added.profile, doc.oscillations[0].profile);
+        assert_eq!(saved.cues.len(), doc.cues.len() + 1);
+        let cue = saved.cues.last().expect("the new cue");
+        assert_eq!(cue.oscillation, "fresh-osc");
+        assert_eq!(cue.resolved_oscillation, "fresh-osc");
+        // The new cue draws through the same path as any other beat.
+        let beat = saved.total_beats - 1.0;
+        e.project_frame_raw(&project_req(beat))
+            .expect("the cue playing the added oscillation renders");
+
+        // A duplicate name is refused naming the oscillation; the file is untouched.
+        let before = fs::read_to_string(&path).expect("read the saved document");
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::OscAdd { oscillation: fresh }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a duplicate oscillation name is refused");
+        assert!(
+            err.contains("fresh-osc") && err.contains("already has"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("still readable"),
+            before,
+            "a refused oscAdd must not touch the file"
+        );
+
+        // A graph that does not compile (no scan sink) is refused before the write.
+        let mut bad = e
+            .project()
+            .expect("open project")
+            .oscillations[0]
+            .clone();
+        bad.name = "bad-osc".into();
+        bad.graph = Graph::new();
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::OscAdd { oscillation: bad }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("an uncompilable graph is refused");
+        assert!(err.contains("bad-osc"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read_to_string(&path).expect("still readable"),
+            before,
+            "a refused oscAdd must not touch the file"
+        );
+
+        // The wire shape: camelCase op tag, the `.osc` body as the `oscillation` field.
+        let edits: ProjectEdits = serde_json::from_str(
+            r#"{"ops":[{"op":"oscAdd","oscillation":{"name":"n","profile":"ideal-dc","graph":{"nodes":[],"edges":[]}}}]}"#,
+        )
+        .expect("oscAdd parses");
+        assert!(
+            matches!(&edits.ops[0], ProjectEdit::OscAdd { oscillation } if oscillation.name == "n"),
+            "unexpected op: {:?}",
+            edits.ops[0]
+        );
+        let _ = fs::remove_file(&path);
+    }
+
     /// #71: the preview composite (256²) and the pause composite (512²) shared one
     /// `CrtScratch`, and `CrtScratch::prepare` only returns early for the *same* raster — so every
     /// play/pause flip re-sized `lum` + the bloom pair + the /8 trio (~2.3 MB at 512²). One slot
@@ -9006,6 +9141,10 @@ mod tests {
         let (music_label, music_exts) = pick_file_filter("music").expect("music has a filter");
         assert_eq!(music_label, "Audio bed");
         assert_eq!(music_exts, &["wav"][..]);
+
+        let (osc_label, osc_exts) = pick_file_filter("osc").expect("osc has a filter");
+        assert_eq!(osc_label, "Oscillation");
+        assert_eq!(osc_exts, &["osc"][..]);
 
         assert!(
             pick_file_filter("nope").is_none(),

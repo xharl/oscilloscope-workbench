@@ -176,9 +176,9 @@ button {
    -------------------------------------------------------------------------- */
 .pl-plate {
   position: absolute;
-  inset: 12px;
-  border-radius: 9px;
-  padding: 16px 18px;
+  inset: 5px;
+  border-radius: 8px;
+  padding: 9px 12px 8px;
   display: flex;
   flex-direction: column;
   background:
@@ -225,7 +225,7 @@ button {
 .pl-head {
   position: relative;
   flex: none;
-  height: 58px;
+  height: 46px;
   display: flex;
   align-items: center;
 }
@@ -281,35 +281,6 @@ button {
   letter-spacing: .24em;
   text-transform: uppercase;
   color: var(--pl-ink-3);
-  white-space: nowrap;
-}
-
-.pl-model {
-  flex: none;
-  margin-left: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 5px 11px 4px;
-  border-radius: 2px;
-  background: linear-gradient(180deg, #272b2e 0%, #1b1e21 100%);
-  box-shadow: 0 0 0 1px #121416, 0 0 0 2px rgba(255, 255, 255, .3), inset 0 1px 0 rgba(255, 255, 255, .12);
-  font-family: var(--pl-f-leg);
-}
-
-.pl-model b {
-  font: 700 10.5px/1 var(--pl-f-leg);
-  letter-spacing: .2em;
-  color: #f0f3f0;
-  white-space: nowrap;
-}
-
-.pl-model i {
-  font: 600 9px/1 var(--pl-f-leg);
-  font-style: normal;
-  letter-spacing: .12em;
-  text-transform: uppercase;
-  color: #a4b0b6;
   white-space: nowrap;
 }
 
@@ -687,7 +658,12 @@ button {
   position: absolute;
   inset: 0;
   border-radius: 50%;
-  background: repeating-conic-gradient(rgba(255, 255, 255, .32) 0 2deg, rgba(0, 0, 0, .55) 2deg 5deg);
+  /* A smooth four-lobe sheen on the skirt. The old repeating-conic knurl (2°/5° stripes)
+     was ~1 px per stripe at the 27–34 px cap and aliased into speckle on screen. */
+  background: conic-gradient(from 0deg,
+    rgba(255, 255, 255, .30) 0deg, rgba(0, 0, 0, .45) 90deg,
+    rgba(255, 255, 255, .30) 180deg, rgba(0, 0, 0, .45) 270deg,
+    rgba(255, 255, 255, .30) 360deg);
   -webkit-mask: radial-gradient(circle, transparent 0 58%, #000 60%);
   mask: radial-gradient(circle, transparent 0 58%, #000 60%);
 }
@@ -750,6 +726,14 @@ button {
   gap: 0;
 }
 
+.pl-sw .pl-knob {
+  cursor: ns-resize;
+}
+
+.pl-sw .pl-win {
+  cursor: pointer;
+}
+
 .pl-win {
   display: inline-block;
   margin-top: 4px;
@@ -787,6 +771,13 @@ button {
 
 .pl-swscale .pl-swit {
   cursor: pointer;
+  padding: 2px 3px;
+  margin: -2px -3px;
+  border-radius: 2px;
+}
+
+.pl-swscale .pl-swit:hover {
+  color: var(--pl-acc-text);
 }
 
 .pl-swscale .pl-swit.is-on {
@@ -1331,7 +1322,7 @@ button {
 
 .pl-slot {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
   height: 34px;
   padding: 0 10px;
@@ -1633,12 +1624,12 @@ button {
    -------------------------------------------------------------------------- */
 .pl-status {
   flex: none;
-  height: 30px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 0 2px;
+  padding: 0 3px;
   border-top: 1px solid rgba(0, 0, 0, .45);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .40);
   font: 600 9.5px/1 var(--pl-f-leg);
@@ -1653,14 +1644,19 @@ button {
   align-items: center;
   gap: 7px;
   /* The flash message must shrink and ellipsize; it used to squeeze the chips and push
-     the tempo cell past the right edge. */
+     the tempo cell past the right edge. The ellipsis lives on .pl-status-text: clipping
+     here as well cut the LED's ring and glow off at the strip's left edge. */
   flex: 0 1 auto;
   min-width: 0;
-  overflow: hidden;
+}
+
+.pl-status-msg .pl-led {
+  margin-left: 3px;
 }
 
 .pl-status-text {
   display: block;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1721,37 +1717,6 @@ button {
   border-radius: 2px;
   color: var(--pl-ink);
   text-transform: uppercase;
-}
-
-/* read-only mixer readout chip (LCD glass in the status strip) */
-.pl-mixread {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  height: 22px;
-  padding: 0 8px;
-  flex: none;
-  border-radius: 2px;
-  background-color: var(--pl-lcd);
-  background-image:
-    radial-gradient(rgba(12, 22, 15, .16) .7px, transparent .8px),
-    linear-gradient(180deg, rgba(255, 255, 255, .42) 0%, rgba(255, 255, 255, 0) 46%);
-  background-size: 3px 3px, 100% 100%;
-  border: 1px solid #4e544c;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, .60), inset 0 2px 5px rgba(0, 0, 0, .30);
-  font: 500 9px/1 var(--pl-f-mono);
-  letter-spacing: .012em;
-  color: var(--pl-lcd-ink);
-  white-space: nowrap;
-  text-transform: none;
-}
-
-.pl-mixread .pl-mk {
-  font: 600 9px/1 var(--pl-f-leg);
-  letter-spacing: .18em;
-  text-transform: uppercase;
-  color: var(--pl-acc-text);
 }
 
 /* --------------------------------------------------------------------------
