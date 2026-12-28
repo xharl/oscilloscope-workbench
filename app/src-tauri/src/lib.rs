@@ -4398,6 +4398,7 @@ struct EngineHandle {
 }
 
 impl EngineHandle {
+    #[cfg(test)]
     fn start() -> Self {
         Self::start_with_cc(None)
     }

@@ -133,7 +133,12 @@
     var s = String(text == null ? '' : text).trim();
     if (!s) return null;
     s = s.replace(/\u2212/g, '-').replace(/\u00a0/g, ' ');
-    var m = s.match(/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/);
+    // End-anchored: trailing junk is a refusal, not a prefix to truncate. A single comma
+    // with no dot is a decimal point (French keyboards).
+    if (s.indexOf(',') >= 0 && s.indexOf('.') < 0 && (s.match(/,/g) || []).length === 1) {
+      s = s.replace(',', '.');
+    }
+    var m = s.match(/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/);
     if (!m) return null;
     var v = parseFloat(m[0]);
     return isFinite(v) ? v : null;
@@ -277,6 +282,17 @@
     var disabled = !!desc.disabled;
     var dashed = !!desc.dashed;
 
+    // The snap grid is anchored at the descriptor's default instead of `min`: a registry
+    // default is an exact grid point, so boot rounding never drifts 0.01 into 0.0101.
+    // Values are clamped after snapping — a grid anchored off `max` could round past it.
+    function snapBase() {
+      return isFinite(defaultValue) ? Number(defaultValue) : 0;
+    }
+
+    function snapClamp(v, unit) {
+      return clamp(snapTo(v, snapBase(), unit), min, max);
+    }
+
     var wrap = el('div', 'pl-ctl pl-kn');
     if (desc.id) wrap.setAttribute('data-param', String(desc.id));
 
@@ -357,7 +373,7 @@
 
     function setValueSilent(v, raw) {
       v = clamp(num(v, value), min, max);
-      if (!raw && step > 0) v = snapTo(v, min, step);
+      if (!raw && step > 0) v = snapClamp(v, step);
       if (v === value) return false;
       value = v;
       render();
@@ -404,7 +420,7 @@
       var span = max > min ? max - min : 0;
       var dv = (dy / 200) * span * (e.shiftKey ? 0.1 : 1);
       drag.acc = clamp(drag.acc + dv, min, max);
-      var next = snapTo(drag.acc, min, unitFor(e.shiftKey));
+      var next = snapClamp(drag.acc, unitFor(e.shiftKey));
       applyUser(next, { input: true });
     });
 
@@ -446,16 +462,17 @@
       e.stopPropagation();
       var next;
       if (jump !== null) {
-        next = snapTo(jump, min, unitFor(false));
+        // Home/End land exactly on the bound, never a snapped step short of it.
+        next = clamp(jump, min, max);
       } else {
         var unit = unitFor(e.shiftKey);
-        next = snapTo(value + dir * unit, min, unit);
+        next = snapClamp(value + dir * unit, unit);
       }
       applyUser(next, { input: true, commit: true });
     });
 
     function resetToDefault() {
-      var target = snapTo(clamp(defaultValue, min, max), min, unitFor(false));
+      var target = snapClamp(clamp(defaultValue, min, max), unitFor(false));
       applyUser(target, { input: true, commit: true });
     }
 
@@ -472,7 +489,7 @@
     function commitText(text) {
       var parsed = parseNumber(text);
       if (parsed === null) return false;
-      var next = snapTo(clamp(parsed, min, max), min, unitFor(false));
+      var next = snapClamp(clamp(parsed, min, max), unitFor(false));
       applyUser(next, { input: true, commit: true });
       return true;
     }
@@ -739,7 +756,7 @@
           e.preventDefault();
           e.stopPropagation();
           next = ((next % opts.length) + opts.length) % opts.length;
-          select(next, true);
+          if (!select(next, true)) return;
           buttons[next].focus();
         });
       })(i);
@@ -759,9 +776,17 @@
     function select(next, emit) {
       next = ((next % opts.length) + opts.length) % opts.length;
       if (next === idx) return false;
+      var prev = idx;
       idx = next;
       render();
-      if (emit && typeof desc.onChange === 'function') desc.onChange(opts[idx].value, idx);
+      if (emit && typeof desc.onChange === 'function') {
+        // A refusing handler (`false`) keeps the visual state on the old option.
+        if (desc.onChange(opts[idx].value, idx) === false) {
+          idx = prev;
+          render();
+          return false;
+        }
+      }
       return true;
     }
 
@@ -889,6 +914,9 @@
     var commitHandler = defaultCommit;
     var cancelHandler = defaultCancel;
     var editable = desc.editable !== false;
+    // Where keyboard-driven edits return focus to (a knob that opened the editor, else
+    // null = the LCD itself when it is focusable).
+    var sessionFocus = null;
 
     function setKey(text) {
       var s = text == null ? '' : String(text);
@@ -939,6 +967,13 @@
     }
     if (desc.right !== undefined) setRight(desc.right);
 
+    function fitInput() {
+      if (!inputEl) return;
+      // Grow with the typed text: a long value used to scroll inside a 5-ch window.
+      var n = Math.max(4, Math.min(32, inputEl.value.length));
+      inputEl.style.width = (n + 1) + 'ch';
+    }
+
     function startEdit(initial) {
       if (editing) return;
       var start = initial === undefined || initial === null ? curValue : String(initial);
@@ -950,7 +985,7 @@
       inputEl.setAttribute('autocomplete', 'off');
       inputEl.setAttribute('aria-label', (curKey || 'value') + ' value');
       inputEl.value = start;
-      inputEl.style.width = (Math.max(start.length, 4) + 1) + 'ch';
+      inputEl.style.width = (Math.max(Math.min(start.length, 32), 4) + 1) + 'ch';
       valEl.style.display = 'none';
       valWrap.appendChild(inputEl);
       inputEl.focus();
@@ -958,29 +993,31 @@
 
       inputEl.addEventListener('keydown', onKeyDown);
       inputEl.addEventListener('blur', onBlur);
+      inputEl.addEventListener('input', fitInput);
     }
 
     function onKeyDown(e) {
       e.stopPropagation();
       if (e.key === 'Enter') {
         e.preventDefault();
-        finishEdit(true);
+        finishEdit(true, true);
       } else if (e.key === 'Escape') {
         e.preventDefault();
-        finishEdit(false);
+        finishEdit(false, true);
       }
     }
 
     function onBlur() {
-      if (editing) finishEdit(false);
+      if (editing) finishEdit(false, false);
     }
 
-    function finishEdit(commit) {
+    function finishEdit(commit, refocus) {
       if (!editing) return;
       editing = false;
       var raw = inputEl.value;
       inputEl.removeEventListener('keydown', onKeyDown);
       inputEl.removeEventListener('blur', onBlur);
+      inputEl.removeEventListener('input', fitInput);
       var input = inputEl;
       inputEl = null;
       root.classList.remove('is-editing');
@@ -995,16 +1032,27 @@
       }
       commitHandler = defaultCommit;
       cancelHandler = defaultCancel;
+      // Keyboard commit/cancel returns focus to the editor's owner (the knob that opened
+      // it, else the LCD when focusable) instead of letting it fall to <body>.
+      var owner = sessionFocus;
+      sessionFocus = null;
+      if (refocus) {
+        var target = typeof owner === 'function' ? owner() : owner;
+        if (!target && root.hasAttribute('tabindex')) target = root;
+        if (target && typeof target.focus === 'function') target.focus();
+      }
     }
 
     root.addEventListener('click', function () {
       if (editing || !editable) return;
+      sessionFocus = null;
       startEdit(curValue);
     });
 
     function typeValue(opts) {
       opts = opts || {};
-      if (editing) finishEdit(false);
+      if (editing) finishEdit(false, false);
+      sessionFocus = opts.refocus || null;
       if (typeof opts.onCommit === 'function') commitHandler = opts.onCommit;
       else if (opts.onCommit === null) commitHandler = null;
       else commitHandler = defaultCommit;

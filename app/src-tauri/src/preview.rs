@@ -641,7 +641,7 @@ impl PreviewHandle {
     /// Build the handle around the render worker's job sender. `None` (a poisoned
     /// sender at startup) is reported by the first preview try instead of failing
     /// the whole app boot.
-    pub fn new(engine: Option<Sender<Job>>) -> Self {
+    pub(crate) fn new(engine: Option<Sender<Job>>) -> Self {
         Self {
             inner: Arc::new(PreviewHandleInner {
                 engine: Mutex::new(engine),

@@ -2600,7 +2600,10 @@
     if (controls) for (const { el, out } of controls) setControlValue(spec, el, out, shown);
     const pc = plateControls.get(spec.id);
     if (pc) {
-      if (pc.kind === 'knob') pc.handle.setValue(Number(shown));
+      // Store/reply values are authoritative: show them without re-snapping to spec.step
+      // (the knob snaps user input, not a backend reply — Shift fine steps used to snap
+      // back to the step grid here).
+      if (pc.kind === 'knob') pc.handle.setValue(Number(shown), { raw: true });
       else if (pc.kind === 'switch') pc.handle.setIndex(discreteIndex(spec, shown));
     }
     updateRackFacts();
@@ -3371,6 +3374,7 @@
         rackUi.lcd.typeValue({
           initial: ctx.initial,
           onCommit: (raw) => commitParamText(spec, raw, handle),
+          refocus: handle.knobEl,
         });
       },
       // Right-click: unbound knobs arm MIDI learn (the next CC binds); a bound knob

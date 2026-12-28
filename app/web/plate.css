@@ -1004,11 +1004,6 @@ button {
   margin: 0 auto;
 }
 
-.pl-lcd--wide {
-  flex: 1 1 520px;
-  max-width: 520px;
-}
-
 .pl-lcd .pl-lk {
   font-size: 19px;
   font-weight: 600;

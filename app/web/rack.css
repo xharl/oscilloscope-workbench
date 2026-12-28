@@ -28,10 +28,6 @@
   width: 100%;
   height: 100%;
 }
-.rk-plate {
-  /* plate padding/inset come from plate.css .pl-plate */
-  min-height: 0;
-}
 
 /* ── nameplate ── */
 .rk-lcd-slot {
@@ -696,7 +692,7 @@
 .rk-kv b {
   font-size: 10px;
 }
-.rk-panel--scr .rk-kv {
+.pl-panel--scr .rk-kv {
   margin-top: 10px;
 }
 .rk-keyrow {

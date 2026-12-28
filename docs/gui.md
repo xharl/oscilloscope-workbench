@@ -146,13 +146,14 @@ generated from the `owb-params` registry or is a fixed static view over a regist
   the Rack's fit node so `source.height` has no Rack control, and the empty-source note
   (`#rackSourceEmptyNote`).
 - **Panel B — SHAPE** (`#rackPanelB`). `#rackShapeGrid`: `fit.margin`, `xform.rz`, `xform.sx`,
-  `xform.sy`, `xform.tx`, `xform.ty` (offset X/Y translate only; width/height unchanged). The
+  `xform.sy`, `xform.tx`, `xform.ty` (offset X/Y translate only; width/height unchanged),
+  `warp.amount` ("Warp"), `hatch.spacing` ("Hatch") and `resample.max_step` ("Resample"). The
   closed `▸ 3D TRANSFORM` disclosure (`#rack3d`, summary `#rack3dSummary`, value strip
   `#rack3dVals`, camera line `#rack3dCam`, body `#rack3dBody`) holds `xform.rx/ry/tz/sz`,
-  `xform.sh_xy/xz/yz`, `warp.kind/amount/axis` and `cam.mode/yaw/pitch/dist/fov/ortho_h` —
-  every row enabled and consumed by the built graph. `xform.tz`/`sz` are inert under `ortho`
-  (expected); `warp.kind` has no `none` — `amount = 0` is the identity; `warp.axis` is ignored
-  by `spherize`.
+  `xform.sh_xy/xz/yz`, `warp.kind`, `warp.axis`, `hatch.angle_deg`, `select.group` and
+  `cam.mode/yaw/pitch/dist/fov/ortho_h` — every row enabled and consumed by the built graph.
+  `xform.tz`/`sz` are inert under `ortho` (expected); `warp.kind` has no `none` — `amount = 0`
+  is the identity; `warp.axis` is ignored by `spherize`.
 - **Panel C — MOTION** (`#rackPanelC`). `#rackMotionPreset` (`off`, `pulse`, `sway`, `spin_z`,
   `breathe`, `sway_spin`), `#rackMotionGrid` (`motion.amp`, `motion.period_beats`,
   `motion.phase`) disabled while the preset is `off` (`#rackMotionNote` says why), and the
@@ -175,8 +176,10 @@ generated from the `owb-params` registry or is a fixed static view over a regist
   (`#rackMixFileRow`, `#rackMixFile`, `#rackMixPick` → `pick_file {kind:'music'}`,
   `#rackMixClear`), `#rackMixGrid` (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`),
   `#rackMixXfadeRead`, `#rackMixLawLegend` (`Linear · Equal pwr · Smooth`), the monitor mute
-  key (`#rackMuteKey` + `M`), and the audio line (`#rackAudioLine`: `audio: preview only · 60
-  fps` or `audio: <device> · 60.0 fps · 0 underruns`). The mix block is saved with the `.osc`
+  key (`#rackMuteKey` + `M`), and the audio line (`#rackAudioLine`: `audio: preview only · <fps>
+  fps` paused, `audio: <device> · <fps> fps` playing, `muted`, or `preview only — <error>`; the
+  device name, underruns and any rejected-update error ride the line's title and
+  `rack_play_status`). The mix block is saved with the `.osc`
   and applied by the Rack play thread and the offline Rack render.
 - **CRT** (`#rackCrtSlot`): the bezel, `#scopeScreen` (`.screen-empty` with the `.boot-ring`
   spinner until the first frame sets `.has-frame`), `#scopeCanvas` (raw RGBA preview), the
@@ -313,7 +316,7 @@ the same plate vocabulary.
   chin lines `#stageChinL` / `#stageChinR`, the bottom HUD `#stageHud` / `#stageHudChip`
   (`#stageLive`, `#stageCue`, `#stageBeat`, `#stageBar`, `#stageQuant`, `#stageFps`), the mute
   marker `#stageMuteTag`/`#stageMuteText`, the key hints `#stageHint` (`H HUD · F FULLSCREEN ·
-  ESC BACK`) and the error badge `#stageErr`.
+  ESC BENCH`) and the error badge `#stageErr`.
 - **Frame source**: Stage is an extra target of the preview worker. `preview-worker.js` keeps
   one `OffscreenCanvas` per target (`rack`, `project`, `stage`) and draws newest-wins once per
   animation frame; the backend preview thread emits `[u32 header_len][header JSON][RGBA8]` with
@@ -359,8 +362,8 @@ the same plate vocabulary.
 - **Settings sheet** (`#settingsDialog`, title `#settingsTitle`, `#settingsCloseX`, Esc/backdrop
   close; surface keys swallowed while open): **AUDIO** (`#settingsAudioDevice` from
   `live_devices`, first option `System default`, `#settingsAudioRefresh`, `#settingsAudioNote`);
-  **MIDI IN** (`#settingsMidiEnable`, `#settingsMidiPort`, refresh + note from `midi_ports`,
-  persisted as `midiInEnabled` / `midiInPort`); **PLAYBACK** (`#settingsPreviewRes`
+  **MIDI IN** (`#settingsMidiEnable`, `#settingsMidiDevice`, `#settingsMidiRefresh`, note
+  `#settingsMidiNote` from `midi_ports`, persisted as `midiInEnabled` / `midiInPort`); **PLAYBACK** (`#settingsPreviewRes`
   256/384/448/512/640/768, `#settingsPreviewFps` 1–60, `#settingsPreviewFpsValue`);
   **SCREEN** (`#rackScreenGroups` over `look.exposure/bloom/halo/persistence`,
   `#rackAdvancedScreen` over `scan.blanking`, `#lookTabs` Scope/Oracle, `#selProfile`,
@@ -372,8 +375,9 @@ the same plate vocabulary.
   `#settingsReset` sets `render.raster` 512, `render.preview_fps` 10 and writes
   `{audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512,
   previewFps: 10}`. Settings persist in `<app config dir>/settings.json` and load at boot via
-  `get_settings`; an old `previewRes: 1024` loads as the nearest allowed raster (768) and fps
-  clamps to 1–60.
+  `get_settings`; `get_settings` returns the stored value unchanged, while the UI applies the
+  nearest allowed raster to an old `previewRes: 1024` (768, and logs why) and clamps fps to
+  1–60.
 - **`?` key map** (`#helpOverlay`, `#helpTitle`, `#helpClose`; Esc/`×`/backdrop close): the table
   has `Key │ Rack │ SEQ │ Stage` columns and the footer `owb-core · deterministic`; while open
   only `?` and `Esc` act.
