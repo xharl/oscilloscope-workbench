@@ -10,6 +10,7 @@
 //! "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06,
 //! "slow_frac": 0.04, "slow_tau_ms": 50.0 },
 //! "camera": { "mode": "ortho", "yaw": 12.5 },
+//! "cc_bindings": [ { "cc": 74, "param_id": "xform.tx" } ],
 //! "notes": "optional text"
 //! }
 //! ```
@@ -32,6 +33,7 @@
 //! | `look.*` | the matching [`CrtLook::default`] fields |
 //! | `camera` | absent (the engine appends no camera node) |
 //! | `mix` | absent (the mixer is off: source `none`, law `smooth`, gains `0 dB`, xfade `0`, unmuted) |
+//! | `cc_bindings` | absent (empty — no MIDI CC bindings) |
 //! | `notes` | absent |
 //!
 //! # Mixer
@@ -43,6 +45,15 @@
 //! crossfade curve (`linear`, `equal_power`, `smooth`). `mute` silences the output
 //! everywhere. An absent `mix` key writes no `mix` key back: existing documents round-trip
 //! byte-identical.
+//!
+//! # CC bindings
+//!
+//! The optional `cc_bindings` array ([`CcBinding`]) maps MIDI control-change numbers to
+//! signal-class registry parameters for live control ([`crate::cc`]). Each entry is
+//! `{ "cc": 0..=127, "param_id": "<registry id>" }`, the same schema as the instrument's
+//! CC-learn entry. CC 20–23 are reserved for the mixer and refused, screen-class/verb ids
+//! refuse and one CC maps to one parameter. An absent or empty list writes no
+//! `cc_bindings` key, so existing documents round-trip byte-identical.
 //!
 //! # Motion
 //!
@@ -60,6 +71,7 @@ use owb_graph::Graph;
 use owb_sim::{CrtLook, ScopeProfile};
 use serde::{Deserialize, Serialize};
 
+use crate::cc::CcBinding;
 use crate::project::Ease;
 
 /// Format tag written into every `.osc` file.
@@ -964,6 +976,10 @@ pub struct Oscillation {
     /// untouched: no channel B, 0 dB gains, xfade 0, law smooth, unmuted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix: Option<OscMix>,
+    /// Live MIDI CC bindings ([`CcBinding`], `docs/project.md` §1). Absent = no bindings:
+    /// the key is not written, so existing documents round-trip byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc_bindings: Vec<CcBinding>,
     /// The oscillation-level default camera ([`OscCamera`]).
     ///
     /// Absent (or the identity camera) leaves the graph untouched. A graph that already has
@@ -990,6 +1006,7 @@ impl Oscillation {
             motion: OscMotion::default(),
             look: OscLook::default(),
             mix: None,
+            cc_bindings: Vec::new(),
             camera: None,
             morph: None,
             notes: None,
@@ -1032,6 +1049,7 @@ impl Oscillation {
         if let Some(morph) = &self.morph {
             morph.validate(&who)?;
         }
+        crate::cc::validate_cc_bindings(&self.cc_bindings, &who)?;
         Ok(())
     }
 }

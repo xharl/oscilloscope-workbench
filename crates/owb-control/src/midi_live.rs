@@ -41,6 +41,7 @@
 //! not depend on where a drain boundary falls. They also share the one carry, and
 //! a drain takes the bytes: read a given source one way per turn, not both.
 
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use midir::{Ignore, MidiInput, MidiInputConnection};
@@ -263,6 +264,180 @@ pub fn bytes_to_events(bytes: &[u8], map: &ControlMap) -> Vec<Event> {
         .filter_map(|msg| map.translate(msg))
         .map(|kind| Event { sample: 0, kind })
         .collect()
+}
+
+// ------------------------------------------------------------------------ CcTap
+
+/// MIDI channels the tap indexes (0–15).
+pub const CC_CHANNELS: usize = 16;
+/// Control-change numbers per channel (0–127).
+pub const CC_NUMBERS: usize = 128;
+/// Total slots of the latest-value table: 16 channels × 128 CCs.
+pub const CC_SLOTS: usize = CC_CHANNELS * CC_NUMBERS;
+
+/// Sentinel stored in a slot that has never received a control change.
+const CC_NEVER_SEEN: u16 = u16::MAX;
+
+/// The slot of `(channel, cc)` in the latest-value table.
+#[inline]
+fn cc_index(channel: u8, cc: u8) -> usize {
+    usize::from(channel) * CC_NUMBERS + usize::from(cc)
+}
+
+/// A lock-free, allocation-free tap for the latest value of every MIDI CC.
+///
+/// `midir`'s callback thread — or any producer that drains a [`MidiPump`] — feeds
+/// parsed messages into [`absorb`](CcTap::absorb): each `MidiMsg::ControlChange`
+/// writes its 7-bit value into a fixed `[AtomicU16; 2048]` table (16 channels × 128 CC
+/// numbers; `u16::MAX` means "never seen") and bumps a generation counter. A render or
+/// audio thread samples [`latest`](CcTap::latest) at the top of its tick: no lock, no
+/// allocation, no debounce and no extra thread hop.
+///
+/// Bindings ignore the MIDI channel (the same rule as
+/// [`ControlMap`](crate::midi::ControlMap)): [`latest_any`](CcTap::latest_any) answers
+/// the value of a CC on whichever channel wrote it most recently, using the per-slot
+/// sequence number.
+///
+/// The type is `Send + Sync` and every method takes `&self`, so one tap can be shared
+/// between the thread that drains MIDI and the thread that renders frames or audio.
+pub struct CcTap {
+    /// Latest 7-bit value per `(channel, cc)`; [`CC_NEVER_SEEN`] until written.
+    values: [AtomicU16; CC_SLOTS],
+    /// Sequence number of the last write to each slot (`0` = never written).
+    last_seq: [AtomicU64; CC_SLOTS],
+    /// Global count of control-change writes (the generation/sequence counter).
+    seq: AtomicU64,
+}
+
+impl CcTap {
+    /// An empty tap: no control change has been seen yet.
+    pub const fn new() -> Self {
+        Self {
+            values: [const { AtomicU16::new(CC_NEVER_SEEN) }; CC_SLOTS],
+            last_seq: [const { AtomicU64::new(0) }; CC_SLOTS],
+            seq: AtomicU64::new(0),
+        }
+    }
+
+    /// Absorb one parsed message. Only `MidiMsg::ControlChange` is recorded; clock,
+    /// transport, notes and every other message leave the tap — and its sequence
+    /// counter — untouched.
+    ///
+    /// Lock-free and allocation-free (the hot path). An out-of-range channel or
+    /// controller number is ignored rather than panicking; a value above 127 saturates
+    /// to 127.
+    pub fn absorb(&self, msg: &MidiMsg) {
+        if let MidiMsg::ControlChange { channel, cc, value } = *msg {
+            self.store(channel, cc, value);
+        }
+    }
+
+    /// Absorb a batch of drained messages in order — the counterpart of
+    /// `drain_messages()` on [`MidirSource`] / [`ByteSource`].
+    pub fn absorb_messages(&self, msgs: &[MidiMsg]) {
+        for msg in msgs {
+            self.absorb(msg);
+        }
+    }
+
+    /// Drain `source` and absorb every message it yields.
+    ///
+    /// The drain itself allocates the parsed-message `Vec` (on the consumer thread);
+    /// [`absorb`](CcTap::absorb) stays allocation-free. Messages are absorbed in stream
+    /// order, so the last CC of a batch is the one [`latest`](CcTap::latest) reports.
+    pub fn drain_from(&self, source: &mut impl MidiPump) {
+        let msgs = source.drain_messages();
+        self.absorb_messages(&msgs);
+    }
+
+    /// The latest value of `(channel, cc)`, or `None` when that control has never been
+    /// seen. An out-of-range channel or controller number answers `None`.
+    pub fn latest(&self, channel: u8, cc: u8) -> Option<u8> {
+        if usize::from(channel) >= CC_CHANNELS || usize::from(cc) >= CC_NUMBERS {
+            return None;
+        }
+        match self.values[cc_index(channel, cc)].load(Ordering::Acquire) {
+            CC_NEVER_SEEN => None,
+            value => Some(value as u8),
+        }
+    }
+
+    /// The latest value of `cc` on any channel: when several channels have sent the
+    /// same controller number, the most recent write wins. `None` when no channel has
+    /// sent it.
+    pub fn latest_any(&self, cc: u8) -> Option<u8> {
+        if usize::from(cc) >= CC_NUMBERS {
+            return None;
+        }
+        let mut newest: Option<(u64, u8)> = None;
+        for channel in 0..CC_CHANNELS as u8 {
+            let index = cc_index(channel, cc);
+            let seq = self.last_seq[index].load(Ordering::Acquire);
+            if seq == 0 {
+                continue;
+            }
+            if newest.map_or(true, |(newest_seq, _)| seq > newest_seq) {
+                let value = self.values[index].load(Ordering::Acquire);
+                if value != CC_NEVER_SEEN {
+                    newest = Some((seq, value as u8));
+                }
+            }
+        }
+        newest.map(|(_, value)| value)
+    }
+
+    /// The number of control-change writes since the tap was created — the global
+    /// generation/sequence counter. Only CC messages bump it.
+    pub fn sequence(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    /// The sequence number of the last write to `(channel, cc)` (`0` = never written),
+    /// for change detection against an earlier [`sequence`](CcTap::sequence) reading or
+    /// another slot.
+    pub fn last_sequence(&self, channel: u8, cc: u8) -> u64 {
+        if usize::from(channel) >= CC_CHANNELS || usize::from(cc) >= CC_NUMBERS {
+            return 0;
+        }
+        self.last_seq[cc_index(channel, cc)].load(Ordering::Acquire)
+    }
+
+    /// Record one control-change write.
+    fn store(&self, channel: u8, cc: u8, value: u8) {
+        if usize::from(channel) >= CC_CHANNELS || usize::from(cc) >= CC_NUMBERS {
+            return;
+        }
+        let index = cc_index(channel, cc);
+        // Unique and monotonically increasing per write; 0 stays "never written".
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.values[index].store(u16::from(value.min(127)), Ordering::Release);
+        self.last_seq[index].store(seq, Ordering::Release);
+    }
+}
+
+impl Default for CcTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A source whose `drain_messages` yields parsed [`MidiMsg`]s — [`MidirSource`] and
+/// [`ByteSource`], so [`CcTap::drain_from`] works with hardware or scripted bytes.
+pub trait MidiPump {
+    /// Drain whatever messages are pending (see the module docs for the carry rule).
+    fn drain_messages(&mut self) -> Vec<MidiMsg>;
+}
+
+impl MidiPump for MidirSource {
+    fn drain_messages(&mut self) -> Vec<MidiMsg> {
+        MidirSource::drain_messages(self)
+    }
+}
+
+impl MidiPump for ByteSource {
+    fn drain_messages(&mut self) -> Vec<MidiMsg> {
+        ByteSource::drain_messages(self)
+    }
 }
 
 /// Number of data bytes that complete a channel-voice message with `status`.
@@ -868,5 +1043,174 @@ mod tests {
             ),
             Ok((_source, name)) => panic!("no port should carry that name, opened {name:?}"),
         }
+    }
+
+    // ---- CcTap: lock-free latest-value table ------------------------------------
+
+    fn cc(channel: u8, cc: u8, value: u8) -> MidiMsg {
+        MidiMsg::ControlChange { channel, cc, value }
+    }
+
+    #[test]
+    fn cc_tap_is_send_sync_and_starts_empty() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<CcTap>();
+
+        let tap = CcTap::new();
+        assert_eq!(tap.sequence(), 0);
+        assert_eq!(tap.latest(0, 7), None);
+        assert_eq!(tap.latest_any(7), None);
+        assert_eq!(tap.last_sequence(0, 7), 0);
+        assert_eq!(CcTap::default().sequence(), 0);
+    }
+
+    #[test]
+    fn cc_tap_drain_from_byte_source_absorbs_cc_bytes() {
+        // Acceptance: raw CC bytes (`0xB0 0x07 0x40` = channel 0, CC 7, value 64) reach
+        // the table through a ByteSource drain.
+        let tap = CcTap::new();
+        let mut source = ByteSource::new(&[0xB0, 0x07, 0x40]);
+        tap.drain_from(&mut source);
+
+        assert_eq!(tap.latest(0, 7), Some(64));
+        assert_eq!(tap.latest_any(7), Some(64));
+        assert_eq!(tap.sequence(), 1);
+        assert_eq!(tap.last_sequence(0, 7), 1);
+        assert_eq!(tap.last_sequence(0, 8), 0, "other CCs stay unseen");
+    }
+
+    #[test]
+    fn cc_tap_latest_value_updates_on_every_cc() {
+        let tap = CcTap::new();
+        let mut source = ByteSource::new(&[
+            0xB0, 7, 64, // 64
+            0xB0, 7, 127, // 127
+            0xB0, 7, 0, // 0
+        ]);
+        tap.drain_from(&mut source);
+
+        assert_eq!(tap.latest(0, 7), Some(0), "the latest value wins");
+        assert_eq!(tap.sequence(), 3);
+        assert_eq!(tap.last_sequence(0, 7), 3);
+    }
+
+    #[test]
+    fn cc_tap_separates_channels_and_leaves_unknown_ccs_none() {
+        let tap = CcTap::new();
+        let mut source = ByteSource::new(&[
+            0xB0, 1, 10, // channel 0, CC 1
+            0xB1, 1, 20, // channel 1, CC 1
+            0xB2, 74, 127, // channel 2, CC 74
+        ]);
+        tap.drain_from(&mut source);
+
+        assert_eq!(tap.latest(0, 1), Some(10));
+        assert_eq!(tap.latest(1, 1), Some(20));
+        assert_eq!(tap.latest(2, 1), None, "channel 2 never sent CC 1");
+        assert_eq!(tap.latest(0, 74), None, "channel 0 never sent CC 74");
+        assert_eq!(tap.latest(2, 74), Some(127));
+        assert_eq!(tap.latest(0, 73), None, "an unseen CC stays None");
+        assert_eq!(tap.latest(15, 127), None);
+
+        // Out-of-range addresses answer None rather than panicking.
+        assert_eq!(tap.latest(16, 0), None);
+        assert_eq!(tap.latest(0, 128), None);
+        assert_eq!(tap.latest_any(128), None);
+        assert_eq!(tap.last_sequence(16, 0), 0);
+    }
+
+    #[test]
+    fn cc_tap_latest_any_follows_the_most_recent_channel() {
+        let tap = CcTap::new();
+        tap.absorb(&cc(0, 7, 10));
+        tap.absorb(&cc(3, 7, 40));
+        assert_eq!(tap.latest_any(7), Some(40), "channel 3 is newer");
+
+        tap.absorb(&cc(0, 7, 90));
+        assert_eq!(tap.latest_any(7), Some(90), "channel 0 is newer again");
+        assert_eq!(tap.latest(3, 7), Some(40), "per-channel value is intact");
+        assert_eq!(tap.sequence(), 3);
+        assert_eq!(tap.last_sequence(0, 7), 3);
+        assert_eq!(tap.last_sequence(3, 7), 2);
+    }
+
+    #[test]
+    fn cc_tap_sequence_bumps_only_on_cc_messages() {
+        let tap = CcTap::new();
+        let bytes = [
+            0xF8, // clock
+            0x90, 60, 100, // note on
+            0x80, 60, 0, // note off
+            0xFA, 0xFB, 0xFC, // start, continue, stop
+            0xB0, 7, 64, // CC (write 1)
+            0xB1, 64, 127,  // CC (write 2)
+            0xF8, // clock after the CCs
+        ];
+        let mut source = ByteSource::new(&bytes);
+        tap.drain_from(&mut source);
+
+        assert_eq!(tap.sequence(), 2, "only the two CCs count");
+        assert_eq!(tap.latest(0, 7), Some(64));
+        assert_eq!(tap.latest(1, 64), Some(127));
+        assert_eq!(tap.last_sequence(0, 7), 1);
+        assert_eq!(tap.last_sequence(1, 64), 2);
+
+        // Absorbing non-CC messages directly is equally silent.
+        for msg in [
+            MidiMsg::Clock,
+            MidiMsg::Start,
+            MidiMsg::Continue,
+            MidiMsg::Stop,
+            MidiMsg::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 100,
+            },
+            MidiMsg::NoteOff {
+                channel: 0,
+                note: 60,
+                velocity: 0,
+            },
+            MidiMsg::Other(0xC0),
+        ] {
+            tap.absorb(&msg);
+        }
+        assert_eq!(tap.sequence(), 2, "no non-CC message bumps the sequence");
+        assert_eq!(tap.latest(0, 7), Some(64));
+    }
+
+    #[test]
+    fn cc_tap_absorb_messages_and_drain_from_agree() {
+        let bytes = [0xB0, 7, 64, 0xB0, 7, 10];
+
+        let direct = CcTap::new();
+        direct.absorb_messages(&messages_from_bytes(&bytes));
+
+        // One byte per drain: the single CC completes on the third drain, so the
+        // split-message carry rule still applies to a tapped source.
+        let drained = CcTap::new();
+        let mut source = ByteSource::chunked(&bytes, 1);
+        for _ in 0..bytes.len() {
+            drained.drain_from(&mut source);
+        }
+
+        assert_eq!(direct.latest(0, 7), Some(10));
+        assert_eq!(drained.latest(0, 7), Some(10));
+        assert_eq!(direct.sequence(), 2);
+        assert_eq!(drained.sequence(), 2);
+    }
+
+    #[test]
+    fn cc_tap_ignores_out_of_range_messages_and_saturates_values() {
+        let tap = CcTap::new();
+        tap.absorb(&cc(16, 0, 64));
+        tap.absorb(&cc(0, 128, 64));
+        assert_eq!(tap.sequence(), 0, "invalid addresses are not writes");
+        assert_eq!(tap.latest(0, 0), None);
+
+        // A hand-built value above 127 saturates to 127.
+        tap.absorb(&cc(0, 0, 200));
+        assert_eq!(tap.latest(0, 0), Some(127));
+        assert_eq!(tap.sequence(), 1);
     }
 }
