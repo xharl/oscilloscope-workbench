@@ -175,8 +175,10 @@ pub struct Engine {
     /// recomposites the full-resolution energy buffer from the simulator state.
     last_preview_downsampled: bool,
     /// Animation mode/loop of the last render (mode changes rewind state;
-    /// per-frame sway/spin/pulse values do not).
-    last_anim: Option<(String, u64)>,
+    /// per-frame sway/spin/pulse values do not). The trailing `[u64; 5]` are the
+    /// motion request's `to_bits` fields (`preset, amp, period_beats, phase, bpm`):
+    /// changing a motion parameter rewinds, the per-frame beat does not.
+    last_anim: Option<(String, u64, [u64; 5])>,
     /// Single cache slot of per-pixel CRT tables (see [`Engine::tables_for`]).
     tables: Option<CachedTables>,
     /// `CrtTables` builds since the engine started (observability / tests).
@@ -289,6 +291,25 @@ pub struct RenderRequest {
     /// Frames per animation loop.
     #[serde(default = "default_loop")]
     pub loop_frames: u64,
+    /// Rack motion preset (`motion.preset` registry value, 0 = off). `Some` makes the
+    /// engine evaluate that preset's transform tracks at the frame's beat and write the
+    /// transform node parameters per frame — the graph stays static, so playing an
+    /// animation never recompiles the plan or rewinds/replays the simulator history.
+    /// `None` keeps the graph-baked path (no engine-side motion).
+    #[serde(default)]
+    pub motion_preset: Option<f64>,
+    /// Motion amplitude (`motion.amp`); resolved through the registry spec.
+    #[serde(default)]
+    pub motion_amp: Option<f64>,
+    /// Motion period in beats (`motion.period_beats`).
+    #[serde(default)]
+    pub motion_period_beats: Option<f64>,
+    /// Motion phase (`motion.phase`).
+    #[serde(default)]
+    pub motion_phase: Option<f64>,
+    /// Tempo the motion beat grid runs at (`bpm`, default 120, the Rack's clock).
+    #[serde(default)]
+    pub bpm: Option<f64>,
     /// Rebuild simulator state and start at frame 0.
     #[serde(default)]
     pub reset: bool,
@@ -1603,14 +1624,15 @@ impl Engine {
     }
 
     /// Apply the built-in transform animation for this frame (`animate`: `off`, `sway`,
-    /// `spin`, `pulse`) to the graph's `transform` node. Always writes the base transform
-    /// back first, so switching animation off restores the graph.
+    /// `spin`, `pulse`) and the Rack's registry motion tracks (`motion_*`, evaluated at
+    /// the frame's beat) to the graph's `transform` node. Always writes the base
+    /// transform back first, so switching animation off restores the graph.
     ///
     /// The write goes through only when the compiled plan actually has a node named
     /// `xform`: a custom graph without one renders unchanged (the computed params are
-    /// still reported). The animation math works on the `transform` node's 2D parameter
-    /// set — `tx, ty, rot_deg, sx, sy` ([`params::XFORM_SLOTS`]) — padded to five slots
-    /// when the base is the identity fallback.
+    /// still reported). The animation math works on the `transform` node's 12-parameter
+    /// set, padded from the module defaults (`tx, ty, rot_deg, sx, sy, tz, rx, ry, sz,
+    /// sh_xy, sh_xz, sh_yz`).
     fn apply_animation(&mut self, req: &RenderRequest) -> Result<Vec<f64>, String> {
         let plan = self.plan.as_mut().ok_or("no compiled plan")?;
         let mut p = self.base_xform.clone();
@@ -1638,6 +1660,74 @@ impl Engine {
                 p[4] *= s;
             }
             _ => {}
+        }
+        // Rack motion tracks: evaluated per frame here instead of being baked into a
+        // per-frame graph. The graph stays identical across frames, so `ensure_plan`
+        // keeps the compiled plan and the simulator keeps its beam history (no reset +
+        // replay from frame 0 on every frame; that was ~1 fps with a motion preset on).
+        if let Some(raw_preset) = req.motion_preset {
+            let preset_label = params::discrete_label(
+                "motion.preset",
+                params::resolve("motion.preset", raw_preset),
+            )
+            .unwrap_or("off");
+            let preset = owb_project::rack::preset_for(preset_label);
+            let motion_value = |raw: Option<f64>, id: &str| -> f64 {
+                let v = match raw {
+                    Some(v) => v,
+                    None => params::spec(id).map_or(0.0, |s| s.default),
+                };
+                params::resolve(id, v)
+            };
+            let amp = motion_value(req.motion_amp, "motion.amp");
+            let period = motion_value(req.motion_period_beats, "motion.period_beats");
+            let motion_phase = motion_value(req.motion_phase, "motion.phase");
+            let bpm = match req.bpm {
+                Some(v) if v.is_finite() && v > 0.0 => v,
+                _ => 120.0,
+            };
+            // The beat grid mirrors `owb_project::rack::rack_graph`: n is the scan node's
+            // pinned sample count when it is >= 1, otherwise the request's frame budget.
+            let scan_n = plan
+                .params("scan")
+                .and_then(|v| v.first())
+                .copied()
+                .unwrap_or(0.0);
+            let n = if scan_n >= 1.0 {
+                scan_n.round().max(1.0) as u32
+            } else {
+                req.samples.clamp(1, MAX_SAMPLES)
+            };
+            let beats_per_frame = (f64::from(n) / req.stream_fs) * (bpm / 60.0);
+            let beat = req.frame as f64 * beats_per_frame;
+            let tracks = owb_project::motion::preset_tracks(preset, amp, period, motion_phase);
+            let writes = owb_project::motion::eval_tracks(&tracks, beat);
+
+            const XFORM_DEFAULTS: [f64; 12] =
+                [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+            let mut full = XFORM_DEFAULTS;
+            let copy = p.len().min(full.len());
+            full[..copy].copy_from_slice(&p[..copy]);
+            for (id, value, mode) in writes {
+                let Some(slot) = owb_project::motion::xform_index(&id) else {
+                    continue;
+                };
+                if slot >= full.len() {
+                    continue;
+                }
+                // `Add` is relative to the base transform value (the same base
+                // `rack_graph` adds to), not to the previous frame's animated value.
+                let base = self
+                    .base_xform
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(XFORM_DEFAULTS[slot]);
+                full[slot] = match mode {
+                    owb_project::motion::TrackMode::Add => base + value,
+                    owb_project::motion::TrackMode::Set => value,
+                };
+            }
+            p = full.to_vec();
         }
         // Only a graph with a `transform` node can take the write: `Plan::set_params` is
         // an error for an unknown id, so an unguarded call failed every render of a graph
@@ -1693,15 +1783,26 @@ impl Engine {
 
         self.ensure_plan(&req.graph, req.seed_params)?;
         let xform_params = self.apply_animation(req)?;
-        let anim_key = (req.animate.clone(), req.loop_frames);
+        let opt_bits = |v: Option<f64>| v.map(f64::to_bits).unwrap_or(u64::MAX);
+        let anim_key = (
+            req.animate.clone(),
+            req.loop_frames,
+            [
+                opt_bits(req.motion_preset),
+                opt_bits(req.motion_amp),
+                opt_bits(req.motion_period_beats),
+                opt_bits(req.motion_phase),
+                opt_bits(req.bpm),
+            ],
+        );
         if self
             .last_anim
             .as_ref()
             .map(|k| k != &anim_key)
             .unwrap_or(false)
         {
-            // Animation mode/loop changed under the same graph: rewind state.
-            // Per-frame sway values are not a rewind trigger.
+            // Animation mode/loop or a motion parameter changed under the same graph:
+            // rewind state. Per-frame sway/motion values are not a rewind trigger.
             self.sim = None;
             self.sim_key = None;
             self.last_frame = None;
@@ -4167,6 +4268,11 @@ mod tests {
             persistence: None,
             animate: "off".into(),
             loop_frames: 120,
+            motion_preset: None,
+            motion_amp: None,
+            motion_period_beats: None,
+            motion_phase: None,
+            bpm: None,
             reset: false,
             debug: true,
             preview: false,
@@ -7541,5 +7647,106 @@ mod tests {
         req.music = Some("/nonexistent/owb-preview-bed.wav".to_string());
         assert!(e.project_frame_raw(&req).is_err());
         let _ = std::fs::remove_file(&bed);
+    }
+
+    fn rack_request_with_motion(preset: f64, frame: u64) -> owb_project::rack::RackRequest {
+        use owb_project::rack::{RackRequest, RackSource};
+        let mut values: std::collections::BTreeMap<String, f64> =
+            crate::params::default_values().into_iter().collect();
+        values.insert("motion.preset".into(), preset);
+        values.insert("motion.amp".into(), 0.76);
+        values.insert("motion.period_beats".into(), 2.0);
+        values.insert("motion.phase".into(), 0.0);
+        RackRequest {
+            source: RackSource::Text {
+                text: "OWB".into(),
+                height: 1.0,
+            },
+            values,
+            frame,
+            samples: 400,
+            fs: 96_000.0,
+            bpm: 120.0,
+        }
+    }
+
+    /// The engine-side motion path (static graph + `motion*` request fields) must render
+    /// byte-identical frames to the old baked path (`rack_graph` evaluated at the frame's
+    /// beat) for every preset formula family: sine (sway/orbit/pulse), ramp (spin/tumble)
+    /// and `Set` (flip).
+    #[test]
+    fn engine_motion_matches_the_baked_rack_graph() {
+        for &(name, idx) in &[
+            ("sway", 1.0),
+            ("spin_x", 2.0),
+            ("tumble", 5.0),
+            ("orbit", 6.0),
+            ("pulse", 8.0),
+            ("flip_x", 10.0),
+        ] {
+            for &frame in &[0u64, 7, 45] {
+                let baked_graph =
+                    owb_project::rack::rack_graph(&rack_request_with_motion(idx, frame))
+                        .unwrap()
+                        .to_json()
+                        .unwrap();
+                let mut baked = Engine::new();
+                let mut q = req(baked_graph);
+                q.frame = frame;
+                let a = baked.render(&q).unwrap();
+
+                let static_graph = owb_project::rack::rack_graph(&rack_request_with_motion(0.0, 0))
+                    .unwrap()
+                    .to_json()
+                    .unwrap();
+                let mut perf = Engine::new();
+                let mut q2 = req(static_graph);
+                q2.frame = frame;
+                q2.motion_preset = Some(idx);
+                q2.motion_amp = Some(0.76);
+                q2.motion_period_beats = Some(2.0);
+                q2.motion_phase = Some(0.0);
+                q2.bpm = Some(120.0);
+                let b = perf.render(&q2).unwrap();
+                assert_eq!(
+                    a.png_base64, b.png_base64,
+                    "{name} frame {frame}: engine motion differs from the baked rack_graph"
+                );
+            }
+        }
+    }
+
+    /// Playing a motion preset keeps the plan and simulator history: frames 1.. must
+    /// advance one frame (no replay), and only a motion parameter edit rewinds.
+    #[test]
+    fn engine_motion_playback_never_replays_history() {
+        let static_graph = owb_project::rack::rack_graph(&rack_request_with_motion(0.0, 0))
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let mut e = Engine::new();
+        let mut q = req(static_graph);
+        q.motion_preset = Some(6.0);
+        q.motion_amp = Some(0.76);
+        q.motion_period_beats = Some(2.0);
+        q.motion_phase = Some(0.0);
+        q.bpm = Some(120.0);
+        for frame in 0..10u64 {
+            q.frame = frame;
+            let out = e.render(&q).unwrap();
+            if frame > 0 {
+                assert!(
+                    out.advance_ms < 1.0,
+                    "frame {frame} replayed {:.1} ms with motion active",
+                    out.advance_ms
+                );
+            }
+        }
+        // A motion parameter change is an animation change: rewind and replay history
+        // (the paused edit path), so the paused picture reflects the new motion.
+        q.frame = 9;
+        q.motion_preset = Some(2.0);
+        let rewound = e.render(&q).unwrap();
+        assert!(rewound.advance_ms > 0.0);
     }
 }

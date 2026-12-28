@@ -189,6 +189,19 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   `motion.amp`, `motion.period_beats` and `motion.phase` rows render disabled with a title,
   since nothing drives them until a preset is picked.
 
+### Performance (desktop app)
+
+- **Animated Rack playback: motion evaluated per frame** — the Rack graph stays
+  frame-independent: `RenderRequest` carries `motionPreset`/`motionAmp`/`motionPeriodBeats`/
+  `motionPhase`/`bpm` (all optional, so older payloads keep the graph-baked path) and
+  `Engine::apply_animation` evaluates the registry motion tracks on the 12 transform slots
+  at the frame's beat, writing the transform node params in place. Playing a motion preset
+  no longer rebuilds the graph, recompiles the plan, resets the simulator and replays
+  0..frame every tick: Orbit at frames 77–119 drops from 739 ms backend / 712 ms advance p50
+  (0.92 fps) to 9.4 ms / 0 ms (10.0 fps), byte-identical to the baked `rack_graph` for six
+  presets × three frames (tests `engine_motion_matches_the_baked_rack_graph`,
+  `engine_motion_playback_never_replays_history`).
+
 ## [v0.2.0-beta.1] - 2026-12-26
 
 First public beta release: `owb` CLI, `owb-gui` desktop app, `owb-instrument` and
