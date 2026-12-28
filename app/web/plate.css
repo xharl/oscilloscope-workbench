@@ -896,6 +896,31 @@ button {
   opacity: .5;
 }
 
+.pl-play:disabled,
+.pl-toggle:disabled {
+  cursor: default;
+  opacity: .45;
+}
+
+/* WCAG 2.5.8: compact plate keys keep a 24 px minimum hit height without changing the
+   plate metrics — the hit area extends vertically over the surrounding gap. */
+.pl-rb,
+.pl-key,
+.sd-live-more summary {
+  position: relative;
+}
+.pl-rb::after,
+.pl-key::after,
+.sd-live-more summary::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 24px;
+  transform: translateY(-50%);
+}
+
 .pl-key-sub {
   font: 500 9px/1 var(--pl-f-mono);
   font-style: normal;
@@ -996,11 +1021,14 @@ button {
   font-family: var(--pl-f-mono);
   white-space: nowrap;
   cursor: text;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .pl-lcd--440 {
   flex: 1 1 440px;
   max-width: 446px;
+  min-width: 0;
   margin: 0 auto;
 }
 
@@ -1008,7 +1036,10 @@ button {
   font-size: 19px;
   font-weight: 600;
   letter-spacing: .04em;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pl-lcd .pl-lv {
@@ -1019,10 +1050,17 @@ button {
   align-items: center;
   gap: 4px;
   min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
 }
 
 .pl-lcd .pl-lv-t {
   display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pl-lcd .pl-lr {
@@ -1032,7 +1070,10 @@ button {
   font-weight: 500;
   letter-spacing: .08em;
   color: rgba(17, 28, 21, .8);
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pl-lcd.is-editing {
@@ -1611,7 +1652,19 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  flex: none;
+  /* The flash message must shrink and ellipsize; it used to squeeze the chips and push
+     the tempo cell past the right edge. */
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pl-status-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pl-status-msg b {
@@ -1653,6 +1706,7 @@ button {
   color: var(--pl-ink-3);
   text-transform: none;
   white-space: nowrap;
+  flex: none;
 }
 
 .pl-file {
@@ -1704,6 +1758,18 @@ button {
    Spacing / layout utilities (scoped)
    -------------------------------------------------------------------------- */
 .pl-grow { flex: 1; min-width: 0; }
+/* Visually hidden but readable by assistive tech (table header labels, etc.). */
+.pl-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
 .pl-mta { margin-top: auto; }
 .pl-mt3 { margin-top: 3px; }
 .pl-mt4 { margin-top: 4px; }

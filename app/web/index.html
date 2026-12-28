@@ -260,7 +260,7 @@
 
           <header class="pl-head sd-head">
             <div class="pl-brand">
-              <span class="pl-badge">OWB</span>
+              <span class="pl-badge"><img src="favicon-48x48.png" alt="OWB badge" /></span>
               <span class="pl-brand-txt">
                 <span class="pl-wm">Oscilloscope Workbench</span>
                 <span class="pl-tag">SEQ Deck · 01</span>
@@ -445,7 +445,7 @@
         </header>
         <div class="sd-sheet-body">
           <table class="sd-table" id="wbTrigTable">
-            <thead><tr><th>On</th><th>Value</th><th>Action</th><th>Target</th><th></th></tr></thead>
+            <thead><tr><th scope="col">On</th><th scope="col">Value</th><th scope="col">Action</th><th scope="col">Target</th><th scope="col"><span class="pl-sr">Row actions</span></th></tr></thead>
             <tbody></tbody>
           </table>
           <p class="sd-note">Rows are written in the document's own shape (<code>{"on":{"note":60},"action":"next"}</code>) and validated by <code>owb-project</code> before the file is touched. Rows the table cannot edit stay read-only and round-trip verbatim. <b>Fire</b> runs a row against the current beat from the developer drawer (<b>D</b>); a live run applies the same map from MIDI notes/CCs and the OSC session path.</p>

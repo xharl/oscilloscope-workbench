@@ -3777,6 +3777,7 @@
         editable: false,
       });
       lcd.el.id = 'seqLcd';
+      lcd.el.classList.add('pl-lcd--440');
       lcdSlot.appendChild(lcd.el);
       const valWrap = lcd.el.querySelector('.pl-lv');
       if (valWrap) valWrap.appendChild(seqEl('i', 'sd-cur'));
@@ -8145,6 +8146,7 @@
         summary.type = 'text';
         summary.className = 'sd-tin wb-trig-raw';
         summary.disabled = true;
+        summary.setAttribute('aria-label', `Row ${i + 1} raw trigger (read-only)`);
         summary.value = row.summary || '';
         summary.title = JSON.stringify(row.raw);
         tdRaw.appendChild(summary);
@@ -8160,6 +8162,7 @@
         del.className = 'pl-key pl-key--sm sd-del';
         del.textContent = '×';
         del.title = 'Remove this row';
+        del.setAttribute('aria-label', `Remove trigger row ${i + 1}`);
         del.addEventListener('click', () => {
           rows.splice(i, 1);
           wbMarkDirty();
@@ -8184,6 +8187,7 @@
         selOn.appendChild(opt);
       }
       selOn.value = row.kind;
+      selOn.setAttribute('aria-label', `Row ${i + 1} trigger source`);
       selOn.addEventListener('change', () => {
         rows[i].kind = selOn.value;
         wbMarkDirty();
@@ -8197,6 +8201,7 @@
       inVal.max = '127';
       inVal.step = '1';
       inVal.className = 'sd-tin sd-tin--num';
+      inVal.setAttribute('aria-label', `Row ${i + 1} trigger value (0–127)`);
       inVal.value = String(row.value);
       inVal.addEventListener('input', () => {
         rows[i].value = Number(inVal.value);
@@ -8214,12 +8219,14 @@
         selAct.appendChild(opt);
       }
       selAct.value = row.action;
+      selAct.setAttribute('aria-label', `Row ${i + 1} trigger action`);
       tdAct.appendChild(selAct);
 
       const tdCue = document.createElement('td');
       const inCue = document.createElement('input');
       inCue.type = 'text';
       inCue.className = 'sd-tin sd-tin--target';
+      inCue.setAttribute('aria-label', `Row ${i + 1} action target`);
       inCue.placeholder = 'idx/name';
       inCue.value = row.cue;
       inCue.disabled = row.action !== 'goto';
