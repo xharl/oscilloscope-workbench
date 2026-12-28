@@ -72,6 +72,23 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   after 300 ms idle, on Space-stop and before PNG export (`MOD · SEEK` while a fast-seek
   frame is live).
 
+- **Rack mixer panel and `.osc` documents** (`app/web/index.html`, `app/web/app.js`,
+  `app/web/rack.css`, `app/src-tauri/src/lib.rs`): the `G MIXER` panel at the foot of the Rack's
+  left column — channel-B source rocker (`OFF │ FILE`), WAV bed picker/clear
+  (`pick_file { kind: "music" }`), `A gain` / `B gain` (dB, `off` at −60), `Crossfade` with its
+  law read-out (`A 0.844 · B 0.156`) and the `Law` stepped switch (`linear` / `equal_power` /
+  `smooth`); the B rows are disabled with `no channel B source` when off and a `MUTED` badge
+  shows in the status strip. The mixer block rides `RackRequest.mix`; every Rack preview and
+  render request carries `music` / `mixShape` / `mixMusic` so the tube draws the post-mix frame
+  (mute sends zero pairs for the flat centre trace) alongside the four `mix.*` values. Rack
+  `SAVE` defaults to `.osc` (name = file stem,
+  graph at frame 0 or the loaded graph, profile/look/motion from the registry ids, `mix` block;
+  a `.json` name still writes bare graph JSON) and Rack `OPEN` reads `.osc` (restoring the
+  graph, mixer and registry values) or `.json` (graph only); new `osc_open` / `osc_save`
+  commands. The Render sheet drops the Show-only `MUSIC BED` block and shows a read-only
+  `MIXER` line (`B: bed.wav (file) · law smooth · A 0.0 dB · B −1.9 dB · xfade 0.25`, `B: off`,
+  or `mix: per oscillation (document)` on a timeline job, plus `mute on — output silent`); a
+  Rack job carries the live request.
 - **Rack mixer core** (`owb-params`, `owb-dsp::mix`): registry rows `mix.gain_a` / `mix.gain_b` (dB, −60…+12, default 0), `mix.xfade` (0…1, default 0) and `mix.law` (`linear` / `equal_power` / `smooth`, default `smooth`); `owb_dsp::mix::{FaderLaw, fader, db_to_gain, rack_gains}` — the selectable crossfade law, the −60 dB off-detent dB→gain rule and the `MixGains` bundle (channel B absent ⇒ music gains 0, mute ⇒ all four gains 0).
 - **Rack mixer — document block, offline Rack render and the engine** (`owb-project`,
   `owb-cli`):

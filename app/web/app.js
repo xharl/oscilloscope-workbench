@@ -75,6 +75,10 @@
     text: 'OWB',
     filePath: '',
     fileExt: '',
+    // Rack mixer document state: channel B source/path/device and the monitor mute.
+    // The four numeric mixer ids (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`)
+    // live in `paramValues` like every other registry value.
+    mix: { source: 'none', path: '', device: '', mute: false },
     // Registry-backed render state: `paramValues` mirrors the backend parameter store
     // (seeded from `get_params()` at boot, updated by `set_param` / `reset_params`
     // replies). The Rack graph is built by the backend from these values; JS keeps no
@@ -318,6 +322,7 @@
     crt: null,
     rocker: null,
     sourceRocker: null,
+    mixSource: null,
     loopKey: null,
     muteKey: null,
     resetKey: null,
@@ -448,7 +453,7 @@
     if (String(id).startsWith('motion.')) return 'C';
     if (String(id).startsWith('scan.') && id !== 'scan.blanking') return 'D';
     if (/^(look|render|profile)\./.test(id) || id === 'scan.blanking') return 'E';
-    if (String(id).startsWith('mix.')) return null; // the G Mixer panel is not present yet
+    if (String(id).startsWith('mix.')) return 'G';
     return null;
   }
 
@@ -459,6 +464,7 @@
     if (/\bsource\b|import|\.svg|\.dxf|no file|text/.test(text)) return 'A';
     if (/\bscan\b|blank/.test(text)) return 'D';
     if (/look|profile|raster|screen|tube|exposure|bloom|halo|persist/.test(text)) return 'E';
+    if (/\bmix\b|music bed|rack: mix/.test(text)) return 'G';
     return 'B';
   }
 
@@ -550,7 +556,20 @@
       samples: sampleBudget(),
       fs: 96000,
       bpm: 120,
+      mix: rackMixBlock(),
     };
+  }
+
+  // The `RackRequest.mix` block (`docs/rack-mixer.md` §7): channel B source, path or
+  // device when one is set, and the monitor mute. Absent = none with mute false, so
+  // an off mixer serialises as `{ source: "none", mute: false }`.
+  function rackMixBlock() {
+    const mix = state.mix || {};
+    const source = mix.source === 'file' || mix.source === 'stream' ? mix.source : 'none';
+    const block = { source, mute: Boolean(mix.mute) };
+    if (source === 'file' && mix.path) block.path = mix.path;
+    if (source === 'stream' && mix.device) block.device = mix.device;
+    return block;
   }
 
   let rackGraphPending = null;
@@ -628,6 +647,7 @@
       samples: base.samples,
       fs: 96000,
       bpm: 120,
+      mix: base.mix,
     };
   }
 
@@ -690,8 +710,8 @@
       previewRes,
       simRes,
       values: { ...state.paramValues },
-      hasB: false,
-      mute: false,
+      hasB: state.mix.source === 'file' || state.mix.source === 'stream',
+      mute: Boolean(state.mix.mute),
     };
     if (surface === 'rack') {
       const custom = Boolean(state.customGraph);
@@ -728,6 +748,8 @@
         req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
         req.bpm = 120;
       }
+      const mixFields = mixPreviewFields();
+      if (mixFields) Object.assign(req, mixFields);
       snap.rack = req;
     } else {
       snap.path = wbp().doc ? wbp().doc.path : '';
@@ -2050,7 +2072,7 @@
     const text = String(msg);
     state.lastError = text;
     if (rackSurfaceVisible()) {
-      const panel = (idOrPanel && /^[A-F]$/.test(String(idOrPanel)))
+      const panel = (idOrPanel && /^[A-G]$/.test(String(idOrPanel)))
         ? String(idOrPanel)
         : panelForError(idOrPanel, text);
       if (state.rackUiError && state.rackUiError.panel !== panel) {
@@ -2207,7 +2229,10 @@
   function markRackChange(opts = {}) {
     if (!state.booted) return; // the registry seed runs before the first graph
     state.rackDirty = true;
-    if (state.customGraph) {
+    // The mixer ids never touch the graph: a gain/fader/law edit must not discard a
+    // loaded custom graph the way a source/shape edit does.
+    const mixOnly = typeof opts.id === 'string' && opts.id.startsWith('mix.');
+    if (state.customGraph && !mixOnly) {
       state.customGraph = null;
       state.rackError = null;
       setProjectMode();
@@ -2643,6 +2668,10 @@
     'look.bloom': 'Bloom',
     'look.halo': 'Halation',
     'look.persistence': 'Persistence',
+    'mix.gain_a': 'A gain',
+    'mix.gain_b': 'B gain',
+    'mix.xfade': 'Crossfade',
+    'mix.law': 'Law',
   };
 
   // Switch scale / LCD labels: registry values stay underscore-free in the window
@@ -2892,6 +2921,8 @@
     const loop = Math.max(1, Math.round(loopSpec ? val('motion.loop') : (state.motion.loop || 1)));
     setText('#rackFactLoop', `${(loop * samples / 96000).toFixed(3)} s · ${loop} fr`);
     setText('#rackAudioLine', `audio: preview only · ${Math.round(Number(state.preview.playFps) || 10)} fps`);
+    updateMixReadout();
+    syncRenderMixerLine();
     updateRackContext();
     refreshRackStatus();
   }
@@ -2944,6 +2975,132 @@
 
   function updateRackStatusEmpty() {
     if (rackUi.status) rackUi.status.setMessage('READY · NO SOURCE');
+  }
+
+  // ── G Mixer: source state, law coefficients, gating ──
+  // The four registry values live in `paramValues`; `state.mix` holds the document
+  // fields (source, path, device, mute). The crossfade read-out is the selected
+  // law's (a, b) pair at the fader position — the law made visible.
+  function mixLawName() {
+    const spec = paramSpecs.get('mix.law');
+    if (!spec || !spec.discrete || !spec.discrete.length) return 'smooth';
+    const idx = discreteIndex(spec, state.paramValues['mix.law']);
+    const name = String(spec.discrete[idx] || 'smooth');
+    return name === 'linear' || name === 'equal_power' ? name : 'smooth';
+  }
+
+  function mixFaderPair(law, x) {
+    let t = Number(x);
+    if (!Number.isFinite(t)) t = 0;
+    t = Math.max(0, Math.min(1, t));
+    if (law === 'linear') return { a: 1 - t, b: t };
+    if (law === 'equal_power') {
+      return { a: Math.cos((t * Math.PI) / 2), b: Math.sin((t * Math.PI) / 2) };
+    }
+    const s = t * t * (3 - 2 * t);
+    return { a: 1 - s, b: s };
+  }
+
+  // dB → linear gain with the −60 dB off detent (`docs/rack-mixer.md` §1).
+  function mixDbToGain(db) {
+    const v = Number(db);
+    if (!Number.isFinite(v) || v <= -60) return 0;
+    return Math.pow(10, v / 20);
+  }
+
+  // The `RenderRequest` mixer fields for the Rack preview/render snapshot: channel A's
+  // gain pair (`mixShape`), channel B's (`mixMusic`) and the bed path (`music`). `null`
+  // means generator-only (a stream source is not mixed in v1). `mixFrame` stays unset so
+  // the engine reads the bed at the request's own frame and a playing loop advances in
+  // step; mute sends zero pairs and no bed, which the tube draws as the flat trace.
+  function mixPreviewFields() {
+    const mix = state.mix || { source: 'none', path: '', device: '', mute: false };
+    if (mix.source === 'stream' && !mix.mute) return null;
+    const pair = mixFaderPair(mixLawName(), paramNumber('mix.xfade', 0));
+    const gA = mixDbToGain(paramNumber('mix.gain_a', 0));
+    const gB = mixDbToGain(paramNumber('mix.gain_b', 0));
+    const hasBed = !mix.mute && mix.source === 'file' && Boolean(mix.path);
+    const fields = {
+      mixShape: mix.mute ? [0, 0] : [gA * pair.a, gA * pair.a],
+      mixMusic: mix.mute || !hasBed ? [0, 0] : [gB * pair.b, gB * pair.b],
+    };
+    if (hasBed) fields.music = mix.path;
+    return fields;
+  }
+
+  function updateMixReadout() {
+    const el = $('#rackMixXfadeRead');
+    if (!el) return;
+    const pair = mixFaderPair(mixLawName(), paramNumber('mix.xfade', 0));
+    const text = `A ${pair.a.toFixed(3)} · B ${pair.b.toFixed(3)}`;
+    if (el.textContent !== text) el.textContent = text;
+  }
+
+  function syncMixUi() {
+    const mix = state.mix || { source: 'none', path: '', device: '', mute: false };
+    if (rackUi.mixSource) rackUi.mixSource.setValue(mix.source === 'file' ? 'FILE' : 'OFF');
+    const fileRow = $('#rackMixFileRow');
+    if (fileRow) fileRow.hidden = mix.source !== 'file';
+    const pathEl = $('#rackMixFile');
+    if (pathEl) {
+      const base = mix.path ? String(mix.path).split(/[\\/]/).pop() : 'no file';
+      const shown = truncateText(base, 22);
+      if (pathEl.textContent !== shown) pathEl.textContent = shown;
+      pathEl.title = mix.path || '';
+    }
+    const off = mix.source === 'none';
+    for (const id of ['mix.gain_b', 'mix.xfade', 'mix.law']) {
+      const pc = plateControls.get(id);
+      if (!pc) continue;
+      const title = off ? 'no channel B source' : '';
+      if (typeof pc.handle.setDisabled === 'function') pc.handle.setDisabled(off);
+      pc.handle.el.title = title;
+      if (pc.handle.knobEl) pc.handle.knobEl.title = title;
+    }
+    if (rackUi.status && typeof rackUi.status.setMuted === 'function') {
+      rackUi.status.setMuted(Boolean(mix.mute));
+    }
+    updateMixReadout();
+    syncRenderMixerLine();
+  }
+
+  function afterMixChanged() {
+    if (!state.booted) return;
+    updateFlowStep('mixer');
+    scheduleRender(0);
+  }
+
+  function setMixSource(source) {
+    const next = source === 'file' ? 'file' : 'none';
+    if (state.mix.source === next) {
+      syncMixUi();
+      return;
+    }
+    state.mix.source = next;
+    syncMixUi();
+    afterMixChanged();
+  }
+
+  async function pickMixFile() {
+    try {
+      const path = await invoke('pick_file', { kind: 'music' });
+      if (!path) return;
+      state.mix.path = path;
+      state.mix.source = 'file';
+      syncMixUi();
+      afterMixChanged();
+      logUi(`mix bed ${String(path).split(/[\\/]/).pop()}`);
+    } catch (err) {
+      showError(errText(err), 'G');
+    }
+  }
+
+  function clearMixFile() {
+    state.mix.path = '';
+    state.mix.source = 'none';
+    syncMixUi();
+    afterMixChanged();
+    logUi('mix B off');
   }
 
   function setSourceMode(mode) {
@@ -3106,6 +3263,15 @@
       ];
       for (const [id, label] of items) makePlateKnob(id, { container: lookGrid, size: 46, label });
     }
+
+    const mixGrid = fill('#rackMixGrid');
+    if (mixGrid) {
+      makePlateKnob('mix.gain_a', { container: mixGrid, size: 40, label: 'A gain' });
+      makePlateKnob('mix.gain_b', { container: mixGrid, size: 40, label: 'B gain' });
+      makePlateKnob('mix.xfade', { container: mixGrid, size: 40, label: 'Crossfade' });
+      makePlateSwitch('mix.law', { container: mixGrid, size: 40, label: 'Law', scale: false });
+    }
+    syncMixUi();
     syncMotionRows();
   }
 
@@ -3184,6 +3350,21 @@
       sr.el.id = 'rackSourceRockerUi';
       $('#rackSourceRocker').appendChild(sr.el);
       rackUi.sourceRocker = sr;
+    }
+
+    // Channel B source rocker in the G Mixer panel (OFF | FILE; STREAM arrives with
+    // the audio-input backend).
+    if ($('#rackMixSource')) {
+      const mr = P.rocker({
+        id: 'mix.source',
+        label: 'Channel B source',
+        options: ['OFF', 'FILE'],
+        value: state.mix.source === 'file' ? 'FILE' : 'OFF',
+        onChange: (v) => setMixSource(v === 'FILE' ? 'file' : 'none'),
+      });
+      mr.el.id = 'rackMixSourceRocker';
+      $('#rackMixSource').appendChild(mr.el);
+      rackUi.mixSource = mr;
     }
 
     // CRT: 512² glass with the preview canvas as its content child.
@@ -3583,6 +3764,7 @@
     seedRenderState(state.paramValues);
     syncMotionRows();
     syncSourceUi();
+    syncMixUi();
     updateRackEmptyState();
     updateRackLcdFrame();
     refreshRackStatus();
@@ -3857,7 +4039,6 @@
     output: 'av',     // 'av' (WAV + MP4) | 'audio' (WAV only)
     res: 1024,
     fps: 60,
-    music: '',        // Show-only music bed path ('' = none)
     loops: 1,         // Rack-only repeat count for `motion.loop`
     dest: '',         // picked WAV path; the MP4 path swaps its extension
     ffmpeg: true,     // last `render_capabilities.ffmpeg`
@@ -3866,6 +4047,40 @@
     timer: null,      // render_status poll timeout
     last: null,       // last render_status reply applied
   };
+
+  // One gain in dB for the read-only MIXER line: one decimal, typographic minus.
+  function formatMixDb(value) {
+    const v = Number(value);
+    if (!Number.isFinite(v)) return '0.0';
+    const abs = Math.abs(v).toFixed(1);
+    return v < 0 ? `\u2212${abs}` : abs;
+  }
+
+  function renderMixerLineText() {
+    const src = renderUi.source === 'project' && renderProjectPath() ? 'project' : 'rack';
+    if (src === 'project') return 'mix: per oscillation (document)';
+    const mix = state.mix || { source: 'none', path: '', device: '', mute: false };
+    let line;
+    if (mix.source === 'file' && mix.path) {
+      const bed = String(mix.path).split(/[\\/]/).pop();
+      line = `B: ${bed} (file) · law ${mixLawName()} · A ${formatMixDb(paramNumber('mix.gain_a', 0))} dB`
+        + ` · B ${formatMixDb(paramNumber('mix.gain_b', 0))} dB · xfade ${paramNumber('mix.xfade', 0).toFixed(2)}`;
+    } else if (mix.source === 'stream') {
+      line = `B: ${mix.device || 'default input'} (stream) · law ${mixLawName()} · A ${formatMixDb(paramNumber('mix.gain_a', 0))} dB`
+        + ` · B ${formatMixDb(paramNumber('mix.gain_b', 0))} dB · xfade ${paramNumber('mix.xfade', 0).toFixed(2)}`;
+    } else {
+      line = 'B: off';
+    }
+    if (mix.mute) line += ' · mute on \u2014 output silent';
+    return line;
+  }
+
+  function syncRenderMixerLine() {
+    const el = $('#renderMixerLine');
+    if (!el) return;
+    const text = renderMixerLineText();
+    if (el.textContent !== text) el.textContent = text;
+  }
 
   function renderOpen() {
     const dlg = $('#renderDialog');
@@ -4032,20 +4247,9 @@
       fpsSel.disabled = renderUi.running;
     }
 
-    const showBlock = $('#renderShowBlock');
-    if (showBlock) showBlock.hidden = src !== 'project';
     const rackBlock = $('#renderRackBlock');
     if (rackBlock) rackBlock.hidden = src !== 'rack';
-
-    const musicIn = $('#renderMusic');
-    if (musicIn) {
-      musicIn.value = renderUi.music || '';
-      musicIn.title = renderUi.music || '';
-    }
-    for (const id of ['#renderMusicPick', '#renderMusicClear']) {
-      const el = $(id);
-      if (el) el.disabled = renderUi.running;
-    }
+    syncRenderMixerLine();
 
     const loopsIn = $('#renderLoops');
     if (loopsIn) {
@@ -4230,13 +4434,8 @@
     const fps = Number(renderUi.fps) || 60;
     const look = renderLook();
     if (renderUi.source === 'project') {
-      // Shape/music gains ride the Show's own advanced fields; a music bed is optional.
-      let mixShape = null;
-      let mixMusic = null;
-      if (renderUi.music) {
-        try { mixShape = wbGainPair($('#wbMixShape').value); } catch { mixShape = null; }
-        try { mixMusic = wbGainPair($('#wbMixMusic').value); } catch { mixMusic = null; }
-      }
+      // The document's per-oscillation mixer applies in the engine; the dialog sends no
+      // music-bed fields of its own (the bed lives in the oscillation's `mix` block).
       return {
         kind: 'project',
         path: renderProjectPath(),
@@ -4247,9 +4446,6 @@
         res,
         fps,
         look,
-        music: renderUi.music || null,
-        mixShape,
-        mixMusic,
       };
     }
     return {
@@ -4345,19 +4541,6 @@
     if (renderOpen() && !renderUi.running) syncRenderDialog();
   }
 
-  async function pickRenderMusic() {
-    try {
-      // No audio filter in `pick_file` (graph / project / source); an unknown kind
-      // opens the unfiltered file dialog, which is what a music WAV wants.
-      const path = await invoke('pick_file', { kind: 'music' });
-      if (!path) return;
-      renderUi.music = path;
-      syncRenderDialog();
-    } catch (err) {
-      setRenderResult(errText(err), 'warn');
-    }
-  }
-
   async function pickRenderDest() {
     try {
       const path = await invoke('pick_save_path', { defaultName: 'owb-render', extension: 'wav' });
@@ -4409,11 +4592,6 @@
       e.target.value = String(renderUi.loops);
       syncRenderLoopReadout();
     });
-    $('#renderMusicPick').addEventListener('click', pickRenderMusic);
-    $('#renderMusicClear').addEventListener('click', () => {
-      renderUi.music = '';
-      syncRenderDialog();
-    });
     $('#renderDestPick').addEventListener('click', pickRenderDest);
     $('#renderGo').addEventListener('click', startRender);
     $('#renderCancel').addEventListener('click', cancelRender);
@@ -4436,6 +4614,7 @@
       state.paramValues = { ...values };
       applyParamValues(state.paramValues);
       seedRenderState(state.paramValues);
+      syncMixUi();
       clearExactTimer();
       editState.fastSeekWanted = false;
       editState.fastSeekShown = false;
@@ -4590,6 +4769,10 @@
     }
 
     $('#btnPickSource').addEventListener('click', pickSource);
+    const mixPick = $('#rackMixPick');
+    if (mixPick) mixPick.addEventListener('click', pickMixFile);
+    const mixClear = $('#rackMixClear');
+    if (mixClear) mixClear.addEventListener('click', clearMixFile);
     const fileDrop = $('#fileDrop');
     if (fileDrop) {
       const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
@@ -4933,15 +5116,225 @@
     }
   }
 
-  async function openProject() {
+  // ── `.osc` documents: build from live Rack state, restore into it ──
+  function pathDir(path) {
+    const s = String(path || '');
+    const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return i >= 0 ? s.slice(0, i) : '';
+  }
+
+  // A bed inside the `.osc` file's directory is stored document-relative
+  // (`docs/rack-mixer.md` §6); anything else stays absolute. The app's state always
+  // holds the resolved path so the preview and the play thread can open it.
+  function oscRelativeBed(bedPath, docPath) {
+    const bed = String(bedPath || '');
+    const dir = pathDir(docPath);
+    if (!bed || !dir) return bed;
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+    const norm = (s) => s.replace(/[\\/]+/g, sep);
+    const b = norm(bed);
+    const d = norm(dir).replace(/[\\/]+$/, '');
+    if (b.startsWith(d + sep)) return b.slice(d.length + 1);
+    return bed;
+  }
+
+  function oscResolveBed(bedPath, docPath) {
+    const bed = String(bedPath || '');
+    if (!bed || /^([A-Za-z]:[\\/]|[\\/])/.test(bed)) return bed;
+    const dir = pathDir(docPath);
+    if (!dir) return bed;
+    const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
+    return dir.replace(/[\\/]+$/, '') + sep + bed.replace(/[\\/]+/g, sep);
+  }
+
+  function oscStem(path) {
+    const base = String(path || '').split(/[\\/]/).pop() || '';
+    const i = base.lastIndexOf('.');
+    return (i > 0 ? base.slice(0, i) : base) || 'rack';
+  }
+
+  function oscPresetName() {
+    const spec = paramSpecs.get('motion.preset');
+    if (!spec || !spec.discrete || !spec.discrete.length) return 'off';
+    return String(spec.discrete[discreteIndex(spec, state.paramValues['motion.preset'])] || 'off');
+  }
+
+  // The oscillation motion model knows four modes; the 14 Rack presets collapse onto
+  // them (spin_* → spin, off → off, pulse → pulse, the rest sway).
+  function oscMotionMode(preset) {
+    if (preset === 'off') return 'off';
+    if (preset === 'pulse') return 'pulse';
+    if (preset.startsWith('spin')) return 'spin';
+    return 'sway';
+  }
+
+  function oscSaveDefaultName() {
+    const base = state.projectName && state.projectName !== 'untitled.owbproj'
+      ? state.projectName
+      : 'untitled';
+    return renderSwapExt(base, 'osc');
+  }
+
+  async function buildOscillation(path) {
+    let graph;
+    if (state.customGraph) {
+      graph = JSON.parse(JSON.stringify(state.customGraph));
+    } else {
+      const req = { ...rackGraphRequest(), frame: 0 };
+      graph = JSON.parse(await invoke('rack_graph', { req }));
+    }
+    return {
+      name: oscStem(path),
+      profile: renderProfileName(),
+      graph,
+      motion: {
+        mode: oscMotionMode(oscPresetName()),
+        period_beats: paramNumber('motion.period_beats', 2),
+        amp: paramNumber('motion.amp', 0.1),
+        phase: paramNumber('motion.phase', 0),
+      },
+      look: {
+        exposure: paramNumber('look.exposure', 3.6),
+        bloom: paramNumber('look.bloom', 0.35),
+        halo: paramNumber('look.halo', 0.06),
+        slow_frac: paramNumber('look.persistence', 0.04),
+        slow_tau_ms: 50,
+      },
+      mix: {
+        source: state.mix.source,
+        path: state.mix.path ? oscRelativeBed(state.mix.path, path) : null,
+        device: state.mix.device || null,
+        law: mixLawName(),
+        gain_a: paramNumber('mix.gain_a', 0),
+        gain_b: paramNumber('mix.gain_b', 0),
+        xfade: paramNumber('mix.xfade', 0),
+        mute: Boolean(state.mix.mute),
+      },
+    };
+  }
+
+  // A registry write while restoring a document: `set_param` through the backend store
+  // and the UI without marking a Rack edit (the opened graph owns the render).
+  async function setParamSilent(id, value) {
+    const spec = paramSpecs.get(id);
+    const v = Number(value);
+    if (!spec || !Number.isFinite(v)) return;
     try {
-      // Top-bar Open is the Rack graph dialog (`graph` = json/owbproj); a picked `.owb`
-      // still routes to the Show loader instead of being parsed as graph JSON (C10/R3).
+      const clamped = await invoke('set_param', { id, value: v });
+      state.paramValues[id] = clamped;
+      setParamUiValue(spec, clamped);
+      applyParamToRenderState(id, clamped);
+    } catch (err) {
+      console.warn(`set_param ${id}`, err);
+    }
+  }
+
+  async function applyOscParams(osc, mix) {
+    const profileSpec = paramSpecs.get('profile.kind');
+    if (profileSpec && profileSpec.discrete && osc.profile) {
+      const idx = profileSpec.discrete.indexOf(String(osc.profile));
+      if (idx >= 0) await setParamSilent('profile.kind', idx);
+    }
+    const look = osc.look || {};
+    for (const [id, v] of [
+      ['look.exposure', look.exposure],
+      ['look.bloom', look.bloom],
+      ['look.halo', look.halo],
+      ['look.persistence', look.slow_frac],
+    ]) {
+      if (v !== undefined && v !== null && Number.isFinite(Number(v))) await setParamSilent(id, Number(v));
+    }
+    const motion = osc.motion || {};
+    const presetSpec = paramSpecs.get('motion.preset');
+    if (presetSpec && presetSpec.discrete) {
+      const mode = String(motion.mode || 'off');
+      const want = mode === 'spin' ? 'spin_x' : mode;
+      const idx = presetSpec.discrete.indexOf(want);
+      if (idx >= 0) await setParamSilent('motion.preset', idx);
+    }
+    for (const [id, v] of [
+      ['motion.period_beats', motion.period_beats],
+      ['motion.amp', motion.amp],
+      ['motion.phase', motion.phase],
+    ]) {
+      if (v !== undefined && v !== null && Number.isFinite(Number(v))) await setParamSilent(id, Number(v));
+    }
+    if (mix) {
+      const lawSpec = paramSpecs.get('mix.law');
+      const law = String(mix.law || 'smooth');
+      if (lawSpec && lawSpec.discrete && lawSpec.discrete.indexOf(law) >= 0) {
+        await setParamSilent('mix.law', lawSpec.discrete.indexOf(law));
+      }
+      for (const [id, v] of [
+        ['mix.gain_a', mix.gain_a],
+        ['mix.gain_b', mix.gain_b],
+        ['mix.xfade', mix.xfade],
+      ]) {
+        if (v !== undefined && v !== null && Number.isFinite(Number(v))) await setParamSilent(id, Number(v));
+      }
+    }
+  }
+
+  async function openOsc(path) {
+    if (state.workbench && !confirmDiscard()) return;
+    if (state.playing) {
+      state.playing = false;
+      pushPlayingState('rack');
+    }
+    const res = await invoke('osc_open', { path });
+    const osc = (res && res.oscillation) || {};
+    const mix = (res && res.mix) || osc.mix || null;
+    const graph = (res && res.graph) || osc.graph;
+    if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
+      showError('Oscillation graph invalid: missing nodes/edges arrays');
+      return;
+    }
+    state.mix = {
+      source: mix && (mix.source === 'file' || mix.source === 'stream') ? mix.source : 'none',
+      path: mix && mix.path ? oscResolveBed(mix.path, path) : '',
+      device: (mix && mix.device) || '',
+      mute: Boolean(mix && mix.mute),
+    };
+    await applyOscParams(osc, mix);
+    state.customGraph = graph;
+    state.rackError = null;
+    state.projectPath = path;
+    state.projectName = path.split(/[\\/]/).pop() || 'project.osc';
+    state.frame = 0;
+    syncMixUi();
+    if (state.workbench) {
+      await setWorkbench(false);
+      await waitForRackIdle();
+      logUi(`Loaded ${state.projectName}`);
+      await refreshParamValuesFromBackend();
+      syncMixUi();
+      return;
+    }
+    setProjectMode();
+    updateTransport();
+    hideError();
+    logUi(`Loaded ${state.projectName}`);
+    await renderRackToStore();
+    await refreshParamValuesFromBackend();
+    syncMixUi();
+  }
+
+  async function openProject() {
+    let pickedExt = '';
+    try {
+      // Rack Open: `.osc` oscillation documents, bare graph JSON and `.owb` projects.
+      // The graph filter offers osc/json/owbproj; a picked `.owb` still routes to the
+      // Show loader instead of being parsed as graph JSON (C10/R3).
       const path = await invoke('pick_file', { kind: 'graph' });
       if (!path) return;
-      if (sourceExt(path) === 'owb') {
+      pickedExt = sourceExt(path);
+      if (pickedExt === 'owb') {
         const loaded = await wbLoad(path);
         if (loaded && !state.workbench) setWorkbench(true);
+        return;
+      }
+      if (pickedExt === 'osc') {
+        await openOsc(path);
         return;
       }
       if (state.workbench && !confirmDiscard()) return;
@@ -4980,22 +5373,34 @@
       await renderRackToStore();
       await refreshParamValuesFromBackend();
     } catch (err) {
-      showError((err && err.message) || String(err));
+      showError((err && err.message) || String(err), pickedExt === 'osc' ? 'G' : undefined);
     }
   }
 
   async function saveProject() {
     if (state.workbench) return wbSave();
+    let ext = '';
     try {
       const path = await invoke('pick_save_path', {
-        defaultName: state.projectName,
-        extension: 'json',
+        defaultName: oscSaveDefaultName(),
+        extension: 'osc',
       });
       if (!path) return;
-      if (sourceExt(path) === 'owb') {
+      ext = sourceExt(path);
+      if (ext === 'owb') {
         showError('Refusing to save graph JSON over an .owb — use Show → Save for a project');
         return;
       }
+      if (ext === 'osc') {
+        const oscillation = await buildOscillation(path);
+        await invoke('osc_save', { path, oscillation });
+        state.projectPath = path;
+        state.projectName = path.split(/[\\/]/).pop() || state.projectName;
+        setProjectMode();
+        logUi(`Saved ${state.projectName}`);
+        return;
+      }
+      // Any other extension (`.json`, `.owbproj`) still writes the bare graph JSON.
       await refreshRackGraph();
       const graph = graphString();
       await invoke('save_project', { path, graph });
@@ -5004,7 +5409,7 @@
       setProjectMode();
       logUi(`Saved ${state.projectName}`);
     } catch (err) {
-      showError((err && err.message) || String(err));
+      showError((err && err.message) || String(err), ext === 'osc' ? 'G' : undefined);
     }
   }
 

@@ -33,11 +33,11 @@
     <span class="context-label" id="contextLabel" title="Text source">text — &quot;OWB&quot;</span>
 
     <div class="topbar-actions">
-      <button class="btn ghost" id="btnOpen" title="Open an OWB project JSON">
+      <button class="btn ghost" id="btnOpen" title="Open — .owb on Show; .osc or graph JSON on Rack">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 4.2h4.2l1.3 1.5h7.5v6.8h-13z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M1.5 6.2h13" stroke="currentColor" stroke-width="1.1"/></svg>
         Open
       </button>
-      <button class="btn ghost" id="btnSave" title="Save the current graph as an OWB project">
+      <button class="btn ghost" id="btnSave" title="Save — .osc or graph JSON on Rack; .owb on Show">
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 2.5h8.6l2.4 2.4v8.6h-11z" fill="none" stroke="currentColor" stroke-width="1.1"/><path d="M5 2.5v3.4h5V2.5M5 13.5V9.2h6v4.3" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
         Save
       </button>
@@ -133,6 +133,31 @@
                 <div class="rk-subplate">
                   <span class="rk-sub-k">Phase</span>
                   <div id="rackMotionPhase"></div>
+                </div>
+              </section>
+
+              <section class="pl-panel rk-panel rk-panel--mix" id="rackPanelG" data-panel="G">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">G</span>Mixer</h2>
+                  <span class="rk-mix-sub">A = generator · B = file | input</span>
+                  <span class="pl-dom pl-dom--sig" data-chip>SIGNAL</span>
+                </header>
+                <div class="rk-mix-src-row">
+                  <span class="rk-mix-k">Source B</span>
+                  <div class="rk-mix-src" id="rackMixSource"></div>
+                </div>
+                <div class="rk-mix-file" id="rackMixFileRow" hidden>
+                  <span class="rk-mix-k">File</span>
+                  <div class="rk-mix-file-field">
+                    <span class="rk-mix-path" id="rackMixFile">no file</span>
+                    <button type="button" class="pl-key pl-key--sm" id="rackMixPick" title="Choose a stereo WAV bed">…</button>
+                    <button type="button" class="pl-key pl-key--sm" id="rackMixClear" title="Clear the bed">×</button>
+                  </div>
+                </div>
+                <div class="rk-mix-grid" id="rackMixGrid"></div>
+                <div class="rk-mix-read-row">
+                  <span class="rk-mix-readout" id="rackMixXfadeRead">A 1.000 · B 0.000</span>
+                  <span class="rk-mix-legend" id="rackMixLawLegend">Linear · Equal pwr · Smooth</span>
                 </div>
               </section>
             </div>
@@ -779,16 +804,9 @@
         </div>
         <p class="insp-note subtle">Stream rate = fps × samples per frame (96 kHz at 60 fps, 1600 samples).</p>
       </section>
-      <section class="settings-section" id="renderShowBlock" aria-labelledby="renderShowHeading">
-        <div class="section-head"><span id="renderShowHeading">MUSIC BED</span><span class="master-note">optional</span></div>
-        <div class="field-row">
-          <label class="mini-label" for="renderMusic">Music WAV</label>
-          <div class="row gap render-path-row">
-            <input type="text" class="inline-input render-path" id="renderMusic" readonly placeholder="none" />
-            <button type="button" class="btn ghost small" id="renderMusicPick">Choose…</button>
-            <button type="button" class="btn ghost small" id="renderMusicClear">Clear</button>
-          </div>
-        </div>
+      <section class="settings-section" id="renderMixerBlock" aria-labelledby="renderMixerHeading">
+        <div class="section-head"><span id="renderMixerHeading">MIXER</span><span class="master-note">read-only</span></div>
+        <p class="insp-note render-mixer-line" id="renderMixerLine">B: off</p>
       </section>
       <section class="settings-section" id="renderRackBlock" aria-labelledby="renderRackHeading">
         <div class="section-head"><span id="renderRackHeading">LOOP</span></div>
