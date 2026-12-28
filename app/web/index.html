@@ -11,9 +11,11 @@
   <link rel="manifest" href="site.webmanifest" />
   <meta name="theme-color" content="#050706" />
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="plate.css" />
+  <link rel="stylesheet" href="rack.css" />
 </head>
 <body>
-<div class="app" id="app">
+<div class="app rack-view" id="app">
   <!-- ───────────────────────────── top bar ───────────────────────────── -->
   <header class="topbar">
     <div class="brand">
@@ -52,112 +54,191 @@
     </div>
   </header>
 
-  <!-- ───────────────────────────── main grid ───────────────────────────── -->
-  <main class="workspace">
-    <!-- LEFT: RACK -->
-    <aside class="rack" aria-label="Signal rack">
-      <!-- SIGNAL master block: parameters that change the emitted XY audio -->
-      <section class="master" aria-labelledby="masterSignalName">
-        <div class="master-head">
-          <span class="master-name" id="masterSignalName">SIGNAL</span>
-          <span class="master-note">changes the audio</span>
-          <button type="button" class="btn ghost small" id="rackReset" title="Reset all parameters to their defaults">Reset</button>
-        </div>
+  <!-- ───────────────────────── Rack surface — instrument plate ───────────────────────── -->
+  <main class="pl-root rk-surface" id="rackSurface" aria-label="Rack — instrument plate">
+    <div class="pl-app rk-app">
+      <div class="pl-plate">
+        <i class="pl-screw pl-screw--tl"></i><i class="pl-screw pl-screw--tr"></i>
+        <i class="pl-screw pl-screw--bl"></i><i class="pl-screw pl-screw--br"></i>
 
-        <!-- SOURCE · scene state, not a registry parameter -->
-        <section class="rack-group">
-          <div class="group-head"><span class="group-name">Source</span></div>
-          <div class="segmented wide" id="sourceTabs" role="tablist" aria-label="Source type">
-            <button type="button" role="tab" aria-selected="true" class="active" data-src="text">Text</button>
-            <button type="button" role="tab" aria-selected="false" data-src="file">File</button>
+        <header class="pl-head rk-head">
+          <div class="pl-brand">
+            <span class="pl-badge"><img src="favicon-48x48.png" alt="OWB badge" /></span>
+            <span>
+              <span class="pl-wm">OWB</span>
+              <span class="pl-tag">Oscilloscope Workbench</span>
+            </span>
           </div>
-          <div id="textSource">
-            <label class="field-label" for="srcText">Text <span class="hint">single-stroke font</span></label>
-            <textarea id="srcText" rows="2" spellcheck="false" maxlength="80" placeholder="Type something">OWB</textarea>
-            <div class="row gap" id="heightRow" hidden>
-              <label class="mini-label" for="pHeight">Height</label>
-              <input type="range" id="pHeight" min="0.01" max="64" step="0.05" value="1" />
-              <output class="val" id="vHeight">1.00</output>
+          <span class="pl-model"><b>OWB 2400</b><i>XY scope · P31</i></span>
+          <div class="rk-lcd-slot" id="rackLcdSlot"></div>
+          <div class="pl-head-r rk-head-r" id="rackHeadR"></div>
+          <span class="pl-pwr"><i class="pl-led pl-led--red is-on"></i>PWR</span>
+        </header>
+
+        <div class="rk-body">
+          <div class="rk-grid">
+            <!-- LEFT COLUMN · A Source / B Shape / C Motion -->
+            <div class="rk-col rk-col--left">
+              <section class="pl-panel rk-panel" id="rackPanelA" data-panel="A">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">A</span>Source</h2>
+                  <span class="pl-dom pl-dom--sig" data-chip>SIGNAL</span>
+                </header>
+                <div class="rk-src-row">
+                  <div class="rk-source-rocker" id="rackSourceRocker"></div>
+                  <div class="rk-glyph-slot" id="rackGlyphSlot" role="button" tabindex="0" title="Edit the text source in the LCD">
+                    <span class="rk-slot-k">Glyph</span>
+                    <span class="rk-slot-v" id="rackGlyphValue">OWB</span>
+                  </div>
+                </div>
+                <div class="rk-file-source" id="rackFileSource" hidden>
+                  <div class="rk-file-drop" id="fileDrop" title="Drop an SVG, DXF, G-code, mesh, raster or CSV file">
+                    <span class="rk-file-kind" id="fileKindBadge">?</span>
+                    <span class="rk-file-path" id="filePath">No file selected</span>
+                    <button type="button" class="pl-key pl-key--sm" id="btnPickSource">Choose…</button>
+                  </div>
+                  <div class="rk-note rk-mt3">SVG · DXF · G-Code · STL/OBJ/GLB · PNG/JPG · CSV</div>
+                </div>
+                <div class="rk-note rk-mt3" id="rackSourceHeightNote">SOURCE.HEIGHT 1.00 — HIDDEN BY FIT NODE</div>
+                <div class="rk-height-row" id="rackHeightRow" hidden></div>
+                <div class="rk-note rk-empty-note" id="rackSourceEmptyNote" hidden>no source — pick Text or File</div>
+              </section>
+
+              <section class="pl-panel rk-panel" id="rackPanelB" data-panel="B">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">B</span>Shape</h2>
+                  <span class="pl-dom pl-dom--sig" data-chip>SIGNAL</span>
+                </header>
+                <div class="rk-grid3" id="rackShapeGrid"></div>
+                <details class="rk-3d" id="rack3d">
+                  <summary class="rk-strip" id="rack3dSummary">
+                    <span><span class="rk-arrow">▸</span> 3D Transform</span>
+                    <span id="rack3dVals">Rx 0° · Ry 0° · Rz 0°</span>
+                    <span id="rack3dCam">CAM ORTHO</span>
+                  </summary>
+                  <div class="rk-3d-body" id="rack3dBody"></div>
+                </details>
+              </section>
+
+              <section class="pl-panel rk-panel" id="rackPanelC" data-panel="C">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">C</span>Motion</h2>
+                  <span class="pl-dom pl-dom--sig" data-chip>SIGNAL</span>
+                </header>
+                <div class="rk-motion-row">
+                  <div id="rackMotionPreset"></div>
+                  <div class="rk-note rk-motion-note">14 PRESETS · CUSTOM<br /><span id="rackMotionNote">PERIOD IN BEATS · PHASE 0.00</span></div>
+                </div>
+                <div class="rk-grid3" id="rackMotionGrid"></div>
+                <div class="rk-subplate">
+                  <span class="rk-sub-k">Phase</span>
+                  <div id="rackMotionPhase"></div>
+                </div>
+              </section>
             </div>
-          </div>
-          <div id="fileSource" hidden>
-            <div class="file-drop" id="fileDrop">
-              <div class="file-icon" id="fileKindBadge">?</div>
-              <div class="file-meta">
-                <div class="file-path" id="filePath">No file selected</div>
-                <div class="file-hint">SVG · DXF · G-code · STL/OBJ/GLB · PNG/JPG · CSV</div>
+
+            <!-- CENTER COLUMN · 512² CRT, transport, flow strip -->
+            <div class="rk-col rk-col--center">
+              <div class="rk-crt-slot" id="rackCrtSlot"></div>
+
+              <div class="rk-transport">
+                <div class="rk-tp-row">
+                  <button type="button" class="pl-play rk-play" id="btnPlay" title="Play / pause (Space)" aria-label="Play / pause">
+                    <i class="pl-tri" id="iconPlay"></i>
+                    <i class="rk-pause" id="iconPause" hidden><b></b><b></b></i>
+                  </button>
+                  <button type="button" class="pl-key pl-key--sq rk-key-sq" id="rackPrev" title="Previous frame (←)" aria-label="Previous frame">
+                    <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M9 2 L4 7 L9 12" fill="none" stroke="currentColor" stroke-width="1.6" /></svg>
+                  </button>
+                  <button type="button" class="pl-key pl-key--sq rk-key-sq" id="rackNext" title="Next frame (→)" aria-label="Next frame">
+                    <svg viewBox="0 0 14 14" aria-hidden="true"><path d="M5 2 L10 7 L5 12" fill="none" stroke="currentColor" stroke-width="1.6" /></svg>
+                  </button>
+                  <div class="rk-scrub" id="rkScrub">
+                    <input type="range" id="timeline" min="0" max="119" step="1" value="0" aria-label="Frame index" />
+                    <span class="rk-scrub-fill" id="rkScrubFill"></span>
+                    <span class="rk-scrub-thumb" id="rkScrubThumb"></span>
+                  </div>
+                  <div class="rk-rd">
+                    <div class="rk-r1" id="frameReadout">FRAME 000 / 119</div>
+                    <div class="rk-r2" id="timeReadout">0.000 S · 60.00 HZ SCOPE · 1600 SMP @ 96 KHZ</div>
+                  </div>
+                </div>
+                <div class="rk-tp-row rk-tp-row--2">
+                  <div class="rk-bpm"><span class="rk-bpm-k">BPM</span><span class="rk-bpm-v">120.0</span></div>
+                  <div id="rackLoopKey"></div>
+                  <div id="rackMuteKey"></div>
+                  <span class="rk-audioline" id="rackAudioLine">audio: preview only · 10 fps</span>
+                </div>
               </div>
-              <button type="button" class="btn small" id="btnPickSource">Choose…</button>
-            </div>
-          </div>
-        </section>
 
-        <!-- SHAPE / MOTION / MORPH / SCAN rows are rendered from param_registry() -->
-        <div id="rackSignalGroups"></div>
-      </section>
-
-      <div class="rack-hairline" role="separator" aria-hidden="true"></div>
-
-      <!-- ▸ Advanced (closed): registry rows for the signal class only; the screen
-           class (look, look type, profile) lives in ⚙ Settings -->
-      <details class="disclosure" id="rackAdvanced">
-        <summary><span class="disclosure-arrow">▸</span><span>Advanced</span><span class="disclosure-hint">motion · scan · blanking</span></summary>
-        <div class="disclosure-body">
-          <section class="rack-group" aria-label="Advanced signal parameters">
-            <div class="group-head"><span class="group-name">Signal</span></div>
-            <div id="rackAdvancedSignal"></div>
-          </section>
-        </div>
-      </details>
-
-    </aside>
-
-    <!-- CENTER: STAGE -->
-    <section class="stage" aria-label="Scope">
-      <div class="viewport mode-scope" id="viewport">
-        <div class="pane pane-scope">
-          <div class="scope-bezel">
-            <div class="scope-screen" id="scopeScreen">
-              <div class="screen-empty">
-                <div class="boot-ring"></div>
-                <span>NO SIGNAL</span>
+              <div class="pl-flow rk-flow" id="rackFlow">
+                <span class="pl-fstep is-on" data-flow="source"><i class="pl-led is-on"></i>Source</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="fit"><i class="pl-led"></i>Fit</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="3d"><i class="pl-led"></i>3D</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="warp"><i class="pl-led"></i>Warp</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="hatch"><i class="pl-led"></i>Hatch</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="scan"><i class="pl-led"></i>Scan</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="mixer"><i class="pl-led"></i>Mixer</span><span class="pl-farrow">→</span>
+                <span class="pl-fstep" data-flow="out"><i class="pl-led"></i>Out</span>
               </div>
-              <img id="scopeImg" alt="Virtual oscilloscope trace" draggable="false" />
-              <canvas id="scopeCanvas" width="512" height="512" aria-hidden="true"></canvas>
-              <div class="screen-scanlines"></div>
-              <div class="screen-glare"></div>
-              <div class="osd osd-tl"><span class="osd-dot"></span><span id="osdChannel">CH1 · XY</span></div>
-              <div class="osd osd-tr"><span id="osdRes">512²</span><span class="osd-sep">/</span><span id="osdFrame">F000</span></div>
-              <div class="osd osd-bl"><span id="osdProfile">IDEAL-DC</span></div>
-              <div class="osd osd-br"><span id="osdLook">P31 · 520 nm</span></div>
-              <div class="scope-corner tl"></div><div class="scope-corner tr"></div>
-              <div class="scope-corner bl"></div><div class="scope-corner br"></div>
+            </div>
+
+            <!-- RIGHT COLUMN · D Scan / E Screen·Look / F Output -->
+            <div class="rk-col rk-col--right">
+              <section class="pl-panel rk-panel" id="rackPanelD" data-panel="D">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">D</span>Scan</h2>
+                  <span class="pl-dom pl-dom--sig" data-chip>SIGNAL</span>
+                </header>
+                <div class="rk-row rk-row--spread rk-scan-switches">
+                  <div id="rackScanOrder"></div>
+                  <div id="rackScanBudget"></div>
+                </div>
+                <div class="rk-row rk-row--spread rk-scan-knobs">
+                  <div id="rackScanSamples"></div>
+                  <div id="rackScanBlank"></div>
+                </div>
+                <div class="pl-note rk-scan-note">SAMPLES 0 = AUTO · SOLVE = TSP TOUR</div>
+              </section>
+
+              <section class="pl-panel pl-panel--scr rk-panel" id="rackPanelE" data-panel="E">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">E</span>Screen · Look</h2>
+                  <span class="pl-dom pl-dom--scr" data-chip>SCREEN</span>
+                </header>
+                <div class="pl-scrflag">Preview only · never in the audio</div>
+                <div class="rk-look-grid" id="rackLookGrid"></div>
+                <div class="pl-kv rk-kv">
+                  <div><span>Look</span><b id="rackFactLook">scope</b></div>
+                  <div><span>Profile</span><b id="rackFactProfile">ideal-dc</b></div>
+                  <div><span>Raster</span><b id="rackFactRaster">512²</b></div>
+                  <div><span>Preview fps</span><b id="rackFactFps">10</b></div>
+                  <div><span>Blanking</span><b id="rackFactBlanking">hard_jump</b></div>
+                </div>
+                <div class="rk-keyrow" id="rackLookDefaults"></div>
+              </section>
+
+              <section class="pl-panel rk-panel" id="rackPanelF" data-panel="F">
+                <header class="pl-ph">
+                  <h2><span class="pl-ix">F</span>Output</h2>
+                  <span class="pl-dom pl-dom--sig" data-chip>AUDIO</span>
+                </header>
+                <div class="pl-kv rk-kv">
+                  <div><span>XY out</span><b>L = X · R = Y</b></div>
+                  <div><span>Frame</span><b id="rackFactFrameClock">1600 smp @ 96 kHz</b></div>
+                  <div><span>Audio</span><b id="rackFactSignalCount">47 signal params</b></div>
+                  <div><span>Glass</span><b id="rackFactScreenCount">9 screen params</b></div>
+                  <div><span>Loop</span><b id="rackFactLoop">2.000 s · 120 fr</b></div>
+                  <div><span>Raster</span><b id="rackFactRasterSize">512 × 512</b></div>
+                </div>
+              </section>
             </div>
           </div>
-          <div class="scope-status">
-            <span class="scope-status-dot" aria-hidden="true"></span>
-            <span id="scopeStatus">512² · ideal-dc · frame 000 / 119 · — Hz scope</span>
-          </div>
+
+          <div id="rackStatusSlot"></div>
         </div>
       </div>
-
-      <div class="transport">
-        <div class="transport-buttons">
-          <button class="tbtn play" id="btnPlay" title="Play / pause (Space)">
-            <svg id="iconPlay" viewBox="0 0 20 20"><path d="M6 3.8 16 10 6 16.2z" fill="currentColor"/></svg>
-            <svg id="iconPause" viewBox="0 0 20 20" hidden><path d="M5.5 4h3v12h-3zM11.5 4h3v12h-3z" fill="currentColor"/></svg>
-          </button>
-        </div>
-        <div class="timeline-wrap">
-          <input type="range" id="timeline" min="0" max="119" step="1" value="0" aria-label="Frame index" />
-          <div class="timeline-meta">
-            <span id="frameReadout">FRAME 000 / 119</span>
-            <span id="timeReadout">0.000 s</span>
-          </div>
-        </div>
-      </div>
-    </section>
-
+    </div>
   </main>
 
   <!-- ─────────────────── project workbench (issue #30) — Show surface ─────────────────── -->
@@ -775,6 +856,7 @@
     </div>
   </div>
 </div>
+<script src="plate.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

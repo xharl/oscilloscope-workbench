@@ -64,6 +64,7 @@
     periodMs: 0,
     lastSendMs: 0,
     lastDrawMs: 0,
+    sentFastSeek: false,
   };
 
   // ───────────────────────────── state ─────────────────────────────
@@ -84,12 +85,15 @@
     rackKey: '',        // JSON key of the Rack graph request the graph was built for
     rackDirty: true,    // force the next `refreshRackGraph()` to rebuild
     rackError: null,    // last `rack_graph` failure message; cleared by a matching success
+    rackUiError: null,  // { msg, panel } currently shown as a red chip on a Rack panel head
     // Static Rack graph for the preview transport (motion preset off; the engine
     // applies the motion tracks per frame from the request's motion fields).
     previewGraph: '',
     previewGraphKey: '',
     previewGraphError: null,
     motion: { loop: 120 },
+    loop: true,          // Rack transport loop (L / LOOP key)
+    registryCounts: { signal: 0, screen: 0 },
     // Derived from the registry params (`look.kind`, `profile.kind`, `render.raster`,
     // `render.preview_fps`) by `syncStaticControl`; the backend store is the one source
     // of truth (C4/C5/J6/J7).
@@ -291,17 +295,218 @@
   const sceneControls = new Map();   // registry id -> { spec, el, out } (Show scene form)
 
   let renderTimer = null;
+  let renderMicrotask = false;
   let lastRenderAt = 0;
   let bootPromise = null;
-  // Issue #46: the next render is a live edit (a control/tube/graph change while paused),
-  // so the backend may start its replay from the phosphor's visible tail (`fastSeek`)
-  // instead of frame 0. Set by `markRackChange` and the stage selects, consumed by the
-  // next request — playback, stepping and export never set it.
-  let editSeek = false;
+  // Edit classes and the paused replay policy: signal edits use `fastSeek` while
+  // the control is moving or a CC arrives, then run one exact replay after 300 ms
+  // idle (and on Space-stop / before any PNG export). Look and tube edits never use
+  // the fast path; the engine recomposites look edits in place.
+  const editState = {
+    fastSeekWanted: false, // a moving signal edit wants fast-seek frames
+    exactPending: false,   // an exact (fastSeek = false) replay has been asked for
+    exactSentAt: 0,        // when that exact snapshot was handed to the preview thread
+    exactTimer: 0,         // 300 ms idle timer -> exact replay
+    fastSeekShown: false,  // a fast-seek frame is on screen and exact has not run
+    knobDrag: new Set(),   // registry ids whose knob pointer is down
+    knobMoved: new Set(),  // ids whose current pointer drag emitted at least one input
+  };
+  // Plate widgets (built by buildRackShell / buildRackControls).
+  const rackUi = {
+    lcd: null,
+    status: null,
+    crt: null,
+    rocker: null,
+    sourceRocker: null,
+    loopKey: null,
+    muteKey: null,
+    resetKey: null,
+    seekTag: null,
+    lcdIdle: true,
+    lcdIdleTimer: 0,
+    lastFlow: 'source',
+    lastNote: null,
+    noteTimer: 0,
+  };
+  const plateControls = new Map(); // registry id -> { spec, kind, handle }
+  const paramWriteQueue = new Map(); // registry id -> { spec, raw, opts } (one flush / rAF)
+  let paramFlushRaf = 0;
   // Rack Reset request in flight (#rackReset disabled while busy).
   let rackResetBusy = false;
   // Shell overlays: the Export menu, the `?` keyboard map and the `D` developer drawer.
   let drawerOpen = false;
+
+  // ───────────────────── edit classes + replay policy ─────────────────────
+  // The registry ids split into three edit classes (mirrors `EditClass` in
+  // `app/src-tauri/src/params.rs`): `L` screen/look, `T` tube/raster, `S` every
+  // signal id. Only a signal edit that is moving (knob drag / MIDI CC) carries
+  // `fastSeek`; look/tube edits recomposite exactly, and every moving edit settles
+  // on one exact replay after 300 ms idle, on Space-stop and before a PNG export.
+  function editClassOf(id) {
+    if (id === 'render.raster') return 'T';
+    if (id === 'scan.blanking' || id.startsWith('look.') || id.startsWith('render.') || id.startsWith('profile.')) return 'L';
+    const spec = paramSpecs.get(id);
+    if (spec && spec.class === 'screen') return 'L';
+    if (spec && spec.class === 'verb') return 'V';
+    return 'S';
+  }
+
+  function clearExactTimer() {
+    if (editState.exactTimer) {
+      clearTimeout(editState.exactTimer);
+      editState.exactTimer = 0;
+    }
+  }
+
+  function scheduleExactReplay(delay = 300) {
+    clearExactTimer();
+    editState.exactTimer = setTimeout(() => {
+      editState.exactTimer = 0;
+      editState.fastSeekWanted = false;
+      editState.exactPending = true;
+      editState.exactSentAt = 0;
+      if (state.booted && rackSurfaceVisible()) scheduleRender(0);
+    }, delay);
+  }
+
+  // Record a registry edit for the replay policy. `moving` is true while a knob is
+  // dragged (pointerdown -> pointerup) or when the edit arrived from a CC message.
+  function noteParamEdit(id, opts = {}) {
+    const cls = editClassOf(id);
+    const moving = Boolean(opts.moving);
+    if (cls === 'S') {
+      clearExactTimer();
+      if (moving) {
+        editState.fastSeekWanted = true;
+        editState.exactPending = false;
+        editState.exactSentAt = 0;
+        scheduleExactReplay(300);
+      } else {
+        editState.fastSeekWanted = false;
+        editState.exactPending = true;
+        editState.exactSentAt = 0;
+        updateRackSeekTag();
+      }
+    } else {
+      // Look/tube edits take the exact path (the engine refreshes L in place).
+      clearExactTimer();
+      editState.fastSeekWanted = false;
+      editState.exactPending = false;
+      editState.exactSentAt = 0;
+      updateRackSeekTag();
+    }
+    updateFlowForId(id);
+  }
+
+  // End of a knob interaction (pointerup / keyboard commit): if a moving edit is
+  // still settling, keep the 300 ms idle timer running toward the exact replay.
+  function noteParamCommit(id) {
+    editState.knobDrag.delete(id);
+    if (editState.fastSeekWanted) scheduleExactReplay(300);
+  }
+
+  // Frame stepping / scrubbing is never a fast-seek edit: one exact frame.
+  function noteTransportMove() {
+    clearExactTimer();
+    editState.fastSeekWanted = false;
+    editState.exactPending = true;
+    editState.exactSentAt = 0;
+    updateRackSeekTag();
+  }
+
+  function updateRackSeekTag() {
+    const tag = rackUi.seekTag;
+    if (!tag) return;
+    const show = Boolean(editState.fastSeekShown);
+    if (tag.hidden === !show) return;
+    tag.hidden = !show;
+  }
+
+  // The Rack frame on screen may have been fast-seeked: run one exact replay and
+  // wait for it before a PNG export (or any consumer that needs the exact frame).
+  async function ensureExactReplay() {
+    if (!state.booted) return;
+    clearExactTimer();
+    editState.fastSeekWanted = false;
+    editState.exactPending = true;
+    editState.exactSentAt = 0;
+    if (activeSurface() !== 'rack' || !sourceChosen()) return;
+    let guard = 0;
+    while (state.busy && guard++ < 200) await new Promise((resolve) => setTimeout(resolve, 5));
+    const startFrames = pv.framesRx;
+    await renderNow();
+    const deadline = performance.now() + 3000;
+    while (pv.framesRx === startFrames && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+
+  function panelForId(id) {
+    if (!id) return null;
+    if (String(id).startsWith('source.')) return 'A';
+    if (/^(fit|xform|warp|hatch|resample|select|cam)\./.test(id)) return 'B';
+    if (String(id).startsWith('motion.')) return 'C';
+    if (String(id).startsWith('scan.') && id !== 'scan.blanking') return 'D';
+    if (/^(look|render|profile)\./.test(id) || id === 'scan.blanking') return 'E';
+    if (String(id).startsWith('mix.')) return null; // the G Mixer panel is not present yet
+    return null;
+  }
+
+  function panelForError(id, msg) {
+    const byId = id ? panelForId(id) : null;
+    if (byId) return byId;
+    const text = String(msg || '').toLowerCase();
+    if (/\bsource\b|import|\.svg|\.dxf|no file|text/.test(text)) return 'A';
+    if (/\bscan\b|blank/.test(text)) return 'D';
+    if (/look|profile|raster|screen|tube|exposure|bloom|halo|persist/.test(text)) return 'E';
+    return 'B';
+  }
+
+  // Set or clear the red error chip on one rack panel head (no modal on Rack).
+  function setPanelError(panel, on) {
+    if (!panel) return;
+    const el = document.querySelector(`#rackSurface .rk-panel[data-panel="${panel}"]`);
+    if (!el) return;
+    el.classList.toggle('is-error', Boolean(on));
+    const chip = el.querySelector('[data-chip]');
+    if (!chip) return;
+    if (on) {
+      if (!chip.dataset.orig) chip.dataset.orig = chip.textContent;
+      chip.textContent = 'ERROR';
+    } else if (chip.dataset.orig) {
+      chip.textContent = chip.dataset.orig;
+    }
+  }
+
+  function updateFlowForId(id) {
+    const key = (() => {
+      if (!id) return null;
+      const s = String(id);
+      if (s.startsWith('source.')) return 'source';
+      if (s.startsWith('fit.') || s.startsWith('resample.')) return 'fit';
+      if (s.startsWith('xform.') || s.startsWith('cam.') || s.startsWith('select.') || s.startsWith('motion.')) return '3d';
+      if (s.startsWith('warp.')) return 'warp';
+      if (s.startsWith('hatch.')) return 'hatch';
+      if (s.startsWith('scan.')) return 'scan';
+      if (s.startsWith('mix.')) return 'mixer';
+      if (s.startsWith('look.') || s.startsWith('render.') || s.startsWith('profile.')) return 'out';
+      return null;
+    })();
+    updateFlowStep(key);
+  }
+
+  function updateFlowStep(key) {
+    if (!key || key === rackUi.lastFlow) return;
+    const flow = $('#rackFlow');
+    if (!flow) return;
+    for (const step of $$('.pl-fstep', flow)) {
+      const on = step.dataset.flow === key;
+      step.classList.toggle('is-on', on);
+      const led = step.querySelector('.pl-led');
+      if (led) led.classList.toggle('is-on', on);
+    }
+    rackUi.lastFlow = key;
+  }
 
   // ───────────────────────────── graph source ─────────────────────────────
   function sourceExt(path) {
@@ -314,7 +519,8 @@
   // would carry an empty path and every render/play would surface a backend
   // "no file extension" error before the user did anything wrong (issue #91).
   function sourceChosen() {
-    return state.sourceMode !== 'file' || Boolean(state.filePath);
+    if (state.sourceMode === 'file') return Boolean(state.filePath);
+    return Boolean(String(state.text || '').trim());
   }
 
   // The Rack graph is built by the backend from the registry store (`rack_graph`):
@@ -507,7 +713,7 @@
         debug: false,
         preview: true,
         previewResolution: previewRes,
-        fastSeek: !playing && editSeek,
+        fastSeek: !playing && editState.fastSeekWanted && !editState.exactPending,
       };
       if (state.tube) {
         req.exposure = numberOrUndefined(state.tube.exposure);
@@ -522,7 +728,6 @@
         req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
         req.bpm = 120;
       }
-      if (req.fastSeek) editSeek = false;
       snap.rack = req;
     } else {
       snap.path = wbp().doc ? wbp().doc.path : '';
@@ -535,10 +740,12 @@
     if (!state.booted) return;
     if (activeSurface() !== 'rack') return;
     if (!sourceChosen()) {
-      // Import file tab with no file picked: keep the last frame, no render, no error (#91).
+      // Text empty / File tab with no file picked: keep the tube dark, no render, no error.
       if (state.playing) stopPlay(false);
       stopPreview();
       setRunState('ready', 'READY');
+      updateRackEmptyState();
+      updateRackFacts();
       return;
     }
     if (state.busy) {
@@ -585,15 +792,37 @@
 
   function scheduleRender(delay = 45) {
     if (!state.booted) return;
-    if (renderTimer) clearTimeout(renderTimer);
-    renderTimer = setTimeout(() => {
+    if (delay > 0) {
+      if (renderTimer) clearTimeout(renderTimer);
+      renderTimer = setTimeout(() => {
+        renderTimer = null;
+        renderNow();
+      }, delay);
+      return;
+    }
+    // Zero delay: coalesce into a microtask so an edit is not pushed onto the next
+    // timer tick (drag latency); multiple edits in the same task share one render.
+    if (renderTimer) {
+      clearTimeout(renderTimer);
       renderTimer = null;
+    }
+    if (renderMicrotask) return;
+    renderMicrotask = true;
+    queueMicrotask(() => {
+      renderMicrotask = false;
       renderNow();
-    }, delay);
+    });
   }
 
   function startPlay() {
     if (state.playing) return;
+    if (!sourceChosen()) return;
+    clearExactTimer();
+    editState.fastSeekWanted = false;
+    editState.exactPending = false;
+    editState.exactSentAt = 0;
+    editState.fastSeekShown = false;
+    updateRackSeekTag();
     state.playing = true;
     state.perf.arrivals = [];
     state.perf.liveFps = 0;
@@ -608,10 +837,16 @@
     state.perf.arrivals = [];
     state.perf.liveFps = 0;
     flushPerfNotes();
+    // Space-stop always sends one exact replay (fastSeek = false): cancel a pending
+    // fast-seek edit and let this snapshot be the exact one.
+    clearExactTimer();
+    editState.fastSeekWanted = false;
+    editState.exactPending = true;
+    editState.exactSentAt = 0;
     updateTransport();
     // Running → paused: the pill says Rendering while playing, Ready once stopped. An
     // error banner owns the state instead when one is up (showError set it).
-    if ($('#errorBanner').hidden) setRunState('ready', 'READY');
+    if ($('#errorBanner').hidden && !state.rackUiError) setRunState('ready', 'READY');
     if (rerender) renderNow();
     else {
       // Tell the preview thread to stop ticking; the frame stays on screen.
@@ -627,14 +862,23 @@
     else startPlay();
   }
 
+  function toggleLoop() {
+    state.loop = !state.loop;
+    if (rackUi.loopKey) rackUi.loopKey.setOn(state.loop);
+    refreshRackStatus();
+    logUi(`loop ${state.loop ? 'on' : 'off'}`);
+  }
+
   function resetFrame() {
+    noteTransportMove();
     state.frame = 0;
     updateTransport();
     renderNow();
   }
 
   function stepFrame(delta) {
-    if (state.playing) state.playing = false;
+    if (state.playing) stopPlay(false);
+    noteTransportMove();
     state.frame = (state.frame + delta + state.motion.loop) % state.motion.loop;
     updateTransport();
     scheduleRender(15);
@@ -662,6 +906,8 @@
         updateProfileCard();
         updateJsonPreview(true);
         updateTransport();
+        updateRackEmptyState();
+        updateRackFacts();
         setRunState('ready', 'READY');
         setFootMsg(settingsOk ? 'Core ready · rendering first frame' : 'Core ready · settings unavailable');
         await renderNow();
@@ -903,7 +1149,7 @@
     pv.lastHeader = header;
     // Clearing a previous error is a DOM write: only do it when there is one, so
     // steady-state playback never dirties style (the read is free).
-    if (state.lastError !== null || !$('#errorBanner').hidden) {
+    if (state.lastError !== null || state.rackUiError || !$('#errorBanner').hidden) {
       state.lastError = null;
       hideError();
     }
@@ -986,11 +1232,15 @@
       const meta = headerToMeta(header);
       state.lastShown = meta;
       state.lastResp = meta;
+      // LOOP off: stop on the last frame (the thread wraps only while looping).
+      if (state.playing && !state.loop && state.frame >= Math.max(0, state.motion.loop - 1)) {
+        setTimeout(() => { if (state.playing) stopPlay(false); }, 0);
+      }
     }
   }
 
   // Paused / on-demand frame: refresh the readouts once. Live playback frames skip
-  // this entirely — the old markup is replaced by the plate surfaces later.
+  // this entirely — no DOM writes during playback (T6).
   function applyFrameHeaderToUi(header) {
     const r = (v, d = 1) => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—');
     state.perf.ipcMs = pv.lastSendMs;
@@ -1002,13 +1252,21 @@
       applyProjectHeaderToUi(header);
       return;
     }
+    // Fast-seek status: MOD · SEEK is shown while a fast-seek frame is on
+    // screen and the exact replay has not run yet.
+    if (header.playing === false) {
+      const now = performance.now();
+      if (editState.exactPending && editState.exactSentAt && now >= editState.exactSentAt) {
+        editState.exactPending = false;
+        editState.fastSeekShown = false;
+        updateRackSeekTag();
+      } else if (editState.fastSeekWanted && !editState.exactPending && pv.sentFastSeek) {
+        editState.fastSeekShown = true;
+        updateRackSeekTag();
+      }
+    }
     updatePerfUi();
     const meta = state.lastShown || headerToMeta(header);
-    setText('#osdRes', `${meta.resolution}²`);
-    setText('#osdFrame', `F${String(header.frame).padStart(3, '0')}`);
-    setText('#osdProfile', String(meta.profile || state.preview.profile).toUpperCase());
-    setText('#osdChannel', meta.look === 'oracle' ? 'CH1 · ORACLE' : 'CH1 · XY');
-    setText('#osdLook', meta.look === 'oracle' ? 'CALIBRATION RASTER' : 'P31 · 520 nm');
     setText('#mTotalMs', r(header.totalMs, 1));
     setText('#mEvalMs', `${r(header.evalMs, 2)} ms`);
     setText('#mCrtMs', `${r(header.crtMs, 1)} ms`);
@@ -1028,7 +1286,7 @@
     updateTransport(meta);
     updateStatusContext();
     setFootMsg(`Frame ${state.frame} rendered in ${r(header.totalMs, 1)} ms · ${header.frameN} samples @ ${r(header.scopeFps, 2)} Hz`);
-    if ($('#errorBanner').hidden) setRunState('ready', 'READY');
+    if ($('#errorBanner').hidden && !state.rackUiError) setRunState('ready', 'READY');
     if (debugTraceWanted()) refreshDebugTrace();
     else drawDebug();
   }
@@ -1169,16 +1427,14 @@
     pv.surface = null;
     pv.channel = null;
     pv.snapshot = null;
+    pv.sentFastSeek = false;
     resetPreviewFlush();
     if (wasActive) invoke('preview_stop').catch(() => {});
   }
 
   // Drop a queued snapshot flush (a surface switch or stop makes it stale).
   function resetPreviewFlush() {
-    if (pv.flushRaf) {
-      cancelAnimationFrame(pv.flushRaf);
-      pv.flushRaf = 0;
-    }
+    if (pv.flushRaf) pv.flushRaf = 0;
     pv.pendingSnapshot = null;
   }
 
@@ -1188,6 +1444,10 @@
     pv.surface = surface;
     pv.snapshot = snap;
     pv.channel = null;
+    pv.sentFastSeek = Boolean(surface === 'rack' && snap && snap.rack && snap.rack.fastSeek);
+    if (surface === 'rack' && snap && snap.rack && !snap.rack.fastSeek && editState.exactPending) {
+      editState.exactSentAt = performance.now();
+    }
     resetPreviewFlush();
     pv.lastRxAt = 0;
     pv.periods = [];
@@ -1206,18 +1466,26 @@
     }
   }
 
-  // Coalesce snapshot updates to one `preview_update` per animation frame; the
-  // thread samples the newest snapshot, so only the last one matters.
+  // Coalesce snapshot updates to one `preview_update` per task/microtask; the thread
+  // samples the newest snapshot, so only the last one matters. `set_param` writes are
+  // already coalesced to one rAF flush, so this is at most one update per edited frame;
+  // flushing in a microtask (instead of waiting for another vsync) keeps the drag
+  // budget under 40 ms.
   function queuePreviewUpdate(snap) {
     if (pv.snapshot && pv.snapshot.surface !== snap.surface) return;
     pv.pendingSnapshot = snap;
     if (pv.flushRaf) return;
-    pv.flushRaf = requestAnimationFrame(() => {
+    pv.flushRaf = 1;
+    queueMicrotask(() => {
       pv.flushRaf = 0;
       const next = pv.pendingSnapshot;
       pv.pendingSnapshot = null;
       if (!next || !pv.active || !pv.channel || next.surface !== pv.surface) return;
       pv.snapshot = next;
+      pv.sentFastSeek = Boolean(next.surface === 'rack' && next.rack && next.rack.fastSeek);
+      if (next.surface === 'rack' && next.rack && !next.rack.fastSeek && editState.exactPending) {
+        editState.exactSentAt = performance.now();
+      }
       invoke('preview_update', { req: next }).catch((err) => {
         handlePreviewError(pv.gen, (err && err.message) || String(err));
       });
@@ -1702,20 +1970,69 @@
   }
 
   // ───────────────────────────── status / errors ─────────────────────────────
+  function truncateText(text, max) {
+    const s = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+    if (s.length <= max) return s;
+    return `${s.slice(0, Math.max(0, max - 1))}…`;
+  }
+
   function setRunState(kind, label) {
+    state.runKind = kind;
+    state.runLabel = label;
     const pill = $('#statusPill');
-    pill.classList.toggle('busy', kind === 'busy');
-    pill.classList.toggle('error', kind === 'error');
-    pill.classList.toggle('live', kind === 'live');
+    if (pill) {
+      pill.classList.toggle('busy', kind === 'busy');
+      pill.classList.toggle('error', kind === 'error');
+      pill.classList.toggle('live', kind === 'live');
+    }
     setText('#statusText', label);
     const dot = $('#footDot');
-    dot.classList.toggle('busy', kind === 'busy');
-    dot.classList.toggle('error', kind === 'error');
-    dot.classList.toggle('live', kind === 'live');
+    if (dot) {
+      dot.classList.toggle('busy', kind === 'busy');
+      dot.classList.toggle('error', kind === 'error');
+      dot.classList.toggle('live', kind === 'live');
+    }
+    refreshRackStatus();
   }
 
   function setFootMsg(msg) {
     setText('#footMsg', msg);
+  }
+
+  // Rack status strip text: the error message wins, then a transient note, then
+  // the transport state. The 30 px plate footer is the only status surface on the
+  // Rack (no pill, no banner).
+  function refreshRackStatus() {
+    const st = rackUi.status;
+    if (!st) return;
+    let msg;
+    if (state.rackUiError) {
+      msg = `ERROR · ${truncateText(state.rackUiError.msg, 46)}`;
+    } else if (state.runKind === 'busy') {
+      msg = `RENDERING · ${state.motion.loop} FR`;
+    } else if (state.playing) {
+      msg = `PLAYING · ${state.motion.loop} FR · LOOP ${state.loop ? 'ON' : 'OFF'}`;
+    } else if (!sourceChosen()) {
+      msg = 'READY · NO SOURCE';
+    } else if (rackUi.lastNote) {
+      msg = `READY · ${truncateText(rackUi.lastNote, 46)}`;
+    } else {
+      msg = `READY · LOOP ${state.loop ? 'ON' : 'OFF'} · ${state.motion.loop} FR`;
+    }
+    st.setMessage(msg);
+  }
+
+  function setRackNote(text) {
+    const msg = String(text == null ? '' : text).trim();
+    if (!msg) return;
+    rackUi.lastNote = msg;
+    if (rackUi.noteTimer) clearTimeout(rackUi.noteTimer);
+    rackUi.noteTimer = setTimeout(() => {
+      rackUi.noteTimer = 0;
+      rackUi.lastNote = null;
+      refreshRackStatus();
+    }, 4000);
+    refreshRackStatus();
   }
 
   // The footer carries the error text while a banner is up; remember it so hiding the
@@ -1726,24 +2043,56 @@
     return `Frame ${state.frame} · ${state.preview.profile} · ${state.preview.look}`;
   }
 
-  function showError(msg) {
+  // Rack errors are a red chip on the affected panel head plus the status strip
+  // message — never a modal. The shared banner stays for SEQ/Stage until their own
+  // surfaces take over.
+  function showError(msg, idOrPanel) {
+    const text = String(msg);
+    state.lastError = text;
+    if (rackSurfaceVisible()) {
+      const panel = (idOrPanel && /^[A-F]$/.test(String(idOrPanel)))
+        ? String(idOrPanel)
+        : panelForError(idOrPanel, text);
+      if (state.rackUiError && state.rackUiError.panel !== panel) {
+        setPanelError(state.rackUiError.panel, false);
+      }
+      state.rackUiError = { msg: text, panel };
+      setPanelError(panel, true);
+      if ($('#errorBanner')) $('#errorBanner').hidden = true;
+      setRunState('error', 'ERROR');
+      return;
+    }
     $('#errorBanner').hidden = false;
-    $('#errorMsg').textContent = msg;
+    $('#errorMsg').textContent = text;
     setRunState('error', 'ERROR');
-    errorFoot = msg;
-    setFootMsg(msg);
+    errorFoot = text;
+    setFootMsg(text);
+    refreshRackStatus();
   }
 
   function hideError() {
-    $('#errorBanner').hidden = true;
-    if (errorFoot !== null && $('#footMsg').textContent === errorFoot) {
+    if ($('#errorBanner')) $('#errorBanner').hidden = true;
+    if (state.rackUiError) {
+      setPanelError(state.rackUiError.panel, false);
+      state.rackUiError = null;
+      // The error note on the strip (set by the failing logUi) must not outlive the
+      // red chip; the next frame/success restores the transport message.
+      if (rackUi.noteTimer) {
+        clearTimeout(rackUi.noteTimer);
+        rackUi.noteTimer = 0;
+      }
+      rackUi.lastNote = null;
+    }
+    if (errorFoot !== null && $('#footMsg') && $('#footMsg').textContent === errorFoot) {
       setFootMsg(editorStatusLine());
     }
     errorFoot = null;
+    refreshRackStatus();
   }
 
   function logUi(msg) {
     setFootMsg(msg);
+    setRackNote(msg);
   }
 
   // ───────────────────────────── shell chrome ─────────────────────────────
@@ -1759,22 +2108,43 @@
 
   function updateContextLabel() {
     const el = $('#contextLabel');
-    if (!el) return;
-    if (state.workbench) {
-      const doc = wbp().doc;
-      const dirty = Boolean(wbp().dirty);
-      const name = doc ? (doc.name || 'untitled.owb') : 'no project open';
-      const shown = dirty ? `${name} •` : name;
-      const title = doc
-        ? `${doc.path || name} · ${doc.cues.length} cues · ${doc.totalBeats} beats · ${doc.samplesPerFrame} samples/frame · ${doc.clock} clock`
-        : 'Open a .owb to list its cues, transitions and trigger map';
-      if (el.textContent !== shown) el.textContent = shown;
-      el.title = dirty ? 'unsaved changes' : title;
-    } else {
-      const label = sourceLabel();
-      if (el.textContent !== label) el.textContent = label;
-      el.title = state.sourceMode === 'file' ? (state.filePath || 'No file selected') : 'Text source';
+    if (el) {
+      if (state.workbench) {
+        const doc = wbp().doc;
+        const dirty = Boolean(wbp().dirty);
+        const name = doc ? (doc.name || 'untitled.owb') : 'no project open';
+        const shown = dirty ? `${name} •` : name;
+        const title = doc
+          ? `${doc.path || name} · ${doc.cues.length} cues · ${doc.totalBeats} beats · ${doc.samplesPerFrame} samples/frame · ${doc.clock} clock`
+          : 'Open a .owb to list its cues, transitions and trigger map';
+        if (el.textContent !== shown) el.textContent = shown;
+        el.title = dirty ? 'unsaved changes' : title;
+      } else {
+        const label = sourceLabel();
+        if (el.textContent !== label) el.textContent = label;
+        el.title = state.sourceMode === 'file' ? (state.filePath || 'No file selected') : 'Text source';
+      }
     }
+    updateRackContext();
+  }
+
+  // Rack status strip file/context cell: the source name (plus the project name when
+  // one is loaded), and the tempo/frame-clock facts.
+  function updateRackContext() {
+    const st = rackUi.status;
+    if (!st) return;
+    let file;
+    if (state.customGraph) {
+      file = state.projectPath ? `${state.projectName} · custom` : 'custom graph';
+    } else {
+      const src = sourceLabel();
+      file = (state.projectName && state.projectName !== 'untitled.owbproj')
+        ? `${state.projectName} · ${src}`
+        : src;
+    }
+    st.setFile(truncateText(file, 44));
+    const samples = sampleBudget();
+    st.setTempo(`120.0 BPM · 4/4 · ${samples} SMP/FRAME @ 96 KHZ`);
   }
 
   // Status bar: the one context value that matters (`512² · ideal-dc` in Rack,
@@ -1834,7 +2204,7 @@
   }
 
   // ───────────────────────────── controls wiring ─────────────────────────────
-  function markRackChange() {
+  function markRackChange(opts = {}) {
     if (!state.booted) return; // the registry seed runs before the first graph
     state.rackDirty = true;
     if (state.customGraph) {
@@ -1843,23 +2213,26 @@
       setProjectMode();
     }
     updateJsonPreview();
-    // A rack/graph edit is the paused round-trip issue #46 measures: the backend has to
-    // replay the phosphor history, so let it start from the visible tail.
-    editSeek = true;
-    scheduleRender(40);
+    const id = opts.id || 'source.text';
+    if (!opts.policyOnly) noteParamEdit(id, { moving: Boolean(opts.moving) });
+    scheduleRender(opts.delay != null ? opts.delay : 0);
   }
 
   function setProjectMode() {
     const custom = Boolean(state.customGraph);
     // The RACK/CUSTOM chip is gone from the top bar; the mode still shows in the
     // developer drawer's PROJECT FILE section.
-    $('#projectModeTag').textContent = custom ? 'CUSTOM' : 'RACK';
-    $('#projectNameSide').textContent = state.projectName;
-    $('#factPath').textContent = state.projectPath || 'not saved';
+    const tag = $('#projectModeTag');
+    if (tag) tag.textContent = custom ? 'CUSTOM' : 'RACK';
+    const side = $('#projectNameSide');
+    if (side) side.textContent = state.projectName;
+    const fact = $('#factPath');
+    if (fact) fact.textContent = state.projectPath || 'not saved';
     updateJsonPreview(true);
     syncHeightControl();
     updateContextLabel();
     updateStatusContext();
+    updateRackFacts();
   }
 
   async function updateJsonPreview(force = false) {
@@ -1880,31 +2253,37 @@
 
   // Source Height is normalised away by a Fit node — Fit rescales the geometry into its
   // margin box whatever Height is, so the rendered frame does not change (#100). The
-  // Height row is hidden while Fit is in the graph instead of showing a dead slider.
+  // Height knob is hidden while Fit is in the graph and the printed note is shown.
   async function syncHeightControl() {
-    const row = $('#heightRow');
-    if (!row) return;
     await refreshRackGraph();
     const g = state.customGraph || state.rackGraphObj;
     const hasFit = Boolean(g && Array.isArray(g.nodes) && g.nodes.some((n) => n.kind === 'fit'));
-    row.hidden = hasFit;
+    const row = $('#rackHeightRow');
+    if (row) row.hidden = hasFit;
+    const note = $('#rackSourceHeightNote');
+    if (note) note.hidden = !hasFit;
+    updateRackFacts();
   }
 
-  // One scope status line under the bezel: resolution · profile · frame · rate.
-  // `resp` is passed when a frame just landed; the default is the last frame actually
-  // shown (`lastShown`, preview meta included) so playback shows the live raster/fps
-  // instead of the last paused reply (J9).
+  // Chin legends on the CRT bezel: look · frame on the left, raster · profile ·
+  // scope rate on the right. Written only on paused frames / transport moves.
+  function updateChin(resp = state.lastShown || state.lastResp || null) {
+    const res = resp && resp.resolution ? resp.resolution : state.preview.res;
+    const profile = String(state.preview.profile || 'ideal-dc').toUpperCase();
+    const fps = resp && Number.isFinite(Number(resp.scopeFps)) ? Number(resp.scopeFps) : (Number(state.preview.playFps) || 10);
+    const look = state.preview.look === 'oracle' ? 'ORACLE' : 'P31';
+    const total = Math.max(1, state.motion.loop || 1);
+    const left = `RACK · ${look} · FRAME ${String(state.frame).padStart(3, '0')} / ${total - 1}`;
+    const right = `${res}² · ${profile} · ${fps.toFixed(2)} HZ SCOPE`;
+    if (rackUi.crt) {
+      rackUi.crt.setChin(left, right);
+    }
+  }
+
+  // One scope status line: resolution · profile · frame · rate (kept as the chin
+  // legend on the plate).
   function updateScopeStatus(resp = state.lastShown || state.lastResp || null) {
-    const el = $('#scopeStatus');
-    if (!el) return;
-    const res = resp ? resp.resolution : state.preview.res;
-    const profile = state.preview.profile;
-    const total = state.motion.loop;
-    const fps = resp && Number.isFinite(resp.scopeFps) ? resp.scopeFps : null;
-    const frame = `frame ${String(state.frame).padStart(3, '0')} / ${total - 1}`;
-    const rate = fps !== null ? `${fps.toFixed(2)} Hz scope` : '— Hz scope';
-    const text = `${res}² · ${profile} · ${frame} · ${rate}`;
-    if (el.textContent !== text) el.textContent = text;
+    updateChin(resp);
   }
 
   // ─────────────────── registry-driven Rack ───────────────────
@@ -1984,17 +2363,15 @@
   }
 
   function setParamUiValue(spec, value) {
-    if (spec.id === 'source.height') {
-      // The text height slider lives in the static Source group, not in a registry row.
-      const el = $('#pHeight');
-      if (el) el.value = String(value);
-      const out = $('#vHeight');
-      if (out) out.textContent = Number(value).toFixed(2);
-    }
     syncStaticControl(spec, value);
     const controls = paramControls.get(spec.id);
-    if (!controls) return;
-    for (const { el, out } of controls) setControlValue(spec, el, out, value);
+    if (controls) for (const { el, out } of controls) setControlValue(spec, el, out, value);
+    const pc = plateControls.get(spec.id);
+    if (pc) {
+      if (pc.kind === 'knob') pc.handle.setValue(Number(value));
+      else if (pc.kind === 'switch') pc.handle.setIndex(discreteIndex(spec, value));
+    }
+    updateRackFacts();
   }
 
   function applyParamValues(values) {
@@ -2091,18 +2468,16 @@
         const row = el.closest('.param-row');
         if (row) row.title = off ? 'Motion preset is Off — pick a preset to use this' : '';
       }
+      const pc = plateControls.get(id);
+      if (pc && typeof pc.handle.setDisabled === 'function') {
+        pc.handle.setDisabled(off);
+        pc.handle.el.title = off ? 'Motion preset is Off — pick a preset to use this' : '';
+      }
     }
   }
 
   // Bounds and option lists for the static controls come from the registry specs.
   function configureStaticParamControls() {
-    const heightSpec = paramSpecs.get('source.height');
-    const heightEl = $('#pHeight');
-    if (heightSpec && heightEl) {
-      heightEl.min = String(heightSpec.min);
-      heightEl.max = String(heightSpec.max);
-      heightEl.step = String(heightSpec.step);
-    }
     const fpsSpec = paramSpecs.get('render.preview_fps');
     const fpsEl = $('#settingsPreviewFps');
     if (fpsSpec && fpsEl) {
@@ -2226,86 +2601,708 @@
     return row;
   }
 
-  function build3dDisclosure(byId) {
-    const details = document.createElement('details');
-    details.className = 'disclosure disclosure-sub';
-    details.id = 'rack3d';
-    const summary = document.createElement('summary');
-    const arrow = document.createElement('span');
-    arrow.className = 'disclosure-arrow';
-    arrow.textContent = '▸';
-    const name = document.createElement('span');
-    name.textContent = '3D transform';
-    const hint = document.createElement('span');
-    hint.className = 'disclosure-hint';
-    hint.textContent = 'Rx · Ry · Tz · Sz · shear · camera';
-    summary.append(arrow, name, hint);
-    details.appendChild(summary);
+  // ─────────────────── plate widgets ───────────────────
+  const RACK_PLATE_LABELS = {
+    'source.height': 'Height',
+    'fit.margin': 'Fit margin',
+    'xform.rz': 'Rotate',
+    'xform.rx': 'Rotate X',
+    'xform.ry': 'Rotate Y',
+    'xform.sx': 'Scale X',
+    'xform.sy': 'Scale Y',
+    'xform.sz': 'Scale Z',
+    'xform.tz': 'Trans Z',
+    'xform.tx': 'Offset X',
+    'xform.ty': 'Offset Y',
+    'xform.sh_xy': 'Shear XY',
+    'xform.sh_xz': 'Shear XZ',
+    'xform.sh_yz': 'Shear YZ',
+    'warp.amount': 'Warp',
+    'warp.kind': 'Kind',
+    'warp.axis': 'Axis',
+    'hatch.spacing': 'Hatch',
+    'hatch.angle_deg': 'Hatch angle',
+    'resample.max_step': 'Resample',
+    'motion.preset': 'Preset',
+    'motion.amp': 'Amount',
+    'motion.period_beats': 'Period',
+    'motion.loop': 'Loop',
+    'motion.phase': 'Phase',
+    'select.group': 'Group',
+    'scan.order': 'Order',
+    'scan.budget': 'Budget',
+    'scan.samples': 'Samples',
+    'scan.blank_samples': 'Blank smp',
+    'cam.mode': 'Camera',
+    'cam.yaw': 'Yaw',
+    'cam.pitch': 'Pitch',
+    'cam.dist': 'Distance',
+    'cam.fov': 'FOV',
+    'cam.ortho_h': 'Ortho H',
+    'look.exposure': 'Exposure',
+    'look.bloom': 'Bloom',
+    'look.halo': 'Halation',
+    'look.persistence': 'Persistence',
+  };
 
-    const body = document.createElement('div');
-    body.className = 'disclosure-body';
-    for (const id of RACK_3D_IDS) {
-      const spec = byId.get(id);
-      if (!spec) {
-        console.warn(`rack: registry has no ${id}`);
-        continue;
-      }
-      body.appendChild(buildParamRow(spec));
-    }
-    details.appendChild(body);
-    return details;
+  // Switch scale / LCD labels: registry values stay underscore-free in the window
+  // where the design prints spaces (`TIME WEIGHT`), and keep the preset's `SPIN_Z`.
+  function rackDiscreteLabel(id, name) {
+    const raw = String(name == null ? '' : name);
+    if (id === 'scan.budget' || id === 'mix.law') return raw.replace(/_/g, ' ').toUpperCase();
+    return raw.toUpperCase();
   }
 
-  function buildAdvancedRows(byId) {
-    const signalRoot = $('#rackAdvancedSignal');
-    const screenRoot = $('#rackAdvancedScreen');
-    if (signalRoot) {
-      signalRoot.innerHTML = '';
-      for (const id of RACK_ADVANCED_IDS.signal) {
-        const spec = byId.get(id);
-        if (!spec) {
-          console.warn(`rack: registry has no ${id}`);
-          continue;
-        }
-        signalRoot.appendChild(buildParamRow(spec));
+  function paramValueOf(spec) {
+    const raw = state.paramValues[spec.id];
+    return Number.isFinite(Number(raw)) ? Number(raw) : Number(spec.default);
+  }
+
+  function rackNumberText(spec, value) {
+    if (!spec) return '—';
+    const n = Number(value);
+    if (!Number.isFinite(n)) return '—';
+    if (spec.id === 'scan.samples' && n < 1) return 'AUTO';
+    if ((spec.id === 'mix.gain_a' || spec.id === 'mix.gain_b') && n <= -59.999) return 'off';
+    const decimals = paramDecimals(spec.step);
+    let s = n.toFixed(decimals);
+    // Keep the design's two-decimal plate values (0.05, 0.01) without throwing away
+    // real precision when a finer value is dialled in.
+    if (decimals > 2 && s.includes('.')) {
+      while (s.length - s.indexOf('.') - 1 > 2 && s.endsWith('0')) s = s.slice(0, -1);
+      const dot = s.indexOf('.');
+      while (s.length - dot - 1 < 2) s += '0';
+    }
+    return s;
+  }
+
+  function rackKnobUnit(spec) {
+    if (!spec || !spec.unit) return '';
+    if (spec.unit === 'deg' || spec.unit === 'smp') return '';
+    return spec.unit;
+  }
+
+  function rackKnobFormat(spec) {
+    return (v) => {
+      const s = rackNumberText(spec, v);
+      return spec.unit === 'deg' ? `${s}°` : s;
+    };
+  }
+
+  function rackValueText(spec, value) {
+    if (spec.discrete && spec.discrete.length) {
+      const i = discreteIndex(spec, value);
+      return rackDiscreteLabel(spec.id, spec.discrete[i]);
+    }
+    const s = rackNumberText(spec, value);
+    if (spec.unit === 'deg') return `${s}°`;
+    const u = rackKnobUnit(spec);
+    return u ? `${s} ${u}` : s;
+  }
+
+  // Parse a typed LCD value back into a registry value (clamped + stepped).
+  function parseParamText(spec, raw) {
+    const text = String(raw == null ? '' : raw).trim();
+    if (!text) return null;
+    if (spec.discrete && spec.discrete.length) {
+      const want = text.toLowerCase().replace(/[\s-]+/g, '_');
+      for (let i = 0; i < spec.discrete.length; i++) {
+        const name = String(spec.discrete[i]);
+        if (name.toLowerCase() === want || name.toLowerCase() === text.toLowerCase()) return i;
+      }
+      const n = Number(text);
+      if (Number.isFinite(n)) {
+        const idx = Math.round(n);
+        if (idx >= 0 && idx < spec.discrete.length) return idx;
+      }
+      return null;
+    }
+    const cleaned = text.replace(/\u2212/g, '-').replace(/,/g, '.');
+    const m = cleaned.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/);
+    if (!m) return null;
+    let v = Number(m[0]);
+    if (!Number.isFinite(v)) return null;
+    const min = Number(spec.min);
+    const max = Number(spec.max);
+    const step = Number(spec.step) > 0 ? Number(spec.step) : 0.01;
+    v = Math.max(min, Math.min(max, v));
+    v = min + Math.round((v - min) / step) * step;
+    v = Math.max(min, Math.min(max, v));
+    return Number(v.toFixed(paramDecimals(step)));
+  }
+
+  // ── one coalesced set_param flush per animation frame ──
+  // pointermove emits many onInput calls; keep only the newest value per id and flush
+  // the dirty map once on requestAnimationFrame. A 120 Hz drag is ~60 writes/s.
+  function queueParamWrite(spec, raw, opts = {}) {
+    if (!spec) return;
+    paramWriteQueue.set(spec.id, { spec, raw, opts: Object.assign({}, opts) });
+    if (!paramFlushRaf) {
+      paramFlushRaf = requestAnimationFrame(() => {
+        paramFlushRaf = 0;
+        flushParamWrites();
+      });
+    }
+  }
+
+  function flushParamWrites() {
+    if (!paramWriteQueue.size) return;
+    const batch = Array.from(paramWriteQueue.values());
+    paramWriteQueue.clear();
+    for (const item of batch) writeParam(item.spec, item.raw, item.opts);
+  }
+
+  // ── LCD: last-touched control, idle frame counter, typed edits ──
+  function showLcdParam(spec, value) {
+    const lcd = rackUi.lcd;
+    if (!lcd) return;
+    rackUi.lcdIdle = false;
+    if (rackUi.lcdIdleTimer) clearTimeout(rackUi.lcdIdleTimer);
+    lcd.setKey(String(spec.id).toUpperCase());
+    lcd.setValue(rackValueText(spec, value));
+    lcd.setRight('');
+    rackUi.lcdIdleTimer = setTimeout(() => {
+      rackUi.lcdIdleTimer = 0;
+      rackUi.lcdIdle = true;
+      updateRackLcdFrame();
+    }, 3000);
+  }
+
+  function updateRackLcdFrame() {
+    const lcd = rackUi.lcd;
+    if (!lcd || lcd.isEditing()) return;
+    const total = Math.max(0, (state.motion.loop || 1) - 1);
+    lcd.setKey('FRAME');
+    lcd.setValue(`${String(state.frame).padStart(3, '0')} / ${String(total).padStart(3, '0')}`);
+    lcd.setRight(truncateText(`${state.preview.res}² · ${String(state.preview.profile || 'ideal-dc').toUpperCase()}`, 22));
+  }
+
+  function commitParamText(spec, raw, handle) {
+    const next = parseParamText(spec, raw);
+    if (next === null) {
+      if (handle) handle.setValue(paramValueOf(spec));
+      return false;
+    }
+    if (handle) handle.setValue(next);
+    state.lcdTarget = { kind: 'param', id: spec.id, spec };
+    showLcdParam(spec, next);
+    queueParamWrite(spec, next, { moving: false, source: 'lcd' });
+    noteParamCommit(spec.id);
+    return false;
+  }
+
+  function openLcdEditor() {
+    const lcd = rackUi.lcd;
+    if (!lcd || lcd.isEditing()) return;
+    if (state.lcdTarget && state.lcdTarget.kind === 'param') {
+      const spec = paramSpecs.get(state.lcdTarget.id);
+      if (spec) {
+        const value = paramValueOf(spec);
+        state.lcdTarget = { kind: 'param', id: spec.id, spec };
+        showLcdParam(spec, value);
+        const initial = spec.discrete
+          ? String(spec.discrete[discreteIndex(spec, value)])
+          : rackNumberText(spec, value);
+        lcd.typeValue({
+          initial,
+          onCommit: (raw) => commitParamText(spec, raw, plateControls.get(spec.id)?.handle),
+        });
+        return;
       }
     }
-    if (screenRoot) {
-      screenRoot.innerHTML = '';
-      for (const id of RACK_ADVANCED_IDS.screen) {
-        const spec = byId.get(id);
-        if (!spec) {
-          console.warn(`rack: registry has no ${id}`);
-          continue;
-        }
-        screenRoot.appendChild(buildParamRow(spec));
+    openSourceTextEditor();
+  }
+
+  function openSourceTextEditor() {
+    if (state.sourceMode !== 'text') {
+      logUi('switch Source to Text to edit the glyph');
+      return;
+    }
+    const lcd = rackUi.lcd;
+    if (!lcd || lcd.isEditing()) return;
+    state.lcdTarget = { kind: 'text' };
+    lcd.setKey('SOURCE.TEXT');
+    lcd.setValue(String(state.text || '') || '—');
+    lcd.setRight('max 80');
+    lcd.typeValue({
+      initial: String(state.text || ''),
+      onCommit: (raw) => {
+        const next = String(raw == null ? '' : raw).replace(/[\r\n\t]+/g, ' ').slice(0, 80);
+        state.text = next;
+        lcd.setKey('SOURCE.TEXT');
+        lcd.setValue(next || '—');
+        lcd.setRight('max 80');
+        updateRackFacts();
+        syncSourceUi();
+        handleSourceEdited();
+        return false;
+      },
+    });
+  }
+
+  // ── Rack printed facts / status file / audio line ──
+  function updateRackFacts() {
+    if (!paramSpecs || !paramSpecs.size) return;
+    const val = (id) => {
+      const spec = paramSpecs.get(id);
+      return spec ? paramValueOf(spec) : 0;
+    };
+    const rawDiscrete = (id) => {
+      const spec = paramSpecs.get(id);
+      if (!spec || !spec.discrete) return '—';
+      const i = discreteIndex(spec, val(id));
+      return String(spec.discrete[i] == null ? '—' : spec.discrete[i]);
+    };
+    const glyph = $('#rackGlyphValue');
+    if (glyph) {
+      const text = state.sourceMode === 'file'
+        ? (state.filePath ? state.filePath.split(/[\\/]/).pop() : '—')
+        : (String(state.text || '').trim() || '—');
+      const shown = truncateText(text, 20);
+      if (glyph.textContent !== shown) glyph.textContent = shown;
+    }
+    const hSpec = paramSpecs.get('source.height');
+    if (hSpec) setText('#rackSourceHeightNote', `SOURCE.HEIGHT ${rackNumberText(hSpec, val('source.height'))} — HIDDEN BY FIT NODE`);
+    const rx = paramSpecs.get('xform.rx');
+    const ry = paramSpecs.get('xform.ry');
+    const rz = paramSpecs.get('xform.rz');
+    if (rx && ry && rz) {
+      setText('#rack3dVals', `Rx ${rackNumberText(rx, val('xform.rx'))}° · Ry ${rackNumberText(ry, val('xform.ry'))}° · Rz ${rackNumberText(rz, val('xform.rz'))}°`);
+    }
+    if (paramSpecs.get('cam.mode')) setText('#rack3dCam', `CAM ${rawDiscrete('cam.mode').toUpperCase()}`);
+    const phase = paramSpecs.get('motion.phase');
+    if (phase) setText('#rackMotionNote', `PERIOD IN BEATS · PHASE ${rackNumberText(phase, val('motion.phase'))}`);
+
+    setText('#rackFactLook', rawDiscrete('look.kind'));
+    setText('#rackFactProfile', rawDiscrete('profile.kind'));
+    const rasterSpec = paramSpecs.get('render.raster');
+    if (rasterSpec) {
+      const raw = rawDiscrete('render.raster');
+      setText('#rackFactRaster', `${raw}²`);
+      setText('#rackFactRasterSize', `${raw} × ${raw}`);
+    }
+    if (paramSpecs.get('render.preview_fps')) setText('#rackFactFps', String(Math.round(val('render.preview_fps'))));
+    setText('#rackFactBlanking', rawDiscrete('scan.blanking'));
+
+    const samples = sampleBudget();
+    setText('#rackFactFrameClock', `${samples} smp @ 96 kHz`);
+    setText('#rackFactSignalCount', `${state.registryCounts.signal} signal params`);
+    setText('#rackFactScreenCount', `${state.registryCounts.screen} screen params`);
+    const loopSpec = paramSpecs.get('motion.loop');
+    const loop = Math.max(1, Math.round(loopSpec ? val('motion.loop') : (state.motion.loop || 1)));
+    setText('#rackFactLoop', `${(loop * samples / 96000).toFixed(3)} s · ${loop} fr`);
+    setText('#rackAudioLine', `audio: preview only · ${Math.round(Number(state.preview.playFps) || 10)} fps`);
+    updateRackContext();
+    refreshRackStatus();
+  }
+
+  // ── source mode / empty state ──
+  function syncSourceUi() {
+    const isFile = state.sourceMode === 'file';
+    if (rackUi.sourceRocker) rackUi.sourceRocker.setValue(isFile ? 'FILE' : 'TEXT');
+    const glyph = $('#rackGlyphSlot');
+    if (glyph) glyph.hidden = isFile;
+    const fileBox = $('#rackFileSource');
+    if (fileBox) fileBox.hidden = !isFile;
+    const empty = !sourceChosen();
+    const note = $('#rackSourceEmptyNote');
+    if (note) note.hidden = !empty;
+    updateRackFacts();
+  }
+
+  function updateRackEmptyState() {
+    const empty = !sourceChosen();
+    const screen = $('#scopeScreen');
+    if (screen) screen.classList.toggle('is-empty', empty);
+    const play = $('#btnPlay');
+    if (play) {
+      play.disabled = empty;
+      play.title = empty ? 'No source — pick Text or File' : 'Play / pause (Space)';
+    }
+    const note = $('#rackSourceEmptyNote');
+    if (note) note.hidden = !empty;
+  }
+
+  function handleSourceEdited() {
+    updateRackEmptyState();
+    if (!state.booted) return;
+    if (sourceChosen()) {
+      markRackChange({ id: 'source.text' });
+    } else {
+      clearExactTimer();
+      editState.fastSeekWanted = false;
+      editState.exactPending = false;
+      editState.fastSeekShown = false;
+      updateRackSeekTag();
+      if (state.playing) stopPlay(false);
+      stopPreview();
+      setRunState('ready', 'READY');
+      updateRackStatusEmpty();
+      updateTransport();
+    }
+  }
+
+  function updateRackStatusEmpty() {
+    if (rackUi.status) rackUi.status.setMessage('READY · NO SOURCE');
+  }
+
+  function setSourceMode(mode) {
+    const next = mode === 'file' ? 'file' : 'text';
+    if (state.sourceMode === next) {
+      syncSourceUi();
+      return;
+    }
+    state.sourceMode = next;
+    state.lcdTarget = next === 'text' ? { kind: 'text' } : null;
+    syncSourceUi();
+    if (next === 'text' && rackUi.lcdIdle) updateRackLcdFrame();
+    handleSourceEdited();
+  }
+
+  // ── plate widget builders ──
+  function makePlateKnob(id, opts = {}) {
+    const spec = paramSpecs.get(id);
+    if (!spec) {
+      console.warn(`rack: registry has no ${id}`);
+      return null;
+    }
+    const cont = opts.container;
+    if (!cont) return null;
+    const value = paramValueOf(spec);
+    const handle = window.OWBPlate.knob({
+      id,
+      label: opts.label != null ? opts.label : (RACK_PLATE_LABELS[id] || spec.label),
+      min: spec.min,
+      max: spec.max,
+      step: spec.step,
+      value,
+      defaultValue: spec.default,
+      size: opts.size || 40,
+      format: rackKnobFormat(spec),
+      unit: rackKnobUnit(spec),
+      onInput: (v) => {
+        if (editState.knobDrag.has(id)) editState.knobMoved.add(id);
+        state.lcdTarget = { kind: 'param', id, spec };
+        showLcdParam(spec, v);
+        queueParamWrite(spec, v, { moving: editState.knobDrag.has(id), source: 'knob' });
+      },
+      onCommit: () => {
+        noteParamCommit(id);
+      },
+      onEdit: (ctx) => {
+        state.lcdTarget = { kind: 'param', id, spec };
+        showLcdParam(spec, handle.getValue());
+        rackUi.lcd.typeValue({
+          initial: ctx.initial,
+          onCommit: (raw) => commitParamText(spec, raw, handle),
+        });
+      },
+    });
+    handle.knobEl.addEventListener('pointerdown', () => {
+      editState.knobDrag.add(id);
+    }, true);
+    const end = () => {
+      if (editState.knobDrag.has(id)) noteParamCommit(id);
+    };
+    handle.knobEl.addEventListener('pointerup', end);
+    handle.knobEl.addEventListener('pointercancel', end);
+    cont.appendChild(handle.el);
+    plateControls.set(id, { spec, kind: 'knob', handle });
+    return handle;
+  }
+
+  function makePlateSwitch(id, opts = {}) {
+    const spec = paramSpecs.get(id);
+    if (!spec || !spec.discrete || !spec.discrete.length) {
+      console.warn(`rack: registry has no switch ${id}`);
+      return null;
+    }
+    const cont = opts.container;
+    if (!cont) return null;
+    const options = spec.discrete.map((name, i) => ({ label: rackDiscreteLabel(id, name), value: i }));
+    const handle = window.OWBPlate.switch({
+      id,
+      label: opts.label != null ? opts.label : (RACK_PLATE_LABELS[id] || spec.label),
+      options,
+      value: discreteIndex(spec, paramValueOf(spec)),
+      size: opts.size || 34,
+      scale: opts.scale !== false,
+      onChange: (v) => {
+        const idx = Number(v);
+        state.lcdTarget = { kind: 'param', id, spec };
+        showLcdParam(spec, idx);
+        queueParamWrite(spec, idx, { moving: false, source: 'switch' });
+      },
+    });
+    cont.appendChild(handle.el);
+    plateControls.set(id, { spec, kind: 'switch', handle });
+    return handle;
+  }
+
+  function buildPlateRackControls(byId) {
+    if (!window.OWBPlate) {
+      console.warn('rack: window.OWBPlate missing — plate widgets not built');
+      return;
+    }
+    plateControls.clear();
+    const fill = (sel) => {
+      const el = $(sel);
+      if (el) el.innerHTML = '';
+      return el;
+    };
+
+    const heightRow = fill('#rackHeightRow');
+    if (heightRow) makePlateKnob('source.height', { container: heightRow, size: 34, label: 'Height' });
+
+    const shape = fill('#rackShapeGrid');
+    if (shape) {
+      const items = [
+        ['fit.margin', 'Fit margin'], ['xform.rz', 'Rotate'], ['xform.sx', 'Scale X'],
+        ['xform.sy', 'Scale Y'], ['xform.tx', 'Offset X'], ['xform.ty', 'Offset Y'],
+        ['warp.amount', 'Warp'], ['hatch.spacing', 'Hatch'], ['resample.max_step', 'Resample'],
+      ];
+      for (const [id, label] of items) makePlateKnob(id, { container: shape, size: 40, label });
+    }
+
+    const body3d = fill('#rack3dBody');
+    if (body3d) {
+      const items = [
+        ['knob', 'xform.rx'], ['knob', 'xform.ry'], ['knob', 'xform.tz'], ['knob', 'xform.sz'],
+        ['knob', 'xform.sh_xy'], ['knob', 'xform.sh_xz'], ['knob', 'xform.sh_yz'], ['switch', 'warp.kind'],
+        ['switch', 'warp.axis'], ['knob', 'hatch.angle_deg'], ['knob', 'select.group'], ['switch', 'cam.mode'],
+        ['knob', 'cam.yaw'], ['knob', 'cam.pitch'], ['knob', 'cam.dist'], ['knob', 'cam.fov'], ['knob', 'cam.ortho_h'],
+      ];
+      for (const [kind, id] of items) {
+        if (kind === 'switch') makePlateSwitch(id, { container: body3d, size: 34, scale: true });
+        else makePlateKnob(id, { container: body3d, size: 34 });
       }
+    }
+
+    const preset = fill('#rackMotionPreset');
+    if (preset) makePlateSwitch('motion.preset', { container: preset, size: 34, scale: false, label: 'Preset' });
+    const mgrid = fill('#rackMotionGrid');
+    if (mgrid) {
+      makePlateKnob('motion.amp', { container: mgrid, size: 40, label: 'Amount' });
+      makePlateKnob('motion.period_beats', { container: mgrid, size: 40, label: 'Period' });
+      makePlateKnob('motion.loop', { container: mgrid, size: 40, label: 'Loop' });
+    }
+    const mphase = fill('#rackMotionPhase');
+    if (mphase) makePlateKnob('motion.phase', { container: mphase, size: 34, label: '' });
+
+    const scanOrder = fill('#rackScanOrder');
+    if (scanOrder) makePlateSwitch('scan.order', { container: scanOrder, size: 34, label: 'Order' });
+    const scanBudget = fill('#rackScanBudget');
+    if (scanBudget) makePlateSwitch('scan.budget', { container: scanBudget, size: 34, label: 'Budget' });
+    const scanSamples = fill('#rackScanSamples');
+    if (scanSamples) makePlateKnob('scan.samples', { container: scanSamples, size: 52, label: 'Samples' });
+    const scanBlank = fill('#rackScanBlank');
+    if (scanBlank) makePlateKnob('scan.blank_samples', { container: scanBlank, size: 52, label: 'Blank smp' });
+
+    const lookGrid = fill('#rackLookGrid');
+    if (lookGrid) {
+      const items = [
+        ['look.exposure', 'Exposure'], ['look.bloom', 'Bloom'],
+        ['look.halo', 'Halation'], ['look.persistence', 'Persistence'],
+      ];
+      for (const [id, label] of items) makePlateKnob(id, { container: lookGrid, size: 46, label });
+    }
+    syncMotionRows();
+  }
+
+  // ── Rack shell: nameplate, keys, LCD, CRT, status strip, source rocker ──
+  function buildRackShell() {
+    const P = window.OWBPlate;
+    if (!P) {
+      console.warn('rack: window.OWBPlate missing — shell not built');
+      return;
+    }
+    // LCD (editable:false; we open the editor ourselves so idle clicks edit the source).
+    if ($('#rackLcdSlot')) {
+      const lcd = P.lcd({
+        key: 'FRAME',
+        value: '000 / 119',
+        right: '512² · IDEAL-DC',
+        editable: false,
+      });
+      lcd.el.id = 'rackLcd';
+      lcd.el.classList.add('pl-lcd--440');
+      lcd.el.setAttribute('tabindex', '0');
+      lcd.el.setAttribute('role', 'button');
+      lcd.el.setAttribute('aria-label', 'Control LCD — click to type a value');
+      $('#rackLcdSlot').appendChild(lcd.el);
+      lcd.el.addEventListener('click', () => {
+        if (!lcd.isEditing()) openLcdEditor();
+      });
+      lcd.el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          if (lcd.isEditing()) return;
+          e.preventDefault();
+          openLcdEditor();
+        }
+      });
+      rackUi.lcd = lcd;
+    }
+
+    // Nameplate head right: rocker + OPEN / SAVE / RENDER / STAGE / RESET.
+    const headR = $('#rackHeadR');
+    if (headR) {
+      const rocker = P.rocker({
+        id: 'surface',
+        label: 'Surface',
+        options: ['RACK', 'SEQ'],
+        value: 'RACK',
+        onChange: (v) => switchSurface(v === 'SEQ' ? 'show' : 'rack'),
+      });
+      rocker.el.id = 'rackRocker';
+      headR.appendChild(rocker.el);
+      rackUi.rocker = rocker;
+      const addKey = (id, label, onClick, extraClass) => {
+        const k = P.keycap({ id, label, onClick, className: extraClass || '' });
+        headR.appendChild(k.el);
+        return k;
+      };
+      addKey('open', 'OPEN', () => openProject());
+      addKey('save', 'SAVE', () => saveProject());
+      addKey('render', 'RENDER', () => openRender());
+      addKey('stage', 'STAGE', () => enterStage('rack'));
+      const resetKey = P.keycap({ id: 'reset', label: 'RESET', onClick: () => resetRackParams() });
+      resetKey.el.id = 'rackReset';
+      resetKey.el.title = 'Reset all parameters to their defaults';
+      headR.appendChild(resetKey.el);
+      rackUi.resetKey = resetKey;
+    }
+
+    // Source rocker in panel A.
+    if ($('#rackSourceRocker')) {
+      const sr = P.rocker({
+        id: 'source.mode',
+        label: 'Source type',
+        options: ['TEXT', 'FILE'],
+        value: state.sourceMode === 'file' ? 'FILE' : 'TEXT',
+        onChange: (v) => setSourceMode(v === 'FILE' ? 'file' : 'text'),
+      });
+      sr.el.id = 'rackSourceRockerUi';
+      $('#rackSourceRocker').appendChild(sr.el);
+      rackUi.sourceRocker = sr;
+    }
+
+    // CRT: 512² glass with the preview canvas as its content child.
+    if ($('#rackCrtSlot')) {
+      const empty = document.createElement('div');
+      empty.className = 'rk-tube-empty';
+      empty.id = 'scopeEmpty';
+      empty.textContent = 'NO SOURCE';
+      const canvas = document.createElement('canvas');
+      canvas.id = 'scopeCanvas';
+      canvas.width = 512;
+      canvas.height = 512;
+      canvas.setAttribute('aria-hidden', 'true');
+      const crt = P.crt({
+        size: 512,
+        children: [empty, canvas],
+        chinLeft: 'RACK · P31 · FRAME 000 / 119',
+        chinRight: '512² · IDEAL-DC · 60.00 HZ SCOPE',
+      });
+      crt.glass.id = 'scopeScreen';
+      $('#rackCrtSlot').appendChild(crt.el);
+      rackUi.crt = crt;
+    }
+
+    // Loop / Mute keys on the transport row.
+    if ($('#rackLoopKey')) {
+      const loopKey = P.keycap({
+        id: 'loop',
+        label: 'LOOP',
+        sub: 'L',
+        on: state.loop,
+        onClick: () => toggleLoop(),
+      });
+      loopKey.el.id = 'rackLoopKeyBtn';
+      $('#rackLoopKey').appendChild(loopKey.el);
+      rackUi.loopKey = loopKey;
+    }
+    if ($('#rackMuteKey')) {
+      const muteKey = P.keycap({
+        id: 'mute',
+        label: 'MUTE',
+        sub: 'M',
+        disabled: true,
+        onClick: () => {},
+      });
+      muteKey.el.id = 'rackMuteKeyBtn';
+      muteKey.el.title = 'Audio mute arrives with the audio transport';
+      $('#rackMuteKey').appendChild(muteKey.el);
+      rackUi.muteKey = muteKey;
+    }
+
+    // Look defaults key in the slate E panel.
+    if ($('#rackLookDefaults')) {
+      const k = P.keycap({ id: 'lookDefaults', label: 'LOOK DEFAULTS', onClick: () => resetLookDefaults() });
+      $('#rackLookDefaults').appendChild(k.el);
+    }
+
+    // Status strip + MOD · SEEK tag.
+    if ($('#rackStatusSlot')) {
+      const st = P.statusStrip({
+        led: true,
+        message: ['READY', 'LOOP ON', `${state.motion.loop || 120} FR`].join(' · '),
+        legend: true,
+        file: sourceLabel(),
+        tempo: `120.0 BPM · 4/4 · ${sampleBudget()} SMP/FRAME @ 96 KHZ`,
+      });
+      st.el.id = 'rackStatus';
+      $('#rackStatusSlot').appendChild(st.el);
+      rackUi.status = st;
+      const tag = document.createElement('span');
+      tag.className = 'rk-seek';
+      tag.id = 'rackSeekTag';
+      tag.textContent = 'MOD · SEEK';
+      tag.hidden = true;
+      const fileEl = st.el.querySelector('.pl-file');
+      if (fileEl && fileEl.parentNode === st.el) st.el.insertBefore(tag, fileEl);
+      else st.el.appendChild(tag);
+      rackUi.seekTag = tag;
+    }
+
+    // Glyph slot: click / Enter edits the text source in the LCD.
+    const glyph = $('#rackGlyphSlot');
+    if (glyph) {
+      glyph.addEventListener('click', () => openSourceTextEditor());
+      glyph.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openSourceTextEditor();
+        }
+      });
     }
   }
 
   function buildRackControls(registry) {
     paramSpecs.clear();
     paramControls.clear();
+    plateControls.clear();
     for (const spec of registry) paramSpecs.set(spec.id, spec);
     const byId = paramSpecs;
-    const signalRoot = $('#rackSignalGroups');
-    // The screen class renders into the ⚙ Settings dialog now; a host without the
-    // dialog (the mock harness, a headless page) simply has no screen rows.
+    // The Settings dialog still owns the four screen-class look sliders and the
+    // scan.blanking row until h6 rebuilds the sheets; the Rack plate mirrors them.
     const screenRoot = $('#rackScreenGroups');
-    signalRoot.innerHTML = '';
-    if (screenRoot) screenRoot.innerHTML = '';
-
-    for (const block of RACK_LAYOUT) {
-      for (const group of block.groups) {
-        signalRoot.appendChild(buildRackGroup(group, byId));
-      }
-    }
     if (screenRoot) {
-      for (const group of SCREEN_LAYOUT) {
-        screenRoot.appendChild(buildRackGroup(group, byId));
+      screenRoot.innerHTML = '';
+      for (const group of SCREEN_LAYOUT) screenRoot.appendChild(buildRackGroup(group, byId));
+    }
+    const advScreen = $('#rackAdvancedScreen');
+    if (advScreen) {
+      advScreen.innerHTML = '';
+      for (const id of RACK_ADVANCED_IDS.screen) {
+        const spec = byId.get(id);
+        if (!spec) {
+          console.warn(`rack: registry has no ${id}`);
+          continue;
+        }
+        advScreen.appendChild(buildParamRow(spec));
       }
     }
-    buildAdvancedRows(byId);
+    buildPlateRackControls(byId);
   }
 
   /// One registry-driven group (its head + one row per id, in order), the section
@@ -2450,7 +3447,9 @@
 
   // One `set_param` round trip per edit. The UI follows the clamped result; edits that
   // arrive while an older write is in flight are dropped when the older reply lands.
-  async function writeParam(spec, raw) {
+  // `opts.moving` is true while a plate knob is dragged (fastSeek path); `opts.source`
+  // names the producer (`knob`, `switch`, `lcd`, `cc`). Look/tube edits never fast-seek.
+  async function writeParam(spec, raw, opts = {}) {
     if (!Number.isFinite(raw)) return null;
     const seq = (paramSeq.get(spec.id) || 0) + 1;
     paramSeq.set(spec.id, seq);
@@ -2460,6 +3459,9 @@
       state.paramValues[spec.id] = clamped;
       setParamUiValue(spec, clamped);
       applyParamToRenderState(spec.id, clamped);
+      // CC edits are moving edits too: fastSeek while the CC stream is live.
+      const movingEdit = Boolean(opts.moving || opts.source === 'cc');
+      noteParamEdit(spec.id, { moving: movingEdit });
       if (spec.id === 'render.preview_fps') {
         // Playback rate only: reschedule the running transports, no frame render.
         rescheduleTransports();
@@ -2470,7 +3472,6 @@
         // surface. Saving Settings on Show/Stage must not schedule a hidden Rack render
         // that overwrites the footer/pill (J15).
         if (rackSurfaceVisible()) {
-          if (state.booted) editSeek = true; // a new look/profile/raster rebuilds the tube (#46)
           scheduleRender(20);
         } else {
           refreshShowPreview(spec.id === 'render.raster');
@@ -2478,12 +3479,11 @@
         return clamped;
       }
       if (TUBE_LOOK_IDS.has(spec.id)) {
-        if (spec.id === 'look.persistence') editSeek = true; // phosphor physics replays (#46)
         if (rackSurfaceVisible()) scheduleRender(30);
         return clamped;
       }
       // Everything else reaches the renderer through the backend-built Rack graph.
-      markRackChange();
+      markRackChange({ id: spec.id, policyOnly: true, delay: 0 });
       return clamped;
     } catch (err) {
       const msg = (err && err.message) || String(err);
@@ -2491,8 +3491,11 @@
         ? Number(state.paramValues[spec.id])
         : spec.default;
       setParamUiValue(spec, prev);
+      if (state.lcdTarget && state.lcdTarget.kind === 'param' && state.lcdTarget.id === spec.id) {
+        showLcdParam(spec, prev);
+      }
       logUi(`set_param ${spec.id}: ${msg}`);
-      showError(`set_param ${spec.id}: ${msg}`);
+      showError(`set_param ${spec.id}: ${msg}`, spec.id);
       console.warn(`set_param ${spec.id}`, err);
       return null;
     }
@@ -2535,6 +3538,7 @@
       state.motion.loop = Math.max(1, Math.round(value));
       if (state.frame >= state.motion.loop) state.frame = 0;
       updateTransport();
+      updateRackFacts();
     }
   }
 
@@ -2554,11 +3558,16 @@
     state.motion.loop = Math.max(1, Math.round(v('motion.loop')));
     if (state.frame >= state.motion.loop) state.frame = 0;
     updateTransport();
+    updateRackFacts();
   }
 
   async function initParamRack() {
     const registry = await invoke('param_registry');
     const values = await invoke('get_params');
+    state.registryCounts = {
+      signal: registry.filter((s) => s.class === 'signal').length,
+      screen: registry.filter((s) => s.class === 'screen').length,
+    };
     // Every registry id is present in the store map; fill any gap from the spec default.
     state.paramValues = { ...(values || {}) };
     for (const spec of registry) {
@@ -2572,6 +3581,11 @@
     buildSceneControls(paramSpecs);
     applyParamValues(state.paramValues);
     seedRenderState(state.paramValues);
+    syncMotionRows();
+    syncSourceUi();
+    updateRackEmptyState();
+    updateRackLcdFrame();
+    refreshRackStatus();
   }
 
   // C7: a loaded/applied custom graph seeds the backend parameter store (the render
@@ -3407,8 +4421,10 @@
 
   // ───────────────────────────── rack reset ─────────────────────────────
   function updateRackResetButton() {
+    const busy = Boolean(state.busy || rackResetBusy);
     const btn = $('#rackReset');
-    if (btn) btn.disabled = Boolean(state.busy || rackResetBusy);
+    if (btn) btn.disabled = busy;
+    if (rackUi.resetKey) rackUi.resetKey.setDisabled(busy);
   }
 
   async function resetRackParams() {
@@ -3420,7 +4436,14 @@
       state.paramValues = { ...values };
       applyParamValues(state.paramValues);
       seedRenderState(state.paramValues);
-      markRackChange();
+      clearExactTimer();
+      editState.fastSeekWanted = false;
+      editState.fastSeekShown = false;
+      editState.exactPending = true;
+      editState.exactSentAt = 0;
+      updateRackSeekTag();
+      state.lcdTarget = { kind: 'text' };
+      markRackChange({ id: 'source.text', policyOnly: true, delay: 0 });
       logUi('rack reset to defaults');
     } catch (err) {
       const msg = (err && err.message) || String(err);
@@ -3432,44 +4455,22 @@
     }
   }
 
+  // "Reset Look defaults" (E key + Settings SCREEN): touch only the four look.*
+  // ids, each through writeParam so the clamp/sequence guard/failure chip apply.
+  async function resetLookDefaults() {
+    if (!state.booted) return;
+    for (const id of ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence']) {
+      const spec = paramSpecs.get(id);
+      if (!spec) continue;
+      await writeParam(spec, spec.default);
+    }
+    if (rackSurfaceVisible()) scheduleRender(20);
+    logUi('look reset to defaults');
+  }
+
   function wireControls() {
-    // Source tabs
-    $$('#sourceTabs button').forEach((b) => {
-      b.addEventListener('click', () => {
-        $$('#sourceTabs button').forEach((x) => {
-          x.classList.toggle('active', x === b);
-          x.setAttribute('aria-selected', x === b ? 'true' : 'false');
-        });
-        state.sourceMode = b.dataset.src;
-        $('#textSource').hidden = state.sourceMode !== 'text';
-        $('#fileSource').hidden = state.sourceMode !== 'file';
-        if (sourceChosen()) markRackChange();
-        else updateJsonPreview();
-      });
-    });
-
-    // Text + height (`#pHeight` writes the registry id `source.height`)
-    $('#srcText').addEventListener('input', (e) => {
-      state.text = e.target.value;
-      updateContextLabel();
-      markRackChange();
-    });
-    const pHeight = $('#pHeight');
-    pHeight.addEventListener('input', () => {
-      const v = Number(pHeight.value);
-      const out = $('#vHeight');
-      if (out) out.textContent = v.toFixed(2);
-      const spec = paramSpecs.get('source.height');
-      if (spec) writeParam(spec, v);
-    });
-
-    // Shape / Motion / Scan / Look are built from `param_registry()` in
-    // `buildRackControls()` and wired to `set_param` there.
-
-    // Scanner advanced rows (pAlloc / pBlank / pBlankN) and the loop length (pLoop) are
-    // built from `param_registry()` in `buildAdvancedRows()` and wired to `set_param`.
-    // Loop length (`pLoop`) reaches the render state through
-    // `applyParamToRenderState('motion.loop')`.
+    // Source type is the plate rocker in panel A (`rackSourceRocker`); the text source
+    // is edited through the LCD / Glyph slot. No legacy source tabs or textarea remain.
 
     // Static screen controls: views over the registry params (`look.kind`,
     // `profile.kind`) — every edit goes through `writeParam`, and their displays are
@@ -3490,19 +4491,11 @@
       });
     });
 
-    // Tube: the sliders live in ⚙ Settings → SCREEN; reset uses the registry defaults
-    // (no duplicated 3.6 / 0.35 / 0.06 / 0.04 constants).
-    $('#btnTubeReset').addEventListener('click', async () => {
-      for (const id of ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence']) {
-        const spec = paramSpecs.get(id);
-        if (!spec) continue;
-        // Through `writeParam` so the sequence guard (J18) and the failure surface (C11)
-        // apply to every reset write.
-        await writeParam(spec, spec.default);
-      }
-      editSeek = true;
-      scheduleRender(20);
-    });
+    // Tube / Look defaults: the four look.* ids only, via the registry defaults (no
+    // duplicated 3.6 / 0.35 / 0.06 / 0.04 constants). The E panel LOOK DEFAULTS key
+    // calls the same function.
+    const tubeReset = $('#btnTubeReset');
+    if (tubeReset) tubeReset.addEventListener('click', resetLookDefaults);
 
     // View tabs (in the developer drawer since ): the debug pane is no longer a
     // sibling of the scope, so `scope` hides it instead of the CSS mode class doing it.
@@ -3510,7 +4503,6 @@
       b.addEventListener('click', () => {
         $$('#viewTabs button').forEach((x) => x.classList.toggle('active', x === b));
         state.view = b.dataset.view;
-        $('#viewport').className = `viewport mode-${state.view}`;
         const paneDebug = $('#paneDebug');
         if (paneDebug) paneDebug.hidden = state.view === 'scope';
         requestAnimationFrame(() => drawDebug());
@@ -3521,17 +4513,18 @@
     // the drawer's own sections (`devSecTimings` … `devSecShow`) and the Graph JSON
     // section's toggle refreshes `#projectJson` (what the Project tab click used to do).
 
-    // Transport (step/reset are keyboard-only: ← → Home)
+    // Transport (step/reset are keyboard-only: ← → Home; prev/next keys are on the plate)
     $('#btnPlay').addEventListener('click', togglePlay);
+    const prevBtn = $('#rackPrev');
+    if (prevBtn) prevBtn.addEventListener('click', () => stepFrame(-1));
+    const nextBtn = $('#rackNext');
+    if (nextBtn) nextBtn.addEventListener('click', () => stepFrame(1));
     $('#timeline').addEventListener('input', (e) => {
-      if (state.playing) {
-        state.playing = false;
-        updateTransport();
-        pushPlayingState('rack');
-      }
+      if (state.playing) stopPlay(false);
+      noteTransportMove();
       state.frame = Number(e.target.value);
       updateTransport();
-      scheduleRender(25);
+      scheduleRender(15);
     });
 
     // Top actions
@@ -3560,7 +4553,7 @@
     });
     $('#settingsSave').addEventListener('click', saveSettingsFromDialog);
     $('#settingsReset').addEventListener('click', resetSettingsToDefaults);
-    $('#rackReset').addEventListener('click', resetRackParams);
+    // #rackReset is a plate keycap wired in buildRackShell (onClick -> resetRackParams).
 
     // `D` developer drawer: the status-bar toggle and its × close it.
     $('#devToggle').addEventListener('click', () => setDevDrawer(!drawerOpen));
@@ -3597,6 +4590,20 @@
     }
 
     $('#btnPickSource').addEventListener('click', pickSource);
+    const fileDrop = $('#fileDrop');
+    if (fileDrop) {
+      const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
+      fileDrop.addEventListener('dragenter', (e) => { stop(e); fileDrop.classList.add('is-drag'); });
+      fileDrop.addEventListener('dragover', (e) => { stop(e); fileDrop.classList.add('is-drag'); });
+      fileDrop.addEventListener('dragleave', (e) => { stop(e); fileDrop.classList.remove('is-drag'); });
+      fileDrop.addEventListener('drop', (e) => {
+        stop(e);
+        fileDrop.classList.remove('is-drag');
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        const path = (file && file.path) || (e.dataTransfer && e.dataTransfer.getData('text/plain')) || '';
+        if (path) applyPickedSource(String(path).trim().replace(/^file:\/\//, ''));
+      });
+    }
     $('#errorClose').addEventListener('click', () => {
       hideError();
       if (!state.lastError) setRunState('ready', 'READY');
@@ -3761,6 +4768,17 @@
         openRender();
         return;
       }
+      // Rack keyboard map: L toggles the loop, S opens Settings.
+      if (e.code === 'KeyL' && !e.shiftKey) {
+        e.preventDefault();
+        toggleLoop();
+        return;
+      }
+      if (e.code === 'KeyS' && !e.shiftKey) {
+        e.preventDefault();
+        openSettings();
+        return;
+      }
       // C12: `1` / `2` switch surface (Rack / Show), matching the surface toggle.
       if (e.code === 'Digit1' && !e.shiftKey) {
         e.preventDefault();
@@ -3832,17 +4850,31 @@
       playIcon.hidden = state.playing;
       pauseIcon.hidden = !state.playing;
     }
-    playBtn.classList.toggle('playing', state.playing);
-    const total = state.motion.loop;
+    if (playBtn) {
+      playBtn.classList.toggle('playing', state.playing);
+      playBtn.setAttribute('aria-label', state.playing ? 'Pause' : 'Play');
+    }
+    const total = Math.max(1, Number(state.motion.loop) || 1);
     const tl = $('#timeline');
-    const maxV = String(total - 1);
-    if (tl.max !== maxV) tl.max = maxV;
-    if (Number(tl.value) !== state.frame) tl.value = String(state.frame);
+    if (tl) {
+      const maxV = String(total - 1);
+      if (tl.max !== maxV) tl.max = maxV;
+      if (Number(tl.value) !== state.frame) tl.value = String(state.frame);
+    }
+    const ratio = total > 1 ? Math.min(1, Math.max(0, state.frame / (total - 1))) : 0;
+    const pct = `${(ratio * 100).toFixed(2)}%`;
+    const fill = $('#rkScrubFill');
+    if (fill && fill.style.width !== pct) fill.style.width = pct;
+    const thumb = $('#rkScrubThumb');
+    if (thumb && thumb.style.left !== pct) thumb.style.left = pct;
     const resp = scopeResp;
-    const fps = resp ? resp.scopeFps : 0;
+    const fps = resp ? Number(resp.scopeFps) : 0;
     setText('#frameReadout', `FRAME ${String(state.frame).padStart(3, '0')} / ${total - 1}`);
-    setText('#timeReadout', fps ? `${(state.frame / fps).toFixed(3)} s` : '— s');
+    const timeText = `${fps ? (state.frame / fps).toFixed(3) : '0.000'} S · ${fps ? fps.toFixed(2) : '—'} HZ SCOPE · ${sampleBudget()} SMP @ 96 KHZ`;
+    setText('#timeReadout', timeText);
+    updateChin(resp);
     updateScopeStatus(resp);
+    if (rackUi.lcdIdle && !state.playing) updateRackLcdFrame();
     if (state.stage.active) updateStageHud();
   }
 
@@ -3851,45 +4883,53 @@
     state.filePath = path || '';
     state.fileExt = sourceExt(state.filePath);
     const info = IMPORT_KINDS[state.fileExt];
-    $('#fileKindBadge').textContent = info ? info[1] : '?';
-    $('#filePath').textContent = state.filePath ? state.filePath.split(/[\\/]/).pop() : 'No file selected';
-    $('#filePath').title = state.filePath || '';
+    const kind = $('#fileKindBadge');
+    if (kind) kind.textContent = info ? info[1] : '?';
+    const base = state.filePath ? state.filePath.split(/[\\/]/).pop() : 'No file selected';
+    const pathEl = $('#filePath');
+    if (pathEl) {
+      pathEl.textContent = truncateText(base, 22);
+      pathEl.title = state.filePath || '';
+    }
     updateContextLabel();
+    updateRackFacts();
+  }
+
+  // Shared by the picker and the file drop target. Applies the picked source, switches
+  // panel A to File, and restarts the Rack render (or reports an unsupported suffix).
+  function applyPickedSource(path) {
+    const ext = sourceExt(path);
+    if (!IMPORT_KINDS[ext]) {
+      showError(`Unsupported source extension ".${ext}" — expected SVG, DXF, G-code, mesh, raster or CSV`, 'A');
+      return false;
+    }
+    setFileInfo(path);
+    state.sourceMode = 'file';
+    state.lcdTarget = null;
+    hideError();
+    syncSourceUi();
+    state.frame = 0;
+    updateTransport();
+    state.customGraph = null;
+    state.rackDirty = true;
+    setProjectMode();
+    // give the project a source-derived name when it is still untitled
+    if (state.projectName === 'untitled.owbproj') {
+      state.projectName = path.split(/[\\/]/).pop() + '.owbproj';
+      setProjectMode();
+    }
+    updateRackEmptyState();
+    renderNow();
+    return true;
   }
 
   async function pickSource() {
     try {
       const path = await invoke('pick_file', { kind: 'source' });
       if (!path) return;
-      const ext = sourceExt(path);
-      if (!IMPORT_KINDS[ext]) {
-        showError(`Unsupported source extension ".${ext}" — expected SVG, DXF, G-code, mesh, raster or CSV`);
-        return;
-      }
-      setFileInfo(path);
-      state.sourceMode = 'file';
-      $$('#sourceTabs button').forEach((x) => {
-        const on = x.dataset.src === 'file';
-        x.classList.toggle('active', on);
-        x.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      $('#textSource').hidden = true;
-      $('#fileSource').hidden = false;
-      hideError();
-      state.frame = 0;
-      updateTransport();
-      state.customGraph = null;
-      state.rackError = null;
-      state.rackDirty = true;
-      setProjectMode();
-      // give the project a source-derived name when it is still untitled
-      if (state.projectName === 'untitled.owbproj') {
-        state.projectName = path.split(/[\\/]/).pop() + '.owbproj';
-        setProjectMode();
-      }
-      renderNow();
+      applyPickedSource(path);
     } catch (err) {
-      showError((err && err.message) || String(err));
+      showError((err && err.message) || String(err), 'A');
     }
   }
 
@@ -3994,6 +5034,9 @@
     try {
       const path = await invoke('pick_save_path', { defaultName, extension: 'png' });
       if (!path) return;
+      // A fast-seeked Rack frame is not the exact replay: run one fastSeek = false
+      // render and wait for it before the export reads the engine's frame.
+      if (!showSurface) await ensureExactReplay();
       // Issue #72/#103: name the frame the user is looking at. The export job runs at the
       // head of the worker queue, so a playback or coalesced-edit render may already have
       // moved the engine on; the backend then refuses the stale export instead of writing a
@@ -4021,11 +5064,15 @@
       return;
     }
     state.customGraph = parsed;
-    state.rackError = null;
     setProjectMode();
     hideError();
+    clearExactTimer();
+    editState.fastSeekWanted = false;
+    editState.fastSeekShown = false;
+    editState.exactPending = true;
+    editState.exactSentAt = 0;
+    updateRackSeekTag();
     logUi('Custom graph applied');
-    editSeek = true; // an edited graph at the current frame: replay from the tail (#46)
     await renderRackToStore();
     await refreshParamValuesFromBackend();
   }
@@ -4081,11 +5128,20 @@
 
   function setWorkbench(on) {
     state.workbench = Boolean(on);
-    $('#app').classList.toggle('project-view', state.workbench);
-    $('.workspace').hidden = state.workbench;
+    const appEl = $('#app');
+    if (appEl) {
+      appEl.classList.toggle('project-view', state.workbench);
+      appEl.classList.toggle('rack-view', !state.workbench);
+    }
+    const rackSurface = $('#rackSurface');
+    if (rackSurface) rackSurface.hidden = state.workbench;
     $('#workbench').hidden = !state.workbench;
-    $('#btnProjectView').classList.toggle('show', state.workbench);
-    $('#btnProjectView').setAttribute('aria-checked', state.workbench ? 'true' : 'false');
+    if (rackUi.rocker) rackUi.rocker.setValue(state.workbench ? 'SEQ' : 'RACK');
+    const modeBtn = $('#btnProjectView');
+    if (modeBtn) {
+      modeBtn.classList.toggle('show', state.workbench);
+      modeBtn.setAttribute('aria-checked', state.workbench ? 'true' : 'false');
+    }
     updateContextLabel();
     updateStatusContext();
     if (state.workbench) {
@@ -4108,6 +5164,12 @@
     } else {
       if (wbp().playing) wbStop(false);
       if (liveActive()) wbLiveStop(false);
+      clearExactTimer();
+      editState.fastSeekWanted = false;
+      editState.exactPending = true;
+      editState.exactSentAt = 0;
+      editState.fastSeekShown = false;
+      updateRackSeekTag();
       setProjectMode();
       setFootMsg(editorStatusLine());
       return renderNow();
@@ -5271,10 +6333,12 @@
 
   // ───────────────────────────── init ─────────────────────────────
   function init() {
+    buildRackShell();
     wireControls();
     wireWorkbench();
     wireRender();
     updateTransport();
+    updateRackEmptyState();
     setRunState('busy', 'BOOTING');
     boot();
   }
