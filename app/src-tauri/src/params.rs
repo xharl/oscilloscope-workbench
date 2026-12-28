@@ -193,7 +193,7 @@ mod tests {
         let registry = table();
         let views = registry_views();
         assert_eq!(views.len(), registry.len());
-        assert_eq!(views.len(), 58);
+        assert_eq!(views.len(), 62);
         for (view, spec) in views.iter().zip(registry.iter()) {
             assert_eq!(view.id, spec.id);
             assert_eq!(view.label, spec.label);
