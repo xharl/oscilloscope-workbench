@@ -82,6 +82,35 @@ pub fn spec(id: &str) -> Option<&'static ParamSpec> {
     table().get(id)
 }
 
+/// A raw value resolved through the registry spec: clamped to the spec range, with
+/// non-finite input falling back to the spec default. Mirrors the `rack_graph` rule
+/// (`owb_project::rack`'s `registry_value`) so a value the engine evaluates per frame
+/// is clamped exactly like the one baked into the graph.
+pub fn resolve(id: &str, raw: f64) -> f64 {
+    match spec(id) {
+        Some(spec) => owb_params::resolve(spec, raw),
+        None => raw,
+    }
+}
+
+/// The label of a stepped selector's `index`-th value, or `None` when the id is not a
+/// stepped registry entry or the index is out of range. The index is rounded and
+/// clamped into the list, matching `owb_project::rack`'s `discrete_index`.
+pub fn discrete_label(id: &str, value: f64) -> Option<&'static str> {
+    let spec = spec(id)?;
+    let values = spec.discrete?;
+    if values.is_empty() {
+        return None;
+    }
+    let v = if value.is_finite() {
+        value
+    } else {
+        spec.default
+    };
+    let idx = v.round().clamp(0.0, (values.len() - 1) as f64) as usize;
+    values.get(idx).copied()
+}
+
 /// Every registry id at its spec default (the store's initial state).
 pub fn default_values() -> HashMap<String, f64> {
     table()

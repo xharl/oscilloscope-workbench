@@ -257,7 +257,7 @@ fn discrete_index(values: &BTreeMap<String, f64>, id: &str, max: usize) -> usize
 }
 
 /// The `MotionPreset` for a `MOTION_PRESETS` label (every one of the fourteen names).
-fn preset_for(label: &str) -> MotionPreset {
+pub fn preset_for(label: &str) -> MotionPreset {
     match label {
         "sway" => MotionPreset::Sway,
         "spin_x" => MotionPreset::SpinX,
