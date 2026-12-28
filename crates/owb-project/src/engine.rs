@@ -1006,6 +1006,19 @@ impl ProjectEngine {
         &self.project
     }
 
+    /// Override the transport tempo and loop flag the engine renders with — the preview
+    /// editor's unsaved bpm / loop edits (`project_transport`). The file is untouched:
+    /// `project_save` writes the same values when the document is saved. A non-finite or
+    /// non-positive `bpm` is refused and changes nothing.
+    pub fn set_transport(&mut self, bpm: f64, looping: bool) -> Result<(), String> {
+        if !(bpm.is_finite() && bpm > 0.0) {
+            return Err(format!("bpm {bpm} is not a finite positive number"));
+        }
+        self.project.bpm = bpm;
+        self.project.looping = looping;
+        Ok(())
+    }
+
     /// The document mixer notes, one line per oscillation in document order: a `stream`
     /// channel-B source is Rack-only and a `mute` silences the output. A consumer prints
     /// these once per project (never per frame).
@@ -4133,5 +4146,26 @@ mod tests {
             engine.cue_osc[0] >= 2,
             "the scene override compiled a variant of oscillation `b`"
         );
+    }
+
+    /// `set_transport` is the preview editor's unsaved bpm / loop override: it moves the
+    /// engine's transport without touching the cue list, and refuses a bad bpm.
+    #[test]
+    fn set_transport_sets_bpm_and_looping_and_rejects_a_bad_bpm() {
+        let mut engine = plain_engine();
+        engine.set_transport(90.0, true).expect("a valid bpm");
+        assert_eq!(engine.project.bpm, 90.0);
+        assert!(engine.project.looping);
+        engine.set_transport(140.0, false).expect("a valid bpm");
+        assert_eq!(engine.project.bpm, 140.0);
+        assert!(!engine.project.looping);
+        assert!(engine.set_transport(0.0, true).is_err());
+        assert!(engine.set_transport(f64::NAN, true).is_err());
+        assert!(engine.set_transport(f64::INFINITY, true).is_err());
+        assert_eq!(
+            engine.project.bpm, 140.0,
+            "a refused override changes nothing"
+        );
+        assert!(!engine.project.looping);
     }
 }

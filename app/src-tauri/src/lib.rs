@@ -3055,6 +3055,16 @@ impl Engine {
         self.project.as_ref().map(|session| &session.project)
     }
 
+    /// Preview-only transport override for the open document's engine: bpm and loop
+    /// from the SEQ deck before SAVE (the file and the parsed document stay as read;
+    /// `project_save` writes the deck's values when the user saves).
+    pub fn project_transport(&mut self, bpm: f64, looping: bool) -> Result<(), String> {
+        let Some(session) = self.project.as_mut() else {
+            return Err("project: no document is open".to_string());
+        };
+        session.engine.set_transport(bpm, looping)
+    }
+
     /// Render one beat of the open project to its RGB8 image and metadata — the body
     /// [`Engine::project_frame_raw`] wraps, and the frame the preview thread pushes
     /// through its RGBA8 transport (`preview.rs`).
@@ -3135,10 +3145,18 @@ impl Engine {
             .iter()
             .position(|osc| osc.name == resolved_osc)
             .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {resolved_osc:?}"))?;
-        let cue_start = session.project.cue_start_beats(cue_index);
-        let total_beats = session.project.total_beats();
-        let bpm = session.project.bpm;
-        let looping = session.project.looping;
+        // Transport values come from the engine's project: `project_transport` overrides
+        // the engine's bpm / looping for the preview before SAVE (the parsed document and
+        // the file are untouched until `project_save` carries the deck's values).
+        let (cue_start, total_beats, bpm, looping) = {
+            let transport = session.engine.project();
+            (
+                transport.cue_start_beats(cue_index),
+                transport.total_beats(),
+                transport.bpm,
+                transport.looping,
+            )
+        };
         let profile_name = match &req.profile {
             Some(name) => name.clone(),
             // `owb project render` plays one profile for the whole set: the first cue's.
@@ -4324,6 +4342,13 @@ enum Job {
         reply: mpsc::Sender<Result<ProjectDoc, String>>,
     },
     ProjectRender(ProjectRenderRequest, mpsc::Sender<Result<Vec<u8>, String>>),
+    /// Preview-only transport override: bpm / loop of the open document's engine (no
+    /// file write).
+    ProjectTransport {
+        bpm: f64,
+        looping: bool,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     ProjectTrigger {
         beat: f64,
         trigger: Trigger,
@@ -4445,6 +4470,11 @@ impl EngineHandle {
                         Job::ProjectRender(req, reply) => {
                             guarded(&mut engine, "project_render", reply, |e| {
                                 e.project_frame_raw(&req)
+                            })
+                        }
+                        Job::ProjectTransport { bpm, looping, reply } => {
+                            guarded(&mut engine, "project_transport", reply, |e| {
+                                e.project_transport(bpm, looping)
                             })
                         }
                         Job::ProjectTrigger {
@@ -4688,6 +4718,23 @@ async fn project_save(
     on_worker(&handle, move |reply| Job::ProjectSave {
         path,
         edits,
+        reply,
+    })
+    .await?
+}
+
+/// Preview-only transport override: the SEQ deck's bpm / loop edits applied to the open
+/// document's engine without writing the file (the preview follows the deck before SAVE;
+/// `project_save` writes the same values when the user saves).
+#[tauri::command]
+async fn project_transport(
+    handle: State<'_, EngineHandle>,
+    bpm: f64,
+    looping: bool,
+) -> Result<(), String> {
+    on_worker(&handle, move |reply| Job::ProjectTransport {
+        bpm,
+        looping,
         reply,
     })
     .await?
@@ -5710,6 +5757,7 @@ pub fn run() {
             osc_save,
             project_open,
             project_save,
+            project_transport,
             project_render,
             project_trigger,
             live_start,
@@ -10069,6 +10117,17 @@ mod tests {
             { "on": {"note": 37}, "action": "goto", "cue": "a", "quantise": "now" }
         ]
     }"#;
+
+    /// `project_transport` is the preview-only bpm/loop override: it refuses with no
+    /// document open instead of panicking or touching a project.
+    #[test]
+    fn project_transport_refuses_without_an_open_document() {
+        let mut engine = Engine::new();
+        let err = engine
+            .project_transport(120.0, true)
+            .expect_err("no document open");
+        assert!(err.contains("no document"), "{err}");
+    }
 
     #[test]
     fn project_save_keeps_rich_trigger_rows() {

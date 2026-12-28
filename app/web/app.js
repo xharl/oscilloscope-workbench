@@ -1409,8 +1409,13 @@
     }
   }
 
+  // Throttle for the playing readout pass (B03): the last time the project readouts ran
+  // from a playing header.
+  let lastProjectUiAt = 0;
+
   // One frame arrived on the channel: parse the header, acknowledge the frame, hand
-  // the buffer to the worker. No DOM here — live playback must not lay out.
+  // the buffer to the worker. No DOM here — live playback must not lay out (the one
+  // exception is the ~15 Hz project readout pass at the end, see below).
   function onPreviewMessage(gen, message) {
     if (gen !== pv.gen) return;
     const t0 = performance.now();
@@ -1466,7 +1471,16 @@
     const sendMs = performance.now() - t0;
     pv.lastSendMs = sendMs;
     if (state.profileLog) streamPerfNote(header, sendMs);
-    if (!header.playing) applyFrameHeaderToUi(header);
+    if (!header.playing) {
+      applyFrameHeaderToUi(header);
+      lastProjectUiAt = 0;
+    } else if (header.surface === 'project' && now - lastProjectUiAt >= 66) {
+      // While the SEQ preview plays, the readouts (beat, carriage, OSD, cue selection,
+      // Stage HUD) follow the pushed header too. The frame path itself stays DOM-free:
+      // this pass is throttled to ~15 Hz so steady-state playback keeps its T6 budget.
+      lastProjectUiAt = now;
+      applyProjectHeaderToUi(header);
+    }
   }
 
   // Keep JS transport state in step with the frames without writing the DOM.
@@ -6765,6 +6779,23 @@
     updateStageHud();
   }
 
+  // The deck's bpm / loop edits reach the open preview engine before SAVE: coalesced to
+  // one invoke per animation frame, fire-and-forget (a refusal only logs — the file is
+  // written by SAVE through `project_save`'s own bpm/looping edits).
+  let projectTransportRaf = 0;
+  function pushProjectTransport() {
+    if (projectTransportRaf) return;
+    projectTransportRaf = requestAnimationFrame(() => {
+      projectTransportRaf = 0;
+      const doc = wbp().doc;
+      if (!doc) return;
+      invoke('project_transport', {
+        bpm: clampWbBpm(wbp().bpm, doc.bpm),
+        looping: Boolean(wbp().looping),
+      }).catch((err) => logUi(`project_transport: ${errText(err)}`));
+    });
+  }
+
   function onSeqBpmInput(value) {
     const doc = wbp().doc;
     if (!doc) return;
@@ -6773,6 +6804,7 @@
     seqShowLcd('BPM', bpm.toFixed(1));
     wbMarkDirty();
     updateSeqTransportWidgets();
+    pushProjectTransport();
   }
 
   function toggleWbLoop() {
@@ -6786,6 +6818,7 @@
     updateSeqFoot(doc);
     updateSeqTransportWidgets();
     updateSeqLiveSub();
+    pushProjectTransport();
   }
 
   function cycleWbQuantise() {
@@ -7115,9 +7148,11 @@
       setText('#wbCueRead', `CUE ${seqPad2(cue.index + 1)} · ${cueLabel(cue).toUpperCase()}`);
       const meter = Array.isArray(doc.meter) && Number(doc.meter[0]) > 0 ? doc.meter : [4, 4];
       const barLen = Number(meter[0]) || 4;
-      const barNo = Math.floor(b / barLen) + 1;
-      const inBar = Math.floor(b - (barNo - 1) * barLen) + 1;
       const bars = Math.max(1, Math.ceil(totalT / barLen));
+      // Beat == total sits at the end of the last bar, not in a bar past the end.
+      const bBar = totalT > 0 ? Math.min(b, Math.max(0, totalT - 1e-6)) : b;
+      const barNo = Math.min(bars, Math.floor(bBar / barLen) + 1);
+      const inBar = Math.floor(bBar - (barNo - 1) * barLen) + 1;
       setText('#seqBarRead', `BAR ${barNo}.${inBar} / ${bars}`);
     }
     const frac = totalT > 0 ? Math.max(0, Math.min(1, b / totalT)) : 0;
@@ -8570,9 +8605,13 @@
     setText('#stageCue', `${curName} → ${nextName}`);
     setText('#stageTagScene', cue ? `SCENE ${seqPad2(cue.index + 1)} ${curName}`.toUpperCase() : 'NO PROJECT');
     setText('#stageBeat', `BEAT ${b.toFixed(2)}`);
-    const bars = Math.max(1, Math.round(total / 4));
-    const barNo = Math.floor(b / 4) + 1;
-    const inBar = b - (barNo - 1) * 4;
+    // Same meter as the SEQ readout (doc.meter, e.g. 3/4), not a hardcoded 4 beats a bar.
+    const stMeter = doc && Array.isArray(doc.meter) && Number(doc.meter[0]) > 0 ? doc.meter : [4, 4];
+    const stBarLen = Number(stMeter[0]) || 4;
+    const bars = Math.max(1, Math.ceil(total / stBarLen));
+    const bBar = total > 0 ? Math.min(b, Math.max(0, total - 1e-6)) : b;
+    const barNo = Math.min(bars, Math.floor(bBar / stBarLen) + 1);
+    const inBar = bBar - (barNo - 1) * stBarLen;
     setText('#stageBar', `BAR ${barNo}.${Math.floor(inBar) + 1} / ${bars}`);
     const quantEl = $('#wbQuantise');
     const liveQ = wbp().live && wbp().live.running ? wbp().live.quantise : null;
