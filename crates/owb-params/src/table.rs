@@ -30,6 +30,9 @@
 //! design only says ">0" or names the id (`cam.dist`, `cam.ortho_h`, `inst.glide`,
 //! `inst.keytrack`, `inst.deflection`, `motion.loop`, `motion.period_beats` upper
 //! bound, `render.preview_fps`, the `render.raster` choices from `app/web`).
+//! - **Mixer rows** (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`) are the
+//! Rack output stage's parameters (`docs/rack-mixer.md` §1): gains in dB with −60
+//! the off detent, fader 0…1, law a discrete selector (default `smooth`).
 //! - `step` did not exist on the old graph `ParamSpec`; the value here is the UI
 //! increment (angles in whole degrees, `scan.samples` in 1, sliders in 0.01 unless
 //! the app used something finer).
@@ -87,6 +90,9 @@ pub static SCAN_BUDGETS: [&str; 3] = ["length", "time_weight", "uniform"];
 /// `morph.mode` values (the graph morph node's `mode`: 0 pair, 1 auto, 2 single).
 pub static MORPH_MODES: [&str; 3] = ["pair", "auto", "single"];
 
+/// `mix.law` values — the mixer's crossfade laws, in the order the backend parses them.
+pub static MIX_LAWS: [&str; 3] = ["linear", "equal_power", "smooth"];
+
 /// `look.kind` values (the two `owb-sim` looks).
 pub static LOOK_KINDS: [&str; 2] = ["scope", "oracle"];
 
@@ -113,7 +119,7 @@ static SHOW_SCENES: [&str; 16] = [
 // ------------------------------------------------------------------------ table
 
 /// The built-in parameter registry (`docs/live-design.md` §4).
-pub static TABLE: [ParamSpec; 58] = [
+pub static TABLE: [ParamSpec; 62] = [
     // ------------------------------------------------------ signal, continuous
     ParamSpec::new(
         "source.height",
@@ -500,6 +506,39 @@ pub static TABLE: [ParamSpec; 58] = [
         ParamClass::Signal,
         true,
     ),
+    ParamSpec::new(
+        "mix.gain_a",
+        "A gain",
+        "dB",
+        -60.0,
+        12.0,
+        0.0,
+        0.1,
+        ParamClass::Signal,
+        true,
+    ),
+    ParamSpec::new(
+        "mix.gain_b",
+        "B gain",
+        "dB",
+        -60.0,
+        12.0,
+        0.0,
+        0.1,
+        ParamClass::Signal,
+        true,
+    ),
+    ParamSpec::new(
+        "mix.xfade",
+        "Crossfade",
+        "",
+        0.0,
+        1.0,
+        0.0,
+        0.01,
+        ParamClass::Signal,
+        true,
+    ),
     // -------------------------------------------------------- signal, stepped
     ParamSpec::stepped(
         "motion.preset",
@@ -572,6 +611,15 @@ pub static TABLE: [ParamSpec; 58] = [
         1,
         ParamClass::Signal,
         false,
+    ),
+    ParamSpec::stepped(
+        "mix.law",
+        "Crossfade law",
+        "",
+        &MIX_LAWS,
+        2,
+        ParamClass::Signal,
+        true,
     ),
     // ------------------------------------------------------ screen, continuous
     ParamSpec::new(
@@ -735,7 +783,7 @@ pub static TABLE: [ParamSpec; 58] = [
 
 /// The built-in table wrapped in a validated [`Registry`].
 ///
-/// Validation is cheap (58 entries, linear) and the table is a compile-time constant,
+/// Validation is cheap (62 entries, linear) and the table is a compile-time constant,
 /// so this cannot fail — the `expect` is guarded by the unit tests and would be a
 /// build-time bug, not user input.
 pub fn registry() -> Registry {

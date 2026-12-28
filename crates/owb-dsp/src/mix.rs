@@ -19,6 +19,13 @@
 //! paths call the same function per block — the parity between the two is an equality
 //! of the mixed samples. Non-finite samples and gains read as 0 (the repo's DSP rule:
 //! never let a NaN poison the stream).
+//!
+//! The Rack mixer's fader stage sits on top of the same arithmetic: [`FaderLaw`],
+//! [`fader`], [`db_to_gain`] and [`rack_gains`] turn the registry values (channel gains
+//! in dB, crossfade position and law, channel-B presence, mute) into a [`MixGains`]
+//! for [`mix_into`].
+
+use std::fmt;
 
 /// Gains of the mixer, one per channel of each source.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -181,6 +188,109 @@ impl RampedGains {
     }
 }
 
+/// The crossfade law: linear, equal-power (cos/sin) or smoothstep, selected by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FaderLaw {
+    /// `a = 1 − x`, `b = x` — constant gain: correlated material stays flat.
+    Linear,
+    /// `a = cos(x·π/2)`, `b = sin(x·π/2)` — constant power: the mixer-desk law.
+    EqualPower,
+    /// `s = x²(3 − 2x)`, `a = 1 − s`, `b = s` — smoothstep (the default): zero slope
+    /// at both ends, so there is no slope jump at an end stop.
+    #[default]
+    Smooth,
+}
+
+impl FaderLaw {
+    /// Canonical name, as the `mix.law` registry values spell it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            FaderLaw::Linear => "linear",
+            FaderLaw::EqualPower => "equal_power",
+            FaderLaw::Smooth => "smooth",
+        }
+    }
+
+    /// Parse a canonical law name; `None` for anything else.
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "linear" => Some(FaderLaw::Linear),
+            "equal_power" => Some(FaderLaw::EqualPower),
+            "smooth" => Some(FaderLaw::Smooth),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for FaderLaw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// Fader pair `(a, b)` for `x ∈ [0, 1]` under `law`.
+///
+/// All three laws give exactly `(1, 0)` at `x = 0` and `(0, 1)` at `x = 1`, so the
+/// default fader position (`xfade = 0`) is the identity for every law. `x` is clamped
+/// into `[0, 1]`; a non-finite `x` reads as `0` (the identity end).
+pub fn fader(law: FaderLaw, x: f32) -> (f32, f32) {
+    let x = if x.is_finite() {
+        x.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if x <= 0.0 {
+        return (1.0, 0.0);
+    }
+    if x >= 1.0 {
+        return (0.0, 1.0);
+    }
+    match law {
+        FaderLaw::Linear => (1.0 - x, x),
+        FaderLaw::EqualPower => {
+            let angle = x * std::f32::consts::FRAC_PI_2;
+            (angle.cos(), angle.sin())
+        }
+        FaderLaw::Smooth => {
+            let s = x * x * (3.0 - 2.0 * x);
+            (1.0 - s, s)
+        }
+    }
+}
+
+/// dB → linear gain: `db <= -60.0` (or non-finite) is `0.0` — the off detent — else
+/// `10^(db / 20)` (`0 dB` = 1.0, `−6.02 dB` = 0.5, `+6.02 dB` = 2.0, `+12 dB` ≈ 3.981).
+pub fn db_to_gain(db: f32) -> f32 {
+    if !db.is_finite() || db <= -60.0 {
+        0.0
+    } else {
+        10.0_f32.powf(db / 20.0)
+    }
+}
+
+/// The mixer gains for `(db_a, db_b, x, law, has_b, mute)`.
+///
+/// `shape` is `[g(db_a)·a, g(db_a)·a]` on both deflection channels and `music` is
+/// `[g(db_b)·b, g(db_b)·b]` (channel B's left lands on X and its right on Y through
+/// [`mix_into`]). `has_b == false` forces both music gains to `0` whatever the fader
+/// says; `mute == true` makes all four gains `0` (silence everywhere).
+pub fn rack_gains(
+    db_a: f32,
+    db_b: f32,
+    x: f32,
+    law: FaderLaw,
+    has_b: bool,
+    mute: bool,
+) -> MixGains {
+    if mute {
+        return MixGains::new([0.0, 0.0], [0.0, 0.0]);
+    }
+    let (a, b) = fader(law, x);
+    let shape = db_to_gain(db_a) * a;
+    let music = if has_b { db_to_gain(db_b) * b } else { 0.0 };
+    MixGains::new([shape, shape], [music, music]).sanitised()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,5 +431,179 @@ mod tests {
         }
         assert_eq!(ramp.current(), MixGains::SHAPE_ONLY);
         assert!(ramp.is_settled());
+    }
+
+    const LAWS: [FaderLaw; 3] = [FaderLaw::Linear, FaderLaw::EqualPower, FaderLaw::Smooth];
+
+    #[test]
+    fn fader_matches_the_spec_table() {
+        // (x, law, a, b) from the mixer design table.
+        let rows: &[(f32, FaderLaw, f32, f32)] = &[
+            (0.0, FaderLaw::Linear, 1.0, 0.0),
+            (0.25, FaderLaw::Linear, 0.75, 0.25),
+            (0.5, FaderLaw::Linear, 0.5, 0.5),
+            (0.75, FaderLaw::Linear, 0.25, 0.75),
+            (1.0, FaderLaw::Linear, 0.0, 1.0),
+            (0.0, FaderLaw::EqualPower, 1.0, 0.0),
+            (0.25, FaderLaw::EqualPower, 0.924, 0.383),
+            (0.5, FaderLaw::EqualPower, 0.707, 0.707),
+            (0.75, FaderLaw::EqualPower, 0.383, 0.924),
+            (1.0, FaderLaw::EqualPower, 0.0, 1.0),
+            (0.0, FaderLaw::Smooth, 1.0, 0.0),
+            (0.25, FaderLaw::Smooth, 0.844, 0.156),
+            (0.5, FaderLaw::Smooth, 0.5, 0.5),
+            (0.75, FaderLaw::Smooth, 0.156, 0.844),
+            (1.0, FaderLaw::Smooth, 0.0, 1.0),
+        ];
+        for &(x, law, want_a, want_b) in rows {
+            let (a, b) = fader(law, x);
+            assert!(
+                (a - want_a).abs() < 1e-3 && (b - want_b).abs() < 1e-3,
+                "{law:?} at x={x}: got ({a}, {b}), want ({want_a}, {want_b})"
+            );
+        }
+    }
+
+    #[test]
+    fn fader_endpoints_are_exact_for_every_law() {
+        for law in LAWS {
+            assert_eq!(fader(law, 0.0), (1.0, 0.0), "{law:?} at 0");
+            assert_eq!(fader(law, 1.0), (0.0, 1.0), "{law:?} at 1");
+        }
+    }
+
+    #[test]
+    fn fader_clamps_out_of_range_and_non_finite_x() {
+        for law in LAWS {
+            assert_eq!(fader(law, -0.5), (1.0, 0.0), "{law:?}");
+            assert_eq!(fader(law, 1.5), (0.0, 1.0), "{law:?}");
+            assert_eq!(fader(law, f32::NAN), (1.0, 0.0), "{law:?}");
+            assert_eq!(fader(law, f32::INFINITY), (1.0, 0.0), "{law:?}");
+            assert_eq!(fader(law, f32::NEG_INFINITY), (1.0, 0.0), "{law:?}");
+        }
+    }
+
+    #[test]
+    fn fader_law_names_round_trip() {
+        assert_eq!(FaderLaw::default(), FaderLaw::Smooth);
+        for law in LAWS {
+            assert_eq!(FaderLaw::parse(law.name()), Some(law));
+            assert_eq!(law.to_string(), law.name());
+        }
+        assert_eq!(FaderLaw::parse("linear "), None);
+        assert_eq!(FaderLaw::parse("Smooth"), None);
+        assert_eq!(FaderLaw::parse("cubic"), None);
+    }
+
+    #[test]
+    fn db_to_gain_matches_the_spec() {
+        assert_eq!(db_to_gain(-60.0), 0.0, "-60 dB is the off detent");
+        assert_eq!(db_to_gain(-60.5), 0.0, "below -60 is off");
+        assert_eq!(db_to_gain(-80.0), 0.0);
+        assert_eq!(db_to_gain(f32::NAN), 0.0, "NaN reads as off");
+        assert_eq!(db_to_gain(f32::INFINITY), 0.0, "non-finite reads as off");
+        assert_eq!(db_to_gain(f32::NEG_INFINITY), 0.0);
+
+        assert!((db_to_gain(0.0) - 1.0).abs() < 1e-6, "0 dB = unity");
+        assert!((db_to_gain(-6.0206) - 0.5).abs() < 1e-4, "-6.02 dB = 0.5");
+        assert!((db_to_gain(6.0206) - 2.0).abs() < 1e-4, "+6.02 dB = 2.0");
+        assert!((db_to_gain(12.0) - 3.981).abs() < 1e-3, "+12 dB ≈ 3.981");
+    }
+
+    #[test]
+    fn rack_gains_identity_at_default_for_every_law() {
+        for law in LAWS {
+            let g = rack_gains(0.0, 0.0, 0.0, law, false, false);
+            assert_eq!(g, MixGains::SHAPE_ONLY, "{law:?} with B absent");
+            let g = rack_gains(0.0, 12.0, 0.0, law, true, false);
+            assert_eq!(
+                g,
+                MixGains::SHAPE_ONLY,
+                "{law:?}: fader at 0 keeps B out even with B present"
+            );
+        }
+    }
+
+    #[test]
+    fn rack_gains_absent_b_forces_music_zero() {
+        for law in LAWS {
+            for x in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let g = rack_gains(0.0, 12.0, x, law, false, false);
+                assert_eq!(g.music, [0.0, 0.0], "{law:?} at x={x}");
+                let (a, _) = fader(law, x);
+                assert!((g.shape[0] - a).abs() < 1e-6, "{law:?} at x={x}: {g:?}");
+                assert_eq!(g.shape[1], g.shape[0], "both deflection channels");
+            }
+        }
+    }
+
+    #[test]
+    fn rack_gains_applies_db_gains_and_the_law() {
+        // Unity A, +6.02 dB (×2) B, fader at the midpoint: the law sets both sides.
+        let g = rack_gains(0.0, 6.0206, 0.5, FaderLaw::Smooth, true, false);
+        assert!((g.shape[0] - 0.5).abs() < 1e-5);
+        assert!((g.shape[1] - 0.5).abs() < 1e-5);
+        assert!((g.music[0] - 1.0).abs() < 1e-4);
+        assert!((g.music[1] - 1.0).abs() < 1e-4);
+
+        let g = rack_gains(0.0, 0.0, 0.5, FaderLaw::EqualPower, true, false);
+        let half_power = std::f32::consts::FRAC_1_SQRT_2;
+        assert!((g.shape[0] - half_power).abs() < 1e-6);
+        assert!((g.shape[1] - half_power).abs() < 1e-6);
+        assert!((g.music[0] - half_power).abs() < 1e-6);
+        assert!((g.music[1] - half_power).abs() < 1e-6);
+
+        // -6.02 dB is ×0.5 on A; the off detent silences each channel in turn.
+        let g = rack_gains(-6.0206, 0.0, 0.0, FaderLaw::Linear, true, false);
+        assert!((g.shape[0] - 0.5).abs() < 1e-4);
+        assert!((g.shape[1] - 0.5).abs() < 1e-4);
+        assert_eq!(g.music, [0.0, 0.0], "fader at 0: B is out");
+
+        let g = rack_gains(-60.0, 0.0, 0.0, FaderLaw::Smooth, true, false);
+        assert_eq!(g.shape, [0.0, 0.0], "A off detent");
+        let g = rack_gains(0.0, -60.0, 1.0, FaderLaw::Smooth, true, false);
+        assert_eq!(g.music, [0.0, 0.0], "B off detent");
+        assert_eq!(g.shape, [0.0, 0.0], "fader at 1: A is out");
+    }
+
+    #[test]
+    fn rack_gains_feed_mix_into_with_music_left_on_x() {
+        let g = rack_gains(0.0, 0.0, 0.5, FaderLaw::Linear, true, false);
+        assert_eq!(g, MixGains::new([0.5, 0.5], [0.5, 0.5]));
+        let mut xy = vec![1.0, 1.0];
+        mix_into(&mut xy, &[0.25, -0.75], g);
+        // X = shape_x·0.5 + left·0.5; Y = shape_y·0.5 + right·0.5.
+        assert!((xy[0] - 0.625).abs() < 1e-6, "B left lands on X: {xy:?}");
+        assert!((xy[1] - 0.125).abs() < 1e-6, "B right lands on Y: {xy:?}");
+    }
+
+    #[test]
+    fn rack_gains_mute_zeroes_all_four_gains() {
+        let silent = MixGains::new([0.0, 0.0], [0.0, 0.0]);
+        for law in LAWS {
+            for has_b in [false, true] {
+                let g = rack_gains(6.0, 12.0, 0.5, law, has_b, true);
+                assert_eq!(g, silent, "{law:?} has_b={has_b}");
+            }
+        }
+        // A muted mix is exact silence even with both sources present.
+        let mut xy = vec![0.5, -0.5];
+        let g = rack_gains(0.0, 0.0, 0.5, FaderLaw::Smooth, true, true);
+        mix_into(&mut xy, &[0.25, 0.25], g);
+        assert_eq!(xy, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn law_switch_is_a_new_ramp_target() {
+        let linear = rack_gains(0.0, 0.0, 0.5, FaderLaw::Linear, true, false);
+        let mut ramp = RampedGains::new(linear, 4);
+        let equal_power = rack_gains(0.0, 0.0, 0.5, FaderLaw::EqualPower, true, false);
+        ramp.set(equal_power);
+        assert!(!ramp.is_settled(), "a law change ramps like a gain change");
+        let mut last = ramp.current();
+        while !ramp.is_settled() {
+            last = ramp.next();
+        }
+        assert_eq!(last, equal_power, "lands exactly on the new law's gains");
     }
 }
