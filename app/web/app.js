@@ -1010,6 +1010,14 @@
     rp.error = null;
     rp.running = false;
     rp.status = null;
+    if (state.customGraph) {
+      // The play thread compiles its graph from source + values: a custom graph is
+      // preview-only until the play request carries one (B30).
+      rp.error = 'custom graph \u2014 preview only';
+      updateRackAudioLine();
+      logUi('custom graph: preview only (the plate graph is what plays)');
+      return;
+    }
     rp.muted = Boolean(state.mix.mute);
     rp.deviceLabel = rackPlayDeviceLabel();
     updateRackAudioLine();
@@ -2328,6 +2336,13 @@
   // path until those surfaces take over.
   function showError(msg, idOrPanel) {
     const text = String(msg);
+    // Every error reaches the drawer's session log too (B47): banner-only paths used to
+    // skip it. A repeat of the previous error (a per-frame preview error) is not re-logged.
+    const logLine = text.slice(0, 90);
+    const topLog = state.logs && state.logs[0];
+    if (state.lastError !== text && !(topLog && topLog.err && topLog.line === logLine)) {
+      pushLogError(text);
+    }
     state.lastError = text;
     if (rackSurfaceVisible()) {
       const panel = (idOrPanel && /^[A-G]$/.test(String(idOrPanel)))
@@ -3951,6 +3966,8 @@
         size: 40,
         format: (v) => Number(v).toFixed(1),
         lcd: seqUi.lcd,
+        // SEQ deck knobs have no document default to reset to (right-click is a no-op).
+        onContextMenu: () => {},
         onInput: (v) => onSeqCueTransitionInput('beats', v),
       });
       beatsSlot.appendChild(k.el);
@@ -3969,6 +3986,7 @@
         format: (v) => Number(v).toFixed(1),
         unit: 'b',
         lcd: seqUi.lcd,
+        onContextMenu: () => {},
         onInput: (v) => onSeqCueLenInput(v),
       });
       lenSlot.appendChild(k.el);
@@ -3986,6 +4004,7 @@
         size: 34,
         format: (v) => Number(v).toFixed(1),
         lcd: seqUi.lcd,
+        onContextMenu: () => {},
         onInput: (v) => onSeqBpmInput(v),
       });
       k.el.id = 'wbBpm';
@@ -4836,6 +4855,22 @@
 
   // Clear the learn UI; `silent` keeps the backend arm untouched (used when the
   // backend already completed or refused the learn).
+  // The LCD readout returns to its idle state after a learn arm ends without a binding
+  // (cancel or refusal): it used to stay on `… move a CC` (B17).
+  function restoreLcdIdleAfterLearn() {
+    if (!rackUi.lcd) return;
+    rackUi.lcdIdle = true;
+    if (rackUi.lcdIdleTimer) {
+      clearTimeout(rackUi.lcdIdleTimer);
+      rackUi.lcdIdleTimer = 0;
+    }
+    if (state.lcdTarget && state.lcdTarget.kind === 'param') {
+      const spec = paramSpecs.get(state.lcdTarget.id);
+      if (spec) { showLcdParam(spec, paramValueOf(spec)); return; }
+    }
+    updateRackLcdFrame();
+  }
+
   function cancelCcLearn(silent = false) {
     const had = ccUi.learn;
     ccUi.learnSeq++;
@@ -4844,10 +4879,11 @@
     if (!had) return;
     const pc = plateControls.get(had.id);
     if (pc && pc.handle && typeof pc.handle.setPending === 'function') pc.handle.setPending(null);
-    if (!silent) {
-      invoke('midi_learn', { id: null }).catch(() => {});
-      logUi('MIDI learn cancelled');
-    }
+    // Always disarm the backend arm, even on a silent re-target (B31): a stale arm bound
+    // the next CC to the old knob with no UI polling.
+    invoke('midi_learn', { id: null }).catch(() => {});
+    if (!silent) logUi('MIDI learn cancelled');
+    restoreLcdIdleAfterLearn();
   }
 
   function finishCcLearn(result) {
@@ -5487,6 +5523,10 @@
     if (!renderUi.dest) return;
     if (renderUi.source === 'project' && !renderProjectPath()) return;
     const job = renderJobObject();
+    if (renderUi.source === 'rack' && state.customGraph) {
+      setRenderResult('custom graph \u2014 preview only (the Rack render uses the plate graph)', 'warn');
+      return;
+    }
     if (!job.wav && !job.video && !job.png) {
       setRenderResult('nothing to render: choose a destination first', 'warn');
       return;
@@ -5983,7 +6023,7 @@
       // Rack keyboard map: L toggles the loop, M the output mute, S opens Settings.
       if (e.code === 'KeyL' && !e.shiftKey) {
         e.preventDefault();
-        if (state.workbench) toggleWbLoop();
+        if (state.workbench) { if (!liveActive()) toggleWbLoop(); }
         else toggleLoop();
         return;
       }
@@ -6010,6 +6050,12 @@
       }
       // The project workbench (#30) owns the same keys while it is the visible screen.
       if (state.workbench) {
+        // The live run owns the transport: cue seeking / jumping is refused while LIVE
+        // (B25); Space still reaches wbTogglePlay (start/stop).
+        if (liveActive() && (e.code === 'ArrowLeft' || e.code === 'ArrowRight' || e.code === 'Home' || /^Digit[3-9]$/.test(e.code))) {
+          e.preventDefault();
+          return;
+        }
         if (e.code === 'Space') {
           e.preventDefault();
           wbTogglePlay();
@@ -6325,10 +6371,8 @@
 
   async function openOsc(path) {
     if (state.workbench && !confirmDiscard()) return;
-    if (state.playing) {
-      state.playing = false;
-      pushPlayingState('rack');
-    }
+    if (state.workbench) discardSeqDoc();
+    stopRackTransportForLoad();
     const res = await invoke('osc_open', { path });
     const osc = (res && res.oscillation) || {};
     const mix = (res && res.mix) || osc.mix || null;
@@ -6393,6 +6437,8 @@
         return;
       }
       if (state.workbench && !confirmDiscard()) return;
+      if (state.workbench) discardSeqDoc();
+      stopRackTransportForLoad();
       const text = await invoke('load_project', { path });
       let parsed;
       try {
@@ -6410,10 +6456,6 @@
       state.projectPath = path;
       state.projectName = path.split(/[\\/]/).pop() || 'project.owbproj';
       state.frame = 0;
-      if (state.playing) {
-        state.playing = false;
-        pushPlayingState('rack');
-      }
       if (state.workbench) {
         await setWorkbench(false);
         await waitForRackIdle();
@@ -6573,6 +6615,36 @@
     if (!wbp().dirty) return true;
     if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true;
     return window.confirm('Discard unsaved changes?');
+  }
+
+  // Accepted discard: forget the dirty SEQ document before another file loads (B27) —
+  // loading a .osc / graph JSON from SEQ used to leave the old dirty doc reachable.
+  function discardSeqDoc() {
+    const p = wbp();
+    p.doc = null;
+    p.dirty = false;
+    p.bpm = 120;
+    p.looping = false;
+    p.triggers = [];
+    p.triggersKey = '';
+    p.cueLengthBeats = [];
+    p.cue = 0;
+    p.page = 0;
+    p.selCue = -1;
+    p.metaCue = -1;
+    p.sceneUiCue = -1;
+    p.beat = 0;
+    p.sceneOverrides = {};
+    p.live = null;
+    if (p.statusFlashTimer) { clearTimeout(p.statusFlashTimer); p.statusFlashTimer = 0; }
+    p.statusFlash = '';
+  }
+
+  // Loading another document stops the audible Rack thread (B09): it used to keep
+  // playing behind the newly opened file / graph.
+  function stopRackTransportForLoad() {
+    if (state.playing) stopPlay(false);
+    stopRackPlayAudio();
   }
 
   function wbMarkDirty() {
@@ -6776,7 +6848,7 @@
   function liveControlsDisabled(disabled) {
     // #wbBpm too (#109): Go live reads the tempo once at start; editing it during a run
     // changed the field but not the transport (readout stayed on the old bpm).
-    for (const sel of ['#wbClock', '#wbMidiPort', '#wbOscPort', '#wbQuantise', '#wbDevice', '#wbDry', '#wbRefreshPorts', '#wbRewind', '#wbPlay', '#wbBeat', '#wbMusic', '#wbMixShape', '#wbMixMusic']) {
+    for (const sel of ['#wbClock', '#wbMidiPort', '#wbOscPort', '#wbQuantise', '#wbDevice', '#wbDry', '#wbRefreshPorts', '#wbRewind', '#wbPrev', '#wbNext', '#wbPlay', '#wbBeat', '#wbMusic', '#wbMixShape', '#wbMixMusic']) {
       const el = $(sel);
       if (el) el.disabled = disabled;
     }
@@ -7080,6 +7152,9 @@
       }
     } catch (err) {
       if (gen !== wbp().liveGen) return;
+      // A refused stop must not leave the strip stuck in LIVE (B32): clear the local
+      // running flag; the banner carries the reason.
+      wbp().live = Object.assign({}, wbp().live || {}, { running: false, error: errText(err) });
       wbShowError(errText(err));
     }
     if (gen !== wbp().liveGen) return;
@@ -7499,7 +7574,14 @@
     const storedBeats = Number.isFinite(Number(cue.transitionStoredBeats))
       ? Number(cue.transitionStoredBeats)
       : Number(cue.transitionBeats);
-    if (seqUi.beatsKnob) seqUi.beatsKnob.setValue(storedBeats, { raw: true });
+    if (seqUi.beatsKnob) {
+      // A loaded transition may span more than the default 64-beat max: raise the knob's
+      // bound instead of silently truncating it on the next edit (B29).
+      if (typeof seqUi.beatsKnob.setMax === 'function') {
+        seqUi.beatsKnob.setMax(Math.max(64, Math.ceil(storedBeats)));
+      }
+      seqUi.beatsKnob.setValue(storedBeats, { raw: true });
+    }
     if (seqUi.lenKnob) seqUi.lenKnob.setValue(Number(cue.lengthBeats), { raw: true });
     setText('#seqCueStart', Number(cue.startBeat).toFixed(2));
     setText('#seqCueEnd', Number(cue.endBeat).toFixed(2));
@@ -7932,10 +8014,39 @@
     }
     seqEdits.inflight = true;
     const gen = seqEdits.gen;
+    // What this request carries (or left in the doc): fields that move while the request
+    // is in flight must survive the reply (B10).
+    const sentSig = {
+      bpm: JSON.stringify(wbp().bpm),
+      looping: JSON.stringify(wbp().looping),
+      triggers: JSON.stringify((wbp().triggers || []).map(triggerDoc)),
+    };
     try {
       const next = await invoke('project_save', { path: doc.path, edits });
       if (gen !== seqEdits.gen) return;
+      const localNow = {
+        bpm: wbp().bpm,
+        looping: wbp().looping,
+        triggers: wbp().triggers,
+        sig: {
+          bpm: JSON.stringify(wbp().bpm),
+          looping: JSON.stringify(wbp().looping),
+          triggers: JSON.stringify((wbp().triggers || []).map(triggerDoc)),
+        },
+      };
       applyProjectDoc(next, item.opts || {});
+      const keptBpm = localNow.sig.bpm !== sentSig.bpm;
+      const keptLoop = localNow.sig.looping !== sentSig.looping;
+      const keptTrig = localNow.sig.triggers !== sentSig.triggers;
+      if (keptBpm) wbp().bpm = localNow.bpm;
+      if (keptLoop) wbp().looping = localNow.looping;
+      if (keptTrig) wbp().triggers = localNow.triggers;
+      if (keptBpm || keptLoop || keptTrig) {
+        wbp().dirty = true;
+        if (keptBpm || keptLoop) updateSeqTransportWidgets();
+        if (keptTrig) renderTriggerRows();
+        refreshSeqStatus();
+      }
     } catch (err) {
       if (gen !== seqEdits.gen) return;
       // The file (and the open document) are unchanged: snap the widgets back first,
@@ -8457,8 +8568,8 @@
         if (!target) return false;
       }
       const ext = sourceExt(target);
-      if (ext === 'json' || ext === 'owbproj') {
-        wbShowError('Refusing to save a .owb project over a graph JSON path');
+      if (ext === 'json' || ext === 'owbproj' || ext === 'osc') {
+        wbShowError('Refusing to save a .owb project over a graph JSON or .osc path');
         return false;
       }
       const bpm = clampWbBpm(wbp().bpm, doc.bpm);
@@ -8770,6 +8881,7 @@
       if (e.target === sheet) setTrigSheet(false);
     });
     $('#wbAddTrigger').addEventListener('click', () => {
+      if (!wbp().doc) return; // no project: no row, no dirty, no discard prompt (B36)
       wbp().triggers.push({
         raw: undefined, passThrough: false, kind: 'note', value: 60, action: 'next', cue: '', cueKind: 'index', summary: '',
       });
@@ -8826,6 +8938,7 @@
 
     // Rail: click a module to select + seek.
     $('#seqRail').addEventListener('click', (e) => {
+      if (liveActive()) return; // the live run owns the transport (B25)
       const mod = e.target && e.target.closest ? e.target.closest('.sd-mod') : null;
       if (!mod) return;
       selectCue(Number(mod.dataset.index));

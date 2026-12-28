@@ -405,7 +405,7 @@
       if (disabled) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
       e.preventDefault();
-      drag = { id: e.pointerId, y: e.clientY, acc: value, start: value, moved: false };
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, acc: value, start: value, moved: false };
       try { knobEl.setPointerCapture(e.pointerId); } catch (err) { /* older engines */ }
       knobEl.classList.add('is-dragging');
       knobEl.focus({ preventScroll: true });
@@ -413,12 +413,17 @@
 
     knobEl.addEventListener('pointermove', function (e) {
       if (!drag || e.pointerId !== drag.id) return;
+      // Vertical (up = increase) or horizontal (right = increase) travel both drive
+      // the value; the dominant axis wins so a diagonal drag does not double-count.
       var dy = drag.y - e.clientY;
-      if (dy === 0) return;
+      var dx = e.clientX - drag.x;
+      if (dy === 0 && dx === 0) return;
+      drag.x = e.clientX;
       drag.y = e.clientY;
       drag.moved = true;
       var span = max > min ? max - min : 0;
-      var dv = (dy / 200) * span * (e.shiftKey ? 0.1 : 1);
+      var travel = Math.abs(dy) >= Math.abs(dx) ? dy : dx;
+      var dv = (travel / 200) * span * (e.shiftKey ? 0.1 : 1);
       drag.acc = clamp(drag.acc + dv, min, max);
       var next = snapClamp(drag.acc, unitFor(e.shiftKey));
       applyUser(next, { input: true });
@@ -438,6 +443,12 @@
 
     knobEl.addEventListener('keydown', function (e) {
       if (disabled) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        openEditor();
+        return;
+      }
       var dir = 0;
       var jump = null;
       switch (e.key) {
@@ -494,8 +505,7 @@
       return true;
     }
 
-    knobEl.addEventListener('dblclick', function (e) {
-      e.preventDefault();
+    function openEditor() {
       if (disabled) return;
       var initial = String(fmt(value));
       if (typeof desc.onEdit === 'function') {
@@ -503,6 +513,16 @@
       } else if (desc.lcd && typeof desc.lcd.typeValue === 'function') {
         desc.lcd.typeValue({ initial: initial, onCommit: commitText });
       }
+    }
+
+    knobEl.addEventListener('dblclick', function (e) {
+      e.preventDefault();
+      openEditor();
+    });
+    // The value slot click is the documented second way into exact entry.
+    valueEl.addEventListener('click', function (e) {
+      e.stopPropagation();
+      openEditor();
     });
 
     var handle = {
@@ -512,6 +532,16 @@
       arc: scale.arc,
       getValue: function () { return value; },
       setValue: function (v, opts) { return setValueSilent(v, Boolean(opts && opts.raw)); },
+      // Grow the range for a loaded document value (e.g. a transition longer than the
+      // default max): raises the bound so setValue no longer truncates it.
+      setMax: function (m) {
+        m = num(m, max);
+        if (!(m > max)) return handle;
+        max = m;
+        if (value > max) { value = max; render(); }
+        knobEl.setAttribute('aria-valuemax', String(max));
+        return handle;
+      },
       // Value-slot text override (MIDI learn shows `LEARN …`); null restores the value.
       setPending: function (text) {
         var next = text === null || text === undefined ? null : String(text);
