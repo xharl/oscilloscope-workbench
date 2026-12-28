@@ -174,10 +174,20 @@
       applyMs: 0,
       // Show scene overrides: cue index -> { exposure, bloom, halo, persistence }.
       // Screen-class look edits only the preview; they ride on `project_render`'s
-      // exposure/bloom/halo/persistence override fields.
+      // exposure/bloom/halo/persistence override fields for a cue with no scene.
       sceneOverrides: {},
       sceneUiCue: -1, // cue index the scene form currently shows (refresh guard)
       metaCue: -1,    // cue index the readouts were last refreshed for
+      // SEQ deck state: nine-module page, selected module, trigger-doc cache key and
+      // ruler cache key (rebuild only when their document data changes).
+      page: 0,
+      selCue: -1,
+      triggersKey: '',
+      rulerKey: '',
+      // Transient success/status message on the SEQ status strip (returns to the
+      // canonical READY line after a short hold).
+      statusFlash: '',
+      statusFlashTimer: 0,
       // ── live playback (#31): the backend transport snapshot, polled ──
       live: null,       // last live_status reply; kept after Stop so the strip shows the final snapshot (#110)
       liveTimer: null,  // poll timer
@@ -349,6 +359,38 @@
     lastNote: null,
     noteTimer: 0,
   };
+  // SEQ deck widgets (built by buildSeqShell / buildSeqControls).
+  const seqUi = {
+    built: false,
+    lcd: null,
+    status: null,
+    crt: null,
+    rocker: null,
+    kindSw: null,
+    easeSw: null,
+    beatsKnob: null,
+    lenKnob: null,
+    bpmKnob: null,
+    loopKey: null,
+    quantKey: null,
+    sceneKnobs: {},
+    lookKnobs: {},
+    lcdIdle: true,
+    lcdIdleTimer: 0,
+    mixChip: null,
+  };
+  // Cue-field writes: coalesced per animation frame, serialized one `project_save`
+  // batch in flight, so a knob drag never races a second write to the same `.owb`.
+  const seqEdits = {
+    pending: new Map(), // key -> { build, opts }
+    raf: 0,
+    inflight: false,
+    gen: 0,
+  };
+  const SEQ_CUE_PAGE = 9;
+  const SEQ_KINDS = ['cut', 'blend', 'morph'];
+  const SEQ_EASES = ['linear', 'in', 'out', 'in_out'];
+  const SEQ_LOOK_CAPTION = 'SCREEN · PREVIEW ONLY · NEVER IN THE AUDIO';
   const plateControls = new Map(); // registry id -> { spec, kind, handle }
   const paramWriteQueue = new Map(); // registry id -> { spec, raw, opts } (one flush / rAF)
   let paramFlushRaf = 0;
@@ -1602,30 +1644,37 @@
     const screen = $('#wbScreen');
     if (screen && !screen.classList.contains('has-frame')) screen.classList.add('has-frame');
     const p = wbp();
+    const doc = p.doc;
     const meta = p.meta || {};
-    setText('#wbOsdRes', `${header.previewRes}²`);
-    setText('#wbOsdBeat', `B${p.beat.toFixed(2)}`);
+    const beat = Number(p.beat) || 0;
+    const total = Number(meta.totalBeats || (doc ? doc.totalBeats : 0)) || 0;
+    const cue = wbCueFor(beat);
+    const previewRes = Number(header.previewRes) || Number(meta.width) || 512;
+    const scopeFps = Number(header.scopeFps) || 60;
+    const frameN = Number(header.frameN) || (doc ? Number(doc.samplesPerFrame) : 1600) || 1600;
+    const frameIdx = Number(header.frame) || 0;
+    const bpm = Number(header.bpm) || (doc ? Number(doc.bpm) : 120) || 120;
+    const seconds = bpm > 0 ? (beat * 60) / bpm : 0;
+    setText('#wbOsdRes', `${previewRes}²`);
+    setText('#wbOsdBeat', `BEAT ${beat.toFixed(2)}`);
+    setText('#wbOsdProfile', String((cue && cue.profile) || state.preview.profile || '').toUpperCase());
+    setText('#seqScopeHz', scopeFps.toFixed(2));
+    if (cue) setText('#wbOsdCue', `SCENE ${seqPad2(cue.index + 1)} · ${cueLabel(cue).toUpperCase()}`);
+    setText(
+      '#wbBeatLine',
+      `FRAME ${String(frameIdx).padStart(3, '0')} · ${seconds.toFixed(3)} S · ${frameN} SMP @ 96 KHZ`
+    );
     setText('#wbOsdMs', `${r(header.totalMs, 1)} ms`);
-    const total = Number(meta.totalBeats || 0) || 0;
-    setText('#wbBeatRead', `BEAT ${p.beat.toFixed(2)} / ${total.toFixed(2)}`);
-    const cue = wbCueFor(p.beat);
-    if (cue) {
-      setText('#wbCueRead', `CUE ${cue.index + 1} · ${cue.oscillation}`);
-      setText(
-        '#wbBeatLine',
-        `beat ${p.beat.toFixed(2)} / ${total.toFixed(1)} · cue ${cue.index + 1} · transition —`
-      );
-      if (p.metaCue !== cue.index) {
+    if (doc) {
+      updateSeqBeatUi(doc, beat, total, cue);
+      if (cue && p.metaCue !== cue.index) {
         p.metaCue = cue.index;
-        updateWorkbenchSelection(cue.index);
+        if (p.selCue !== cue.index) updateSeqSelection(cue.index);
       }
     }
-    setText('#wbOsdCue', String(cue ? cue.oscillation : '—').toUpperCase());
-    setText('#wbOsdProfile', String(state.preview.profile || '').toUpperCase());
-    refreshTransRead();
     if (state.stage.active) hideStageError();
     const slider = $('#wbBeat');
-    if (slider && document.activeElement !== slider) slider.value = String(p.beat);
+    if (slider && document.activeElement !== slider && doc) slider.value = String(beat);
     updateStatusContext();
     updateStageHud();
   }
@@ -2762,6 +2811,7 @@
       default:
         break;
     }
+    updateSeqFacts();
   }
 
   // `motion.preset = off` (the registry default) makes the motion amplitude, period and
@@ -3805,97 +3855,315 @@
     return section;
   }
 
-  // Show scene panel: the selected cue's preview parameters, rendered by the same
-  // registry row builder as the Rack (`buildParamRow` with a `wb` prefix so the DOM
-  // ids stay unique). The screen-class Look rows edit the preview for the cue the
-  // playhead is in; the signal rows are not shown until a cue-local override command
-  // exists.
-  function onSceneLookInput(spec, value, el, out) {
-    // Target the cue the frame is rendered from (same rule as `projectRequest`), not the
-    // last clicked cue: after a seek/playback the form may show a different cue (J4).
-    const cue = wbCueFor(wbp().beat);
-    if (!cue) return;
-    const key = spec.id.slice('look.'.length);
-    const index = cue.index;
-    const ov = wbp().sceneOverrides[index] || (wbp().sceneOverrides[index] = {});
-    ov[key] = value;
-    if (out) out.textContent = formatParamValue(spec, value);
-    renderProjectFrame(true);
+  // ── SEQ deck widgets (plate) ──────────────────────────────────────────
+  // The shell (LCD, nameplate keys, CRT, cue switches/knobs, status strip) is built
+  // once at init; the registry-bound scene/look knobs are built when `param_registry`
+  // arrives. Every writer below is safe to call before the widgets exist.
+  function seqEl(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text !== undefined && text !== null) el.textContent = String(text);
+    return el;
   }
 
-  function refreshSceneForm(index, cue, osc) {
-    const p = wbp();
-    if (p.sceneUiCue === index) return;
-    p.sceneUiCue = index;
-    const lookValues = {
-      'look.exposure': osc ? osc.exposure : undefined,
-      'look.bloom': osc ? osc.bloom : undefined,
-      'look.halo': osc ? osc.halo : undefined,
-      'look.persistence': osc ? osc.slowFrac : undefined,
-    };
-    for (const [id, raw] of Object.entries(lookValues)) {
-      const entry = sceneControls.get(id);
-      if (!entry) continue;
-      const key = id.slice('look.'.length);
-      const ov = p.sceneOverrides[index] || {};
-      const value = Number.isFinite(Number(ov[key]))
-        ? Number(ov[key])
-        : (Number.isFinite(Number(raw)) ? Number(raw) : entry.spec.default);
-      setControlValue(entry.spec, entry.el, entry.out, value);
+  function seqPad2(n) {
+    const v = Math.max(0, Math.round(Number(n) || 0));
+    return String(v).padStart(2, '0');
+  }
+
+  function buildSeqShell() {
+    const P = window.OWBPlate;
+    if (!P || !$('#seqSurface')) return;
+
+    const lcdSlot = $('#seqLcdSlot');
+    if (lcdSlot) {
+      const lcd = P.lcd({
+        key: 'BEAT 0.00',
+        value: '/ 0.0',
+        right: 'NO PROJECT',
+        editable: false,
+      });
+      lcd.el.id = 'seqLcd';
+      lcdSlot.appendChild(lcd.el);
+      const valWrap = lcd.el.querySelector('.pl-lv');
+      if (valWrap) valWrap.appendChild(seqEl('i', 'sd-cur'));
+      seqUi.lcd = lcd;
     }
+
+    const headR = $('#seqHeadR');
+    if (headR) {
+      const rocker = P.rocker({
+        id: 'surface',
+        label: 'Surface',
+        options: ['RACK', 'SEQ'],
+        value: 'SEQ',
+        onChange: (v) => switchSurface(v === 'RACK' ? 'rack' : 'show'),
+      });
+      rocker.el.id = 'seqRocker';
+      headR.appendChild(rocker.el);
+      seqUi.rocker = rocker;
+      const addKey = (id, label, onClick) => {
+        const k = P.keycap({ id, label, onClick });
+        headR.appendChild(k.el);
+        return k;
+      };
+      addKey('open', 'OPEN', () => openProject());
+      addKey('save', 'SAVE', () => saveProject());
+      addKey('render', 'RENDER', () => openRender());
+      const stageKey = P.keycap({ id: 'stage', label: 'STAGE', onClick: () => enterStage('show') });
+      stageKey.el.id = 'wbStage';
+      headR.appendChild(stageKey.el);
+    }
+
+    const crtSlot = $('#seqCrtSlot');
+    if (crtSlot) {
+      const empty = seqEl('div', 'screen-empty');
+      empty.id = 'wbEmpty';
+      empty.append(seqEl('div', 'boot-ring'), seqEl('span', null, 'NO PROJECT'));
+      const canvas = document.createElement('canvas');
+      canvas.id = 'wbCanvas';
+      canvas.width = 256;
+      canvas.height = 256;
+      canvas.setAttribute('aria-hidden', 'true');
+      const crt = P.crt({
+        size: 264,
+        children: [empty, canvas],
+        chinLeft: 'SCENE — · BEAT 0.00',
+        chinRight: '512² · IDEAL-DC · 60.00 HZ SCOPE',
+      });
+      crt.glass.id = 'wbScreen';
+      crtSlot.appendChild(crt.el);
+      // Rebuild the two chin lines with the legacy OSD ids (cue, beat, res, profile, Hz).
+      crt.chin.innerHTML = '';
+      const line1 = seqEl('span');
+      const cueEl = seqEl('b', null, 'SCENE —');
+      cueEl.id = 'wbOsdCue';
+      const beatEl = seqEl('span', null, 'BEAT 0.00');
+      beatEl.id = 'wbOsdBeat';
+      line1.append(cueEl, document.createTextNode(' · '), beatEl);
+      const line2 = seqEl('span');
+      const resEl = seqEl('span', null, '512²');
+      resEl.id = 'wbOsdRes';
+      const profEl = seqEl('span', null, 'IDEAL-DC');
+      profEl.id = 'wbOsdProfile';
+      const hzEl = seqEl('span', null, '60.00');
+      hzEl.id = 'seqScopeHz';
+      line2.append(
+        resEl, document.createTextNode(' · '), profEl,
+        document.createTextNode(' · '), hzEl, document.createTextNode(' HZ SCOPE')
+      );
+      crt.chin.append(line1, line2);
+      seqUi.crt = crt;
+    }
+
+    const kindSlot = $('#seqCueKindSlot');
+    if (kindSlot) {
+      const sw = P.switch({
+        id: 'seq.cue.kind',
+        label: 'Kind',
+        options: SEQ_KINDS.map((k) => k.toUpperCase()),
+        value: 'CUT',
+        size: 34,
+        onChange: (value, idx) => onSeqCueTransitionInput('kind', idx),
+      });
+      kindSlot.appendChild(sw.el);
+      seqUi.kindSw = sw;
+    }
+    const easeSlot = $('#seqCueEaseSlot');
+    if (easeSlot) {
+      const sw = P.switch({
+        id: 'seq.cue.ease',
+        label: 'Ease',
+        options: ['LIN', 'IN', 'OUT', 'IN_OUT'],
+        value: 'LIN',
+        size: 34,
+        onChange: (value, idx) => onSeqCueTransitionInput('ease', idx),
+      });
+      easeSlot.appendChild(sw.el);
+      seqUi.easeSw = sw;
+    }
+    const beatsSlot = $('#seqCueBeatsSlot');
+    if (beatsSlot) {
+      const k = P.knob({
+        id: 'seq.cue.beats',
+        label: 'Beats',
+        min: 0,
+        max: 64,
+        step: 0.25,
+        value: 0,
+        size: 40,
+        format: (v) => Number(v).toFixed(1),
+        lcd: seqUi.lcd,
+        onInput: (v) => onSeqCueTransitionInput('beats', v),
+      });
+      beatsSlot.appendChild(k.el);
+      seqUi.beatsKnob = k;
+    }
+    const lenSlot = $('#seqCueLenSlot');
+    if (lenSlot) {
+      const k = P.knob({
+        id: 'seq.cue.len',
+        label: 'Len',
+        min: 0.25,
+        max: 1024,
+        step: 0.25,
+        value: 8,
+        size: 40,
+        format: (v) => Number(v).toFixed(1),
+        unit: 'b',
+        lcd: seqUi.lcd,
+        onInput: (v) => onSeqCueLenInput(v),
+      });
+      lenSlot.appendChild(k.el);
+      seqUi.lenKnob = k;
+    }
+    const bpmSlot = $('#seqBpmSlot');
+    if (bpmSlot) {
+      const k = P.knob({
+        id: 'seq.bpm',
+        label: '',
+        min: 20,
+        max: 300,
+        step: 0.5,
+        value: 120,
+        size: 34,
+        format: (v) => Number(v).toFixed(1),
+        lcd: seqUi.lcd,
+        onInput: (v) => onSeqBpmInput(v),
+      });
+      k.el.id = 'wbBpm';
+      bpmSlot.appendChild(k.el);
+      seqUi.bpmKnob = k;
+    }
+    const loopSlot = $('#seqLoopSlot');
+    if (loopSlot) {
+      const k = P.keycap({
+        id: 'loop',
+        label: 'LOOP',
+        sub: 'L',
+        on: false,
+        onClick: () => toggleWbLoop(),
+      });
+      k.el.id = 'wbLoop';
+      loopSlot.appendChild(k.el);
+      seqUi.loopKey = k;
+    }
+    const quantSlot = $('#seqQuantSlot');
+    if (quantSlot) {
+      const k = P.keycap({
+        id: 'seq.quantise',
+        label: 'Q BEAT',
+        sub: 'Q',
+        onClick: () => cycleWbQuantise(),
+      });
+      k.el.id = 'seqQuantKey';
+      quantSlot.appendChild(k.el);
+      seqUi.quantKey = k;
+    }
+
+    const statusSlot = $('#seqStatusSlot');
+    if (statusSlot) {
+      const st = P.statusStrip({
+        led: true,
+        message: 'READY · NO PROJECT',
+        legend: true,
+        file: 'no project',
+        tempo: '',
+      });
+      st.el.id = 'seqStatus';
+      st.el.classList.add('sd-status');
+      statusSlot.appendChild(st.el);
+      const mix = seqEl('span', 'pl-mixread');
+      const mk = seqEl('span', 'pl-mk', 'MIX');
+      const mt = seqEl('span', 'pl-mixread-t', 'mix: off');
+      mix.append(mk, mt);
+      const leg = st.el.querySelector('.pl-leg');
+      if (leg) st.el.insertBefore(mix, leg);
+      else st.el.appendChild(mix);
+      seqUi.status = st;
+      seqUi.mixChip = { el: mix, text: mt };
+    }
+    seqUi.built = true;
   }
 
-  function buildSceneControls(byId) {
-    const root = $('#wbSceneForm');
-    if (!root) return;
-    sceneControls.clear();
-    root.innerHTML = '';
-    for (const block of SCENE_LAYOUT) {
-      const section = document.createElement('section');
-      section.className = 'rack-group';
-      section.dataset.sceneBlock = block.block;
-      const head = document.createElement('div');
-      head.className = 'group-head';
-      const name = document.createElement('span');
-      name.className = 'group-name';
-      name.textContent = block.title;
-      const chip = document.createElement('span');
-      chip.className = `class-chip ${block.block}`;
-      chip.textContent = block.note;
-      head.append(name, chip);
-      section.appendChild(head);
-      for (const id of block.ids) {
-        const spec = byId.get(id);
-        if (!spec) {
-          console.warn(`scene: registry has no ${id}`);
-          continue;
-        }
-        const row = buildParamRow(spec, {
-          prefix: 'wb',
-          register: false,
-          onInput: onSceneLookInput,
+  function seqKnobFormat(id, spec) {
+    if (id === 'motion.period_beats') return (v) => Number(v).toFixed(1);
+    return rackKnobFormat(spec);
+  }
+
+  function seqKnobUnit(id) {
+    return id === 'motion.period_beats' ? 'b' : '';
+  }
+
+  // Scene Signal: FIT / WARP / MOTION / PERIOD. A drag sets the selected cue's scene
+  // parameters (creating the scene on first use, see `onSeqSceneParamInput`).
+  function buildSeqControls() {
+    if (!seqUi.built) return;
+    const P = window.OWBPlate;
+    const sigRoot = $('#seqSignalGrid');
+    if (sigRoot) {
+      sigRoot.innerHTML = '';
+      seqUi.sceneKnobs = {};
+      const entries = [
+        ['fit.margin', 'Fit'],
+        ['warp.amount', 'Warp'],
+        ['motion.amp', 'Motion'],
+        ['motion.period_beats', 'Period'],
+      ];
+      for (const [id, label] of entries) {
+        const spec = paramSpecs.get(id);
+        if (!spec) continue;
+        const knob = P.knob({
+          id,
+          label,
+          min: spec.min,
+          max: spec.max,
+          step: spec.step,
           value: spec.default,
+          size: 46,
+          format: seqKnobFormat(id, spec),
+          unit: seqKnobUnit(id),
+          lcd: seqUi.lcd,
+          onInput: (v) => onSeqSceneParamInput(id, v),
         });
-        row.dataset.sceneClass = block.block;
-        section.appendChild(row);
-        sceneControls.set(id, {
-          spec,
-          el: row.querySelector('input, select'),
-          out: row.querySelector('output'),
-        });
+        sigRoot.appendChild(knob.el);
+        seqUi.sceneKnobs[id] = { spec, knob };
       }
-      root.appendChild(section);
     }
-
-    // If a document is already open when the registry arrives, fill the rows now.
-    const p = wbp();
-    const doc = p.doc;
-    if (doc && doc.cues[p.cue]) {
-      const cue = doc.cues[p.cue];
-      const osc = (doc.oscillations || []).find((o) => o.name === cue.oscillation) || null;
-      p.sceneUiCue = -1;
-      refreshSceneForm(p.cue, cue, osc);
+    const lookRoot = $('#seqLookGrid');
+    if (lookRoot) {
+      lookRoot.innerHTML = '';
+      seqUi.lookKnobs = {};
+      const entries = [
+        ['look.exposure', 'Exposure'],
+        ['look.bloom', 'Bloom'],
+        ['look.halo', 'Halation'],
+        ['look.persistence', 'Persistence'],
+      ];
+      for (const [id, label] of entries) {
+        const spec = paramSpecs.get(id);
+        if (!spec) continue;
+        const knob = P.knob({
+          id,
+          label,
+          min: spec.min,
+          max: spec.max,
+          step: spec.step,
+          value: spec.default,
+          size: 34,
+          format: seqKnobFormat(id, spec),
+          lcd: seqUi.lcd,
+          onInput: (v) => onSeqLookInput(id, v),
+        });
+        lookRoot.appendChild(knob.el);
+        seqUi.lookKnobs[id] = { spec, knob };
+      }
     }
+    if (wbp().doc) {
+      wbp().sceneUiCue = -1;
+      wbp().metaCue = -1;
+    }
+    updateSeqDoc();
   }
 
   // One `set_param` round trip per edit, and one in flight per parameter: a slider drag
@@ -4053,7 +4321,7 @@
     state.rackDirty = true;
     buildRackControls(registry);
     configureStaticParamControls();
-    buildSceneControls(paramSpecs);
+    buildSeqControls();
     applyParamValues(state.paramValues);
     seedRenderState(state.paramValues);
     syncMotionRows();
@@ -5656,6 +5924,7 @@
         else if (renderOpen()) { e.preventDefault(); closeRender(); }
         else if (settingsOpen()) { e.preventDefault(); closeSettings(); }
         else if (helpOpen()) { e.preventDefault(); setHelpOverlay(false); }
+        else if (trigSheetOpen()) { e.preventDefault(); setTrigSheet(false); }
         else if (drawerOpen) { e.preventDefault(); setDevDrawer(false); }
         else if (state.stage.active) { e.preventDefault(); exitStage(); }
         else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') e.target.blur();
@@ -5753,12 +6022,13 @@
       // Rack keyboard map: L toggles the loop, M the output mute, S opens Settings.
       if (e.code === 'KeyL' && !e.shiftKey) {
         e.preventDefault();
-        toggleLoop();
+        if (state.workbench) toggleWbLoop();
+        else toggleLoop();
         return;
       }
       if (e.code === 'KeyM' && !e.shiftKey) {
         e.preventDefault();
-        toggleMute();
+        if (!state.workbench) toggleMute();
         return;
       }
       if (e.code === 'KeyS' && !e.shiftKey) {
@@ -5795,6 +6065,10 @@
           e.preventDefault();
           if (liveActive()) wbLiveStop(true);
           else wbLiveStart();
+        } else if (/^Digit[3-9]$/.test(e.code) && !e.shiftKey) {
+          // 1 / 2 switch surface (above); 3..9 jump to that cue number on SEQ.
+          e.preventDefault();
+          selectCue(Number(e.code.slice(5)) - 1);
         }
         return;
       }
@@ -6309,12 +6583,21 @@
   // error banner and the Stage badge (C9).
   function wbMsg(msg) {
     logUi(msg);
+    // Success/status feedback flashes on the SEQ status strip, then returns to the
+    // canonical READY line (refreshed on a timer, see `seqFlash`).
+    if (state.workbench) seqFlash(String(msg));
   }
 
   function wbShowError(msg) {
-    wbMsg(msg);
+    logUi(msg);
     showError(msg);
     showStageError(msg);
+    if (wbp().statusFlashTimer) {
+      clearTimeout(wbp().statusFlashTimer);
+      wbp().statusFlashTimer = 0;
+    }
+    wbp().statusFlash = '';
+    if (state.workbench && seqUi.status) seqUi.status.setMessage(`ERROR · ${msg}`);
   }
 
   // J5: unsaved Show edits. `window.confirm` may be absent in a test mock; treat that
@@ -6328,6 +6611,7 @@
   function wbMarkDirty() {
     wbp().dirty = true;
     updateContextLabel();
+    refreshSeqStatus();
   }
 
   /// The cue covering `beat` — the same rule as `Project::locate` (wrap when looping,
@@ -6354,8 +6638,10 @@
     }
     const rackSurface = $('#rackSurface');
     if (rackSurface) rackSurface.hidden = state.workbench;
-    $('#workbench').hidden = !state.workbench;
+    const seqSurface = $('#seqSurface');
+    if (seqSurface) seqSurface.hidden = !state.workbench;
     if (rackUi.rocker) rackUi.rocker.setValue(state.workbench ? 'SEQ' : 'RACK');
+    if (seqUi.rocker) seqUi.rocker.setValue(state.workbench ? 'SEQ' : 'RACK');
     const modeBtn = $('#btnProjectView');
     if (modeBtn) {
       modeBtn.classList.toggle('show', state.workbench);
@@ -6373,11 +6659,12 @@
           : 'Project workbench — open a .owb'
       );
       if (wbp().doc) {
-        updateWorkbench();
+        updateSeqDoc();
         renderProjectFrame(true);
       } else {
-        // No Show frame to show: stop the Rack preview thread while the workbench
-        // (empty state) is in front.
+        // No SEQ frame to show: stop the preview thread while the deck (empty
+        // state) is in front.
+        updateSeqDoc();
         stopPreview();
       }
     } else {
@@ -6418,9 +6705,10 @@
       req.mixFrame = Math.max(0, Math.round(Number(ls.frames) || 0) - 1);
     }
     // Screen-class scene look overrides ride the existing `project_render`
-    // override fields for the cue the playhead is in.
+    // override fields for a cue with no scene (a scene's look is in the document and
+    // the frame renderer resolves it through `Project::appearance_at`).
     const cue = wbCueFor(wbp().beat);
-    const ov = cue ? wbp().sceneOverrides[cue.index] : null;
+    const ov = cue && !cue.scene ? wbp().sceneOverrides[cue.index] : null;
     if (ov) {
       for (const key of ['exposure', 'bloom', 'halo', 'persistence']) {
         if (Number.isFinite(Number(ov[key]))) req[key] = Number(ov[key]);
@@ -6445,14 +6733,6 @@
 
   // A BPM/LOOP edit changes no frame, so nothing re-renders: refresh the transport
   // readout in place, keeping the transition word of the last frame (#99).
-  function refreshTransRead() {
-    const el = $('#wbTransRead');
-    if (!el) return;
-    const trans = (el.textContent || 'CUT').split(' · ')[0] || 'CUT';
-    const bpm = Number(wbp().bpm) || 0;
-    el.textContent = `${trans} · ${bpm.toFixed(1)} BPM${wbp().looping ? ' · LOOP' : ''}`;
-  }
-
   // ── internal-clock transport ──────────────────────────────────────────
   // Playback advances in the preview thread (one deadline grid on the Rust side, see
   // preview.rs); the front end only owns pause/seek/stop and the readouts.
@@ -6494,23 +6774,27 @@
 
   function setProjectBeatUi() {
     const doc = wbp().doc;
-    const total = doc ? doc.totalBeats || 0 : 0;
+    const total = doc ? Number(doc.totalBeats) || 0 : 0;
+    const beat = Number(wbp().beat) || 0;
     const slider = $('#wbBeat');
-    const maxV = String(total);
-    if (slider.max !== maxV) slider.max = maxV;
-    if (document.activeElement !== slider && Number(slider.value) !== wbp().beat) {
-      slider.value = String(wbp().beat);
+    if (slider) {
+      const maxV = String(total);
+      if (slider.max !== maxV) slider.max = maxV;
+      if (document.activeElement !== slider && Number(slider.value) !== beat) {
+        slider.value = String(beat);
+      }
     }
-    setText('#wbBeatRead', `BEAT ${wbp().beat.toFixed(2)} / ${total.toFixed(2)}`);
-    const cue = wbCueFor(wbp().beat);
-    if (cue) {
-      setText('#wbCueRead', `CUE ${cue.index + 1} · ${cue.oscillation}`);
-      updateWorkbenchSelection(cue.index);
+    const cue = wbCueFor(beat);
+    if (doc) updateSeqBeatUi(doc, beat, total, cue);
+    else {
+      setText('#wbBeatRead', 'BEAT 0.00 / 0.00');
+      setText('#wbCueRead', 'CUE —');
     }
-    setText(
-      '#wbBeatLine',
-      `beat ${wbp().beat.toFixed(2)} / ${total.toFixed(1)} · cue ${cue ? cue.index + 1 : '—'} · transition —`
-    );
+    // Selection follows the playhead (click selects + seeks; a scrub or playback moves
+    // the selection to the cue under the carriage).
+    if (cue && wbp().selCue !== cue.index) {
+      updateSeqSelection(cue.index);
+    }
     updateStatusContext();
     updateWbTransport();
     updateStageHud();
@@ -6538,10 +6822,15 @@
   function liveControlsDisabled(disabled) {
     // #wbBpm too (#109): Go live reads the tempo once at start; editing it during a run
     // changed the field but not the transport (readout stayed on the old bpm).
-    for (const sel of ['#wbClock', '#wbMidiPort', '#wbOscPort', '#wbQuantise', '#wbDevice', '#wbDry', '#wbRefreshPorts', '#wbRewind', '#wbPlay', '#wbBeat', '#wbBpm', '#wbMusic', '#wbMixShape', '#wbMixMusic']) {
+    for (const sel of ['#wbClock', '#wbMidiPort', '#wbOscPort', '#wbQuantise', '#wbDevice', '#wbDry', '#wbRefreshPorts', '#wbRewind', '#wbPlay', '#wbBeat', '#wbMusic', '#wbMixShape', '#wbMixMusic']) {
       const el = $(sel);
       if (el) el.disabled = disabled;
     }
+    if (seqUi.bpmKnob) seqUi.bpmKnob.setDisabled(disabled || !wbp().doc);
+    if (seqUi.loopKey) seqUi.loopKey.setDisabled(disabled || !wbp().doc);
+    if (seqUi.quantKey) seqUi.quantKey.setDisabled(disabled || !wbp().doc);
+    // Cue-field writes are refused while a live run owns the transport.
+    seqSetCueControlsDisabled(disabled || !wbp().doc, disabled);
     const start = $('#wbLiveStart');
     const stop = $('#wbLiveStop');
     if (start) start.disabled = disabled || !wbp().doc;
@@ -6565,12 +6854,19 @@
       }
       line.classList.toggle('on', running);
     }
+    const lamp = $('#seqLiveLamp');
+    if (lamp) lamp.classList.toggle('is-on', running);
+    const start = $('#wbLiveStart');
+    if (start) {
+      start.classList.toggle('is-on', running);
+      start.setAttribute('aria-pressed', running ? 'true' : 'false');
+    }
     // §6 live state: the top-bar pill reads LIVE while the backend transport runs.
     if (running) setRunState('live', 'LIVE');
     else if (state.workbench) setRunState('ready', 'READY');
     if (status) {
       const bits = [status.dry ? 'dry' : 'device'];
-      bits.push(`${status.clock} clock`);
+      if (status.clock) bits.push(`${status.clock} clock`);
       if (status.midiPort) bits.push(`midi ${status.midiPort}`);
       if (status.oscPort) bits.push(`osc ${status.oscPort}`);
       if (Number.isFinite(Number(status.bpm))) bits.push(`${Number(status.bpm).toFixed(1)} bpm`);
@@ -6585,7 +6881,54 @@
       setText('#wbLiveRead', 'no live run');
     }
     liveControlsDisabled(running);
+    updateSeqLiveSub();
     updateStageHud();
+  }
+
+  function onSeqBpmInput(value) {
+    const doc = wbp().doc;
+    if (!doc) return;
+    const bpm = clampWbBpm(value, doc.bpm);
+    wbp().bpm = bpm;
+    seqShowLcd('BPM', bpm.toFixed(1));
+    wbMarkDirty();
+    updateSeqTransportWidgets();
+  }
+
+  function toggleWbLoop() {
+    const doc = wbp().doc;
+    if (!doc) return;
+    wbp().looping = !wbp().looping;
+    if (seqUi.loopKey) seqUi.loopKey.setOn(Boolean(wbp().looping));
+    seqShowLcd('LOOP', wbp().looping ? 'ON' : 'OFF');
+    wbMarkDirty();
+    refreshSeqStatus();
+    updateSeqFoot(doc);
+    updateSeqTransportWidgets();
+    updateSeqLiveSub();
+  }
+
+  function cycleWbQuantise() {
+    const sel = $('#wbQuantise');
+    if (!sel || sel.disabled) return;
+    const order = ['now', 'beat', 'bar'];
+    const next = order[(order.indexOf(sel.value) + 1) % order.length];
+    sel.value = next;
+    seqShowLcd('QUANTISE', next.toUpperCase());
+    updateSeqLiveSub();
+    updateSeqTransportWidgets();
+  }
+
+  function updateSeqLiveSub() {
+    if (!seqUi.built) return;
+    const clock = $('#wbClock') ? String($('#wbClock').value || 'internal') : 'internal';
+    const q = $('#wbQuantise') ? String($('#wbQuantise').value || 'beat') : 'beat';
+    const port = Number($('#wbOscPort') ? $('#wbOscPort').value : 0) || 0;
+    setText(
+      '#seqDeckSub',
+      `CLOCK ${clock === 'midi' ? 'MIDI' : clock.toUpperCase()} · QUANTISE ${q.toUpperCase()} · OSC ${port > 0 ? port : 'OFF'}`
+    );
+    if (seqUi.quantKey) seqUi.quantKey.setLabel(`Q ${q.toUpperCase()}`);
   }
 
   /// Fill the MIDI-port and output-device selects. Both listers are hardware
@@ -6675,7 +7018,7 @@
       music: music || null,
       mixShape: wbGainPair($('#wbMixShape').value),
       mixMusic: wbGainPair($('#wbMixMusic').value),
-      bpm: clock === 'internal' ? clampWbBpm($('#wbBpm').value, doc.bpm) : null,
+      bpm: clock === 'internal' ? clampWbBpm(wbp().bpm, doc.bpm) : null,
       midiPort: clock === 'midi' && port ? port : null,
       quantise: $('#wbQuantise').value,
       oscPort,
@@ -6768,6 +7111,12 @@
     }
     if (gen !== wbp().liveGen) return;
     updateWbLiveUi();
+    if (wbp().statusFlashTimer) {
+      clearTimeout(wbp().statusFlashTimer);
+      wbp().statusFlashTimer = 0;
+    }
+    wbp().statusFlash = '';
+    refreshSeqStatus();
     setProjectBeatUi();
     if (was && rerender) renderProjectFrame(true);
   }
@@ -6823,114 +7172,439 @@
     renderProjectFrame(true);
   }
 
-  // ── cue table + inspector ─────────────────────────────────────────────
-  function updateWorkbench() {
+  // ── SEQ deck: cue field, scene signal/look, rail, carriage, status ─────
+  function cueLabel(cue) {
+    if (!cue) return '—';
+    const name = String(cue.resolvedOscillation || cue.oscillation || '').trim();
+    if (name) return name;
+    return cue.scene ? String(cue.scene) : '—';
+  }
+
+  function cueOsc(cue) {
     const doc = wbp().doc;
-    if (!doc) return;
-    // The open .owb's name is the top bar's context label (the path/cue/beat summary is
-    // its tooltip); the first-run hint line goes away once a document is loaded.
-    updateContextLabel();
-    const hint = $('#wbHint');
-    if (hint) hint.hidden = true;
-    setText('#wbCueCount', `${doc.cues.length} cues`);
-    const tbody = $('#wbCueTable tbody');
-    tbody.innerHTML = '';
-    // Editable cue lengths in cue order: saved back as `cueLengthBeats` (C13).
-    wbp().cueLengthBeats = doc.cues.map((c) => Number(c.lengthBeats));
-    for (const cue of doc.cues) {
-      const tr = document.createElement('tr');
-      tr.dataset.cue = String(cue.index);
-      const cells = [
-        String(cue.index + 1).padStart(2, '0'),
-        cue.oscillation,
-        Number(cue.startBeat).toFixed(2),
-        null, // length input
-        cue.transitionKind === 'cut'
-          ? 'cut'
-          : `${cue.transitionKind} ${Number(cue.transitionBeats).toFixed(2)} b`,
-      ];
-      for (let i = 0; i < cells.length; i++) {
-        const td = document.createElement('td');
-        if (i === 3) {
-          const stored = Number(wbp().cueLengthBeats[cue.index]);
-          const base = Number.isFinite(stored) && stored > 0 ? stored : Number(cue.lengthBeats);
-          const input = document.createElement('input');
-          input.type = 'number';
-          input.className = 'inline-input tiny wb-cue-len';
-          input.min = '0.01';
-          input.step = '0.25';
-          input.value = String(base);
-          input.title = 'Cue length in beats — saved with the project';
-          input.setAttribute('aria-label', `Cue ${cue.index + 1} length in beats`);
-          const commit = () => {
-            const raw = Number(input.value);
-            const current = Number(wbp().cueLengthBeats[cue.index]);
-            const prev = Number.isFinite(current) && current > 0 ? current : Number(cue.lengthBeats);
-            if (!Number.isFinite(raw) || raw <= 0) {
-              input.value = String(prev);
-              wbMsg('cue length must be > 0 beats');
-              return;
-            }
-            const rounded = Math.round(raw * 1000) / 1000;
-            if (rounded !== prev) {
-              wbp().cueLengthBeats[cue.index] = rounded;
-              input.value = String(rounded);
-              wbMarkDirty();
-            }
-          };
-          input.addEventListener('change', commit);
-          input.addEventListener('blur', commit);
-          input.addEventListener('click', (e) => e.stopPropagation());
-          td.appendChild(input);
-        } else {
-          td.textContent = cells[i];
-        }
-        tr.appendChild(td);
-      }
-      tr.addEventListener('click', () => selectCue(cue.index));
-      tbody.appendChild(tr);
+    if (!doc || !cue) return null;
+    const name = cue.resolvedOscillation || cue.oscillation;
+    return (doc.oscillations || []).find((o) => o.name === name) || null;
+  }
+
+  function cueScene(cue) {
+    const doc = wbp().doc;
+    if (!doc || !cue || !cue.scene) return null;
+    return (doc.scenes || []).find((s) => s.name === cue.scene) || null;
+  }
+
+  function cueTransitionLabel(cue) {
+    if (!cue) return 'cut';
+    if (cue.transitionKind === 'cut') return 'cut';
+    return `${cue.transitionKind} ${Number(cue.transitionBeats).toFixed(1)}b`;
+  }
+
+  function seqShowLcd(key, value) {
+    if (!seqUi.lcd) return;
+    seqUi.lcdIdle = false;
+    seqUi.lcd.setKey(String(key));
+    seqUi.lcd.setValue(String(value));
+    seqUi.lcd.setRight('');
+    if (seqUi.lcdIdleTimer) clearTimeout(seqUi.lcdIdleTimer);
+    seqUi.lcdIdleTimer = setTimeout(() => {
+      seqUi.lcdIdleTimer = 0;
+      seqUi.lcdIdle = true;
+      const doc = wbp().doc;
+      if (doc) updateSeqLcd(doc, Number(wbp().beat) || 0, Number(doc.totalBeats) || 0, wbCueFor(wbp().beat));
+    }, 2600);
+  }
+
+  function updateSeqLcd(doc, beat, total, cue) {
+    if (!seqUi.lcd) return;
+    const n = doc.cues.length;
+    const bpm = Number.isFinite(Number(wbp().bpm)) ? Number(wbp().bpm) : Number(doc.bpm);
+    seqUi.lcd.setKey(`BEAT ${Number(beat).toFixed(2)}`);
+    seqUi.lcd.setValue(`/ ${Number(total).toFixed(1)}`);
+    seqUi.lcd.setRight(
+      cue
+        ? `CUE ${seqPad2(cue.index + 1)} / ${seqPad2(n)} · ${cueLabel(cue).toUpperCase()} · ${bpm.toFixed(1)} BPM`
+        : ''
+    );
+  }
+
+  function updateSeqBeatUi(doc, beat, total, cue) {
+    const b = Number(beat) || 0;
+    const totalT = Number(total) || 0;
+    setText('#wbBeatRead', `BEAT ${b.toFixed(2)} / ${totalT.toFixed(2)}`);
+    if (cue) {
+      setText('#wbCueRead', `CUE ${seqPad2(cue.index + 1)} · ${cueLabel(cue).toUpperCase()}`);
+      const meter = Array.isArray(doc.meter) && Number(doc.meter[0]) > 0 ? doc.meter : [4, 4];
+      const barLen = Number(meter[0]) || 4;
+      const barNo = Math.floor(b / barLen) + 1;
+      const inBar = Math.floor(b - (barNo - 1) * barLen) + 1;
+      const bars = Math.max(1, Math.ceil(totalT / barLen));
+      setText('#seqBarRead', `BAR ${barNo}.${inBar} / ${bars}`);
     }
-    $('#wbBpm').value = String(doc.bpm);
-    $('#wbLoop').checked = Boolean(doc.looping);
-    wbp().bpm = doc.bpm;
-    wbp().looping = Boolean(doc.looping);
-    wbp().triggers = (doc.triggers || []).map(parseTriggerRow);
-    wbp().sceneUiCue = -1;
-    renderTriggerRows();
-    updateWorkbenchSelection(wbp().cue);
-    setProjectBeatUi();
-    updateWbLiveUi();
-    updateStatusContext();
+    const frac = totalT > 0 ? Math.max(0, Math.min(1, b / totalT)) : 0;
+    const left = `calc(${(frac * 100).toFixed(4)}% + ${((0.5 - frac) * 22).toFixed(2)}px)`;
+    const car = $('#seqCarriage');
+    if (car && car.dataset.left !== left) {
+      car.dataset.left = left;
+      car.style.left = left;
+    }
+    setText('#seqCarTag', b.toFixed(2));
+    const editingLcd = seqUi.lcd && typeof seqUi.lcd.isEditing === 'function' && seqUi.lcd.isEditing();
+    if (seqUi.lcdIdle && !editingLcd) updateSeqLcd(doc, b, totalT, cue);
   }
 
-  function selectCue(index) {
+  function seqFlash(msg) {
+    if (!seqUi.status) return;
+    wbp().statusFlash = msg;
+    seqUi.status.setMessage(msg);
+    if (wbp().statusFlashTimer) clearTimeout(wbp().statusFlashTimer);
+    wbp().statusFlashTimer = setTimeout(() => {
+      wbp().statusFlashTimer = 0;
+      wbp().statusFlash = '';
+      refreshSeqStatus();
+    }, 3200);
+  }
+
+  function refreshSeqStatus() {
+    if (!seqUi.built || !seqUi.status) return;
     const doc = wbp().doc;
-    if (!doc || !doc.cues[index]) return;
-    wbp().cue = index;
-    updateWorkbenchSelection(index);
-    seekBeat(Number(doc.cues[index].startBeat));
+    if (!doc) {
+      seqUi.status.setMessage('READY · NO PROJECT');
+      seqUi.status.setFile('no project');
+      seqUi.status.setTempo('');
+      seqUi.status.setMuted(false);
+      if (seqUi.mixChip) seqUi.mixChip.text.textContent = 'mix: off';
+      const badge = $('#seqMutedBadge');
+      if (badge) badge.hidden = true;
+      return;
+    }
+    const bpm = Number.isFinite(Number(wbp().bpm)) ? Number(wbp().bpm) : Number(doc.bpm);
+    const meter = Array.isArray(doc.meter) && doc.meter.length >= 2 ? doc.meter : [4, 4];
+    const loopOn = Boolean(wbp().looping);
+    if (!wbp().statusFlash) {
+      seqUi.status.setMessage(
+        `READY · ${doc.cues.length} CUES · ${Number(doc.totalBeats).toFixed(1)} BEATS · LOOP ${loopOn ? 'ON' : 'OFF'}`
+      );
+    }
+    seqUi.status.setFile(`${doc.name}.owb${wbp().dirty ? ' •' : ''}`);
+    seqUi.status.setTempo(
+      `${bpm.toFixed(1)} BPM · ${meter[0]}/${meter[1]} · ${doc.samplesPerFrame} SMP/FRAME @ 96 KHZ`
+    );
+    // Read-only mixer readout: the selected cue's resolved oscillation, else the
+    // document-level note. The Sequencer never edits the mix (the Rack owns it).
+    const cue = doc.cues[wbp().cue] || null;
+    const osc = cue ? cueOsc(cue) : null;
+    const mixList = (doc.oscillations || []).filter((o) => o.mix && o.mix.source && o.mix.source !== 'none');
+    const anyMuted = (doc.oscillations || []).some((o) => o.mix && o.mix.mute);
+    let mixText = 'mix: off';
+    if (osc && osc.mix && osc.mix.source && osc.mix.source !== 'none') {
+      const m = osc.mix;
+      const base = String(m.path || '').split(/[\\/]/).pop() || 'bed.wav';
+      const src = m.source === 'stream' ? `stream ${m.device || 'default'}` : `${m.source} ${base}`;
+      mixText = `mix ${src} · ${m.law} · A ${Number(m.gainA).toFixed(1)} dB · B ${Number(m.gainB).toFixed(1)} dB · xfade ${Number(m.xfade).toFixed(2)}`;
+    } else if (mixList.length) {
+      mixText = 'mix: per oscillation (document)';
+    }
+    if (seqUi.mixChip) {
+      if (seqUi.mixChip.text.textContent !== mixText) seqUi.mixChip.text.textContent = mixText;
+      seqUi.mixChip.el.title = mixText;
+    }
+    const muted = anyMuted;
+    seqUi.status.setMuted(muted);
+    const badge = $('#seqMutedBadge');
+    if (badge) badge.hidden = !muted;
   }
 
-  function updateWorkbenchSelection(index) {
+  function updateSeqFacts() {
+    if (!seqUi.built) return;
+    const doc = wbp().doc;
+    const cue = doc ? doc.cues[wbp().cue] : null;
+    const osc = cue ? cueOsc(cue) : null;
+    setText('#seqFactLook', String(state.preview.look || 'scope').toUpperCase());
+    setText('#seqFactProfile', String((osc && osc.profile) || state.preview.profile || 'ideal-dc').toUpperCase());
+    setText('#seqFactRaster', String(Number(state.preview.res) || 512));
+    const look = state.preview.look || 'scope';
+    setText('#seqFactLook', String(look).toUpperCase());
+  }
+
+  function seqSetCueControlsDisabled(disabled) {
+    for (const h of [seqUi.kindSw, seqUi.easeSw, seqUi.beatsKnob, seqUi.lenKnob]) {
+      if (h && typeof h.setDisabled === 'function') h.setDisabled(disabled);
+    }
+    for (const ent of Object.values(seqUi.sceneKnobs || {})) ent.knob.setDisabled(disabled);
+    for (const ent of Object.values(seqUi.lookKnobs || {})) ent.knob.setDisabled(disabled);
+    for (const id of ['#seqCueAdd', '#seqCueMovePrev', '#seqCueMoveNext', '#seqCueDel']) {
+      const el = $(id);
+      if (el) el.disabled = disabled;
+    }
+  }
+
+  function updateSeqTransportWidgets() {
+    if (!seqUi.built) return;
+    const doc = wbp().doc;
+    const live = liveActive();
+    const bpm = Number.isFinite(Number(wbp().bpm)) ? Number(wbp().bpm) : (doc ? Number(doc.bpm) : 120);
+    if (seqUi.bpmKnob) {
+      seqUi.bpmKnob.setDisabled(!doc || live);
+      if (doc) seqUi.bpmKnob.setValue(bpm, { raw: true });
+    }
+    setText('#seqBpmRead', Number.isFinite(bpm) ? bpm.toFixed(1) : '—');
+    if (seqUi.loopKey) {
+      seqUi.loopKey.setOn(Boolean(wbp().looping));
+      seqUi.loopKey.setDisabled(!doc || live);
+    }
+    if (seqUi.quantKey) seqUi.quantKey.setDisabled(!doc || live);
+    const play = $('#wbPlay');
+    if (play) play.disabled = !doc || live;
+    const rew = $('#wbRewind');
+    if (rew) rew.disabled = !doc || live;
+    const prev = $('#wbPrev');
+    if (prev) prev.disabled = !doc;
+    const next = $('#wbNext');
+    if (next) next.disabled = !doc;
+    const slider = $('#wbBeat');
+    if (slider) slider.disabled = !doc || live;
+    const liveStart = $('#wbLiveStart');
+    if (liveStart) liveStart.disabled = !doc || live;
+    const liveStop = $('#wbLiveStop');
+    if (liveStop) liveStop.disabled = !live;
+    updateSeqLiveSub();
+  }
+
+  function updateSeqFoot(doc) {
+    if (!doc) return;
+    const total = Number(doc.totalBeats) || 0;
+    const bpm = Number.isFinite(Number(wbp().bpm)) ? Number(wbp().bpm) : Number(doc.bpm);
+    const meter = Array.isArray(doc.meter) && doc.meter.length >= 2 ? doc.meter : [4, 4];
+    const start = wbp().page * SEQ_CUE_PAGE;
+    const end = Math.min(doc.cues.length, start + SEQ_CUE_PAGE);
+    setText(
+      '#seqFootLeft',
+      `RAIL ${seqPad2(start + 1)}–${seqPad2(end)} · SPAN ${total.toFixed(1)} B · ${bpm.toFixed(1)} BPM · ${meter[0]}/${meter[1]} · LOOP ${wbp().looping ? 'ON' : 'OFF'}`
+    );
+  }
+
+  function updateSeqDeckHeader(doc) {
+    const total = Number(doc.totalBeats) || 0;
+    const meter = Array.isArray(doc.meter) && doc.meter.length >= 2 ? doc.meter : [4, 4];
+    setText(
+      '#wbCueCount',
+      `${seqPad2(doc.cues.length)} CUE MODULES · ${total.toFixed(1)} BEATS · ${meter[0]}/${meter[1]}`
+    );
+  }
+
+  function renderSeqRuler(doc) {
+    const total = Math.max(0.001, Number(doc.totalBeats) || 0);
+    const meter = Array.isArray(doc.meter) && Number(doc.meter[0]) > 0 ? doc.meter : [4, 4];
+    const barLen = Number(meter[0]) || 4;
+    const bars = Math.max(1, Math.ceil(total / barLen));
+    const key = `${total.toFixed(4)}:${barLen}`;
+    if (wbp().rulerKey !== key) {
+      wbp().rulerKey = key;
+      const nums = $('#seqRulerNums');
+      if (nums) {
+        nums.innerHTML = '';
+        const step = total > 32 ? 4 : total > 12 ? 2 : 1;
+        const marks = [];
+        for (let v = 0; v < total - 1e-9; v += step) marks.push(Math.round(v * 1000) / 1000);
+        // When the end label is wider than the tick labels (e.g. 100.26), drop the last
+        // tick before it so the two printed numbers do not collide.
+        if (marks.length && String(total).length > 2 && total - marks[marks.length - 1] < step * 1.2) {
+          marks.pop();
+        }
+        marks.push(Math.round(total * 1000) / 1000);
+        marks.forEach((v, i) => {
+          const s = seqEl('span', i === marks.length - 1 ? 'last' : null, String(v));
+          s.style.left = `${(v / total) * 100}%`;
+          nums.appendChild(s);
+        });
+      }
+      const ticks = $('#seqRulerTicks');
+      if (ticks) {
+        ticks.style.setProperty('--sd-bars', String(bars));
+        ticks.style.setProperty('--sd-ticks', String(Math.max(1, Math.round(total))));
+      }
+    }
+    const slider = $('#wbBeat');
+    if (slider && slider.max !== String(total)) slider.max = String(total);
+  }
+
+  function updateSeqRail(doc) {
+    const rail = $('#seqRail');
+    if (!rail) return;
+    const pages = Math.max(1, Math.ceil(doc.cues.length / SEQ_CUE_PAGE));
+    wbp().page = Math.max(0, Math.min(pages - 1, Number(wbp().page) || 0));
+    const start = wbp().page * SEQ_CUE_PAGE;
+    const slice = doc.cues.slice(start, start + SEQ_CUE_PAGE);
+    rail.innerHTML = '';
+    rail.style.gridTemplateColumns = slice.length
+      ? slice.map((c) => `${Math.max(0.05, Number(c.lengthBeats) || 1)}fr`).join(' ')
+      : 'repeat(9, 1fr)';
+    for (const cue of slice) {
+      const idx = Number(cue.index);
+      const mod = document.createElement('button');
+      mod.type = 'button';
+      mod.className = 'sd-mod';
+      mod.dataset.index = String(idx);
+      if (idx === wbp().cue) mod.classList.add('sel');
+      if (Number(cue.lengthBeats) <= 4) mod.classList.add('narrow');
+      mod.title = `${seqPad2(idx + 1)} ${cueLabel(cue)} — ${Number(cue.lengthBeats).toFixed(1)} beats at ${Number(cue.startBeat).toFixed(2)}`;
+      const top = seqEl('span', 'sd-m-top');
+      const led = seqEl('i', 'sd-m-led');
+      if (idx === wbp().cue) led.classList.add('on');
+      top.append(led, seqEl('span', 'sd-m-tr', cueTransitionLabel(cue)));
+      const body = seqEl('span', 'sd-m-body');
+      const ramp = seqEl('span', 'sd-m-ramp');
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 20 100');
+      svg.setAttribute('preserveAspectRatio', 'none');
+      svg.setAttribute('aria-hidden', 'true');
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      const kind = SEQ_KINDS.includes(cue.transitionKind) ? cue.transitionKind : 'cut';
+      use.setAttribute('href', `#r-${kind}`);
+      svg.appendChild(use);
+      ramp.appendChild(svg);
+      const glass = seqEl('span', 'sd-m-glass');
+      glass.title = 'No frame thumbnail asset — dark glass tile';
+      body.append(ramp, glass);
+      const foot = seqEl('span', 'sd-m-foot');
+      foot.append(
+        seqEl('span', 'sd-m-ix', seqPad2(idx + 1)),
+        seqEl('span', 'sd-m-len', `${Number(cue.lengthBeats).toFixed(1)} b`)
+      );
+      mod.append(top, body, foot, seqEl('span', 'sd-m-name', cueLabel(cue)));
+      rail.appendChild(mod);
+    }
+    const ctl = $('#seqPageCtl');
+    if (ctl) ctl.hidden = pages <= 1;
+    setText('#seqPageLabel', `${seqPad2(start + 1)}–${seqPad2(Math.max(start + 1, Math.min(doc.cues.length, start + slice.length)))}`);
+    const prev = $('#seqPagePrev');
+    const next = $('#seqPageNext');
+    if (prev) prev.disabled = wbp().page <= 0;
+    if (next) next.disabled = wbp().page >= pages - 1;
+  }
+
+  function updateSeqSelection(index, opts = {}) {
     const doc = wbp().doc;
     if (!doc || !doc.cues.length) return;
-    const i = Math.max(0, Math.min(doc.cues.length - 1, Number(index) || 0));
-    const cue = doc.cues[i];
-    const osc = (doc.oscillations || []).find((o) => o.name === cue.oscillation) || null;
-    for (const tr of $$('#wbCueTable tbody tr')) {
-      tr.classList.toggle('sel', Number(tr.dataset.cue) === i);
+    const i = Math.max(0, Math.min(doc.cues.length - 1, Math.round(Number(index) || 0)));
+    const changed = wbp().selCue !== i || Boolean(opts.force);
+    wbp().cue = i;
+    wbp().selCue = i;
+    if (!opts.keepPage) {
+      const page = Math.floor(i / SEQ_CUE_PAGE);
+      if (Number.isFinite(page)) wbp().page = page;
     }
+    if (!opts.skipRail) updateSeqRail(doc);
+    else {
+      for (const mod of $$('#seqRail .sd-mod')) {
+        const on = Number(mod.dataset.index) === i;
+        mod.classList.toggle('sel', on);
+        const led = mod.querySelector('.sd-m-led');
+        if (led) led.classList.toggle('on', on);
+      }
+    }
+    updateSeqCueField(doc);
+    updateSeqSceneUi(doc);
+    updateSeqFoot(doc);
+    updateSeqDrawerFacts(doc, i);
+    if (changed) updateSeqFacts();
+  }
+
+  function updateSeqCueField(doc) {
+    const i = wbp().cue;
+    const cue = doc.cues[i];
+    if (!cue) return;
+    const label = cueLabel(cue).toUpperCase();
+    setText('#seqCueTitle', `CUE ${seqPad2(i + 1)} · ${label}`);
+    const kindIdx = Math.max(0, SEQ_KINDS.indexOf(cue.transitionKind));
+    const easeIdx = Math.max(0, SEQ_EASES.indexOf(cue.transitionEase));
+    if (seqUi.kindSw) seqUi.kindSw.setIndex(kindIdx);
+    if (seqUi.easeSw) seqUi.easeSw.setIndex(easeIdx);
+    const storedBeats = Number.isFinite(Number(cue.transitionStoredBeats))
+      ? Number(cue.transitionStoredBeats)
+      : Number(cue.transitionBeats);
+    if (seqUi.beatsKnob) seqUi.beatsKnob.setValue(storedBeats, { raw: true });
+    if (seqUi.lenKnob) seqUi.lenKnob.setValue(Number(cue.lengthBeats), { raw: true });
+    setText('#seqCueStart', Number(cue.startBeat).toFixed(2));
+    setText('#seqCueEnd', Number(cue.endBeat).toFixed(2));
+    const len = doc.cues.length;
+    const busy = liveActive();
+    const del = $('#seqCueDel');
+    if (del) del.disabled = busy || len <= 1;
+    const mp = $('#seqCueMovePrev');
+    const mn = $('#seqCueMoveNext');
+    if (mp) mp.disabled = busy || i <= 0;
+    if (mn) mn.disabled = busy || i >= len - 1;
+    const add = $('#seqCueAdd');
+    if (add) add.disabled = busy;
+
+    // AFTER THIS CUE: the following cues with their transition at their start beat,
+    // then the loop note when the document loops.
+    const remain = len - i - 1;
+    const after = $('#seqAfterList');
+    if (after) {
+      after.innerHTML = '';
+      const show = Math.min(remain, 4);
+      for (let k = 1; k <= show; k++) {
+        const c = doc.cues[i + k];
+        const row = seqEl('div', 'sd-aft-r');
+        const left = seqEl('span');
+        left.append(seqEl('b', null, seqPad2(i + k + 1)), document.createTextNode(` ${cueLabel(c)}`));
+        const tl = cueTransitionLabel(c);
+        row.append(left, seqEl('span', null, `${tl} at ${Number(c.startBeat).toFixed(2)}`));
+        after.appendChild(row);
+      }
+      if (remain > show) {
+        after.appendChild(seqEl('div', 'sd-aft-more', `… ${remain - show} more cue${remain - show > 1 ? 's' : ''}`));
+      }
+      if (doc.looping && doc.cues.length) {
+        const first = doc.cues[0];
+        const row = seqEl('div', 'sd-aft-r last');
+        const left = seqEl('span');
+        left.append(seqEl('b', null, '↻'), document.createTextNode(` Loop → ${seqPad2(1)} ${cueLabel(first)}`));
+        row.append(left, seqEl('span', null, `at ${Number(doc.totalBeats).toFixed(2)}`));
+        after.appendChild(row);
+      }
+    }
+    const nexts = [];
+    for (let k = 1; k <= Math.min(remain, 4); k++) nexts.push(seqPad2(i + k + 1));
+    if (doc.looping && len) nexts.push(`→ ${seqPad2(1)}`);
+    setText('#seqAfterIx', nexts.length ? nexts.join(' · ') : 'end');
+
+    const nextCue = doc.cues[i + 1] || (doc.looping ? doc.cues[0] : null);
+    const outKind = nextCue ? String(nextCue.transitionKind || 'cut').toUpperCase() : 'END';
+    const inText = cue.transitionKind === 'cut'
+      ? 'IN CUT'
+      : `IN ${String(cue.transitionKind).toUpperCase()} ${Number(cue.transitionBeats).toFixed(1)}B ${String(cue.transitionEase).toUpperCase()}`;
+    setText(
+      '#seqFootRight',
+      `CUE ${seqPad2(i + 1)} ${label} · ${inText} · OUT ${outKind} · LEN ${Number(cue.lengthBeats).toFixed(1)} B`
+    );
+  }
+
+  function updateSeqDrawerFacts(doc, i) {
+    const cue = doc.cues[i];
+    if (!cue) return;
+    const osc = cueOsc(cue);
+    const scene = cueScene(cue);
+    const look = (scene && scene.look) || null;
+    const motion = (scene && scene.motion) || null;
     setText('#wbCueTag', `CUE ${i + 1}`);
-    setText('#wbCueOsc', cue.oscillation);
+    setText('#wbCueOsc', cue.scene ? `${cueLabel(cue)} (scene ${cue.scene})` : cueLabel(cue));
     setText('#wbCueProfile', cue.profile || '—');
     setText(
       '#wbCueMotion',
-      osc ? `${osc.motion} · ${Number(osc.motionPeriodBeats).toFixed(1)} b · amp ${Number(osc.motionAmp).toFixed(2)}` : '—'
+      motion
+        ? `${motion.mode} · ${Number(motion.periodBeats).toFixed(1)} b · amp ${Number(motion.amp).toFixed(2)}`
+        : (osc ? `${osc.motion} · ${Number(osc.motionPeriodBeats).toFixed(1)} b · amp ${Number(osc.motionAmp).toFixed(2)}` : '—')
     );
+    const lookExp = look ? look.exposure : (osc ? osc.exposure : null);
+    const lookBloom = look ? look.bloom : (osc ? osc.bloom : null);
+    const lookHalo = look ? look.halo : (osc ? osc.halo : null);
     setText(
       '#wbCueLook',
-      osc
-        ? `exp ${Number(osc.exposure).toFixed(2)} · bloom ${Number(osc.bloom).toFixed(2)} · halo ${Number(osc.halo).toFixed(3)}`
+      lookExp != null
+        ? `exp ${Number(lookExp).toFixed(2)} · bloom ${Number(lookBloom).toFixed(2)} · halo ${Number(lookHalo).toFixed(3)}`
         : '—'
     );
     setText(
@@ -6944,15 +7618,523 @@
         : `${cue.transitionKind} ${Number(cue.transitionBeats).toFixed(2)} b · ${cue.transitionEase}`
     );
     setText('#wbCueNodes', osc ? String(osc.nodes) : '—');
-    setText('#wbSceneName', cue.oscillation || '—');
-    refreshSceneForm(i, cue, osc);
     const graph = $('#wbCueGraph');
     if (graph && osc && document.activeElement !== graph) {
       const json = osc.graphJson || '';
-      // Only write on change: the playhead re-selects a cue every frame while playing,
-      // and assigning the same 100-line string still dirties the node.
       if (graph.value !== json) graph.value = json;
     }
+  }
+
+  function updateSeqSceneUi(doc) {
+    if (!seqUi.built) return;
+    const docNow = doc || wbp().doc;
+    if (!docNow) {
+      for (const ent of Object.values(seqUi.sceneKnobs || {})) ent.knob.setDisabled(true);
+      for (const ent of Object.values(seqUi.lookKnobs || {})) ent.knob.setDisabled(true);
+      setText('#seqSceneIx', '00');
+      setText('#seqLookCaption', SEQ_LOOK_CAPTION);
+      const note = $('#seqChainNote');
+      if (note) {
+        note.textContent = '';
+        note.append(
+          seqEl('span', null, 'scene —'),
+          seqEl('span', null, 'fit → warp → motion → transform → scan → out')
+        );
+      }
+      updateSeqFacts();
+      return;
+    }
+    const i = wbp().cue;
+    const cue = docNow.cues[i];
+    if (!cue) return;
+    const scene = cueScene(cue);
+    const osc = cueOsc(cue);
+    setText('#seqSceneIx', seqPad2(i + 1));
+
+    const sceneValue = (id) => {
+      const ent = seqUi.sceneKnobs[id];
+      const spec = ent ? ent.spec : (paramSpecs.get(id) || { default: 0 });
+      if (scene && scene.params && Number.isFinite(Number(scene.params[id]))) return Number(scene.params[id]);
+      if (id === 'motion.amp' && osc && Number.isFinite(Number(osc.motionAmp))) return Number(osc.motionAmp);
+      if (id === 'motion.period_beats' && osc && Number.isFinite(Number(osc.motionPeriodBeats))) return Number(osc.motionPeriodBeats);
+      return Number.isFinite(Number(spec.default)) ? Number(spec.default) : 0;
+    };
+    const vals = {};
+    for (const id of ['fit.margin', 'warp.amount', 'motion.amp', 'motion.period_beats']) {
+      vals[id] = sceneValue(id);
+      const ent = seqUi.sceneKnobs[id];
+      if (ent) ent.knob.setValue(vals[id], { raw: true });
+    }
+    const note = $('#seqChainNote');
+    if (note) {
+      const keys = scene ? Object.keys(scene.params || {}) : [];
+      const bits = keys.length
+        ? keys.map((k) => `${k} ${Number(scene.params[k]).toFixed(3)}`).join(', ')
+        : 'no scene overrides';
+      note.textContent = '';
+      note.append(
+        seqEl('span', null, `scene ${scene ? scene.name : '(none — edits create one)'} · ${bits}`),
+        seqEl('span', null, `fit ${vals['fit.margin'].toFixed(2)} → warp ${vals['warp.amount'].toFixed(2)} → motion ${vals['motion.amp'].toFixed(2)} @ ${vals['motion.period_beats'].toFixed(1)} b`),
+        seqEl('span', null, '→ transform → scan → out')
+      );
+    }
+
+    // Look: scene override when the cue has a scene, else the document/oscillation
+    // values (and per-cue preview-only overrides for a cue with no scene).
+    const lookSrc = scene && scene.look
+      ? { exposure: scene.look.exposure, bloom: scene.look.bloom, halo: scene.look.halo, persistence: scene.look.slowFrac }
+      : (scene
+        ? { exposure: osc ? osc.exposure : null, bloom: osc ? osc.bloom : null, halo: osc ? osc.halo : null, persistence: osc ? osc.slowFrac : null }
+        : null);
+    const ov = wbp().sceneOverrides[i] || {};
+    for (const [id, field] of [['look.exposure', 'exposure'], ['look.bloom', 'bloom'], ['look.halo', 'halo'], ['look.persistence', 'persistence']]) {
+      const ent = seqUi.lookKnobs[id];
+      if (!ent) continue;
+      let value;
+      if (lookSrc) {
+        value = Number(lookSrc[field]);
+        if (!Number.isFinite(value)) value = ent.spec.default;
+      } else if (Number.isFinite(Number(ov[field]))) {
+        value = Number(ov[field]);
+      } else if (osc && Number.isFinite(Number(osc[field === 'persistence' ? 'slowFrac' : field]))) {
+        value = Number(osc[field === 'persistence' ? 'slowFrac' : field]);
+      } else if (Number.isFinite(Number(state.paramValues[id]))) {
+        value = Number(state.paramValues[id]);
+      } else {
+        value = ent.spec.default;
+      }
+      ent.knob.setValue(value, { raw: true });
+    }
+    const scrCap = $('#seqLookCaption');
+    if (scrCap) {
+      const cap = scene
+        ? `SCENE ${String(scene.name).toUpperCase()} · PREVIEW ONLY · NEVER IN THE AUDIO`
+        : 'DOCUMENT · PREVIEW ONLY · NEVER IN THE AUDIO';
+      if (scrCap.textContent !== cap) scrCap.textContent = cap;
+    }
+    updateSeqFacts();
+  }
+
+  function updateSeqDoc() {
+    if (!seqUi.built) return;
+    updateContextLabel();
+    const doc = wbp().doc;
+    const hint = $('#wbHint');
+    if (!doc) {
+      if (hint) hint.hidden = false;
+      setText('#seqCueTitle', 'Cue —');
+      setText('#wbCueCount', '0 CUE MODULES · 0.0 BEATS · 4/4');
+      setText('#seqCueStart', '0.00');
+      setText('#seqCueEnd', '0.00');
+      setText('#seqAfterIx', '—');
+      setText('#seqFootLeft', 'RAIL — · SPAN —');
+      setText('#seqFootRight', 'CUE — · IN — · LEN —');
+      setText('#wbOsdCue', 'SCENE —');
+      setText('#wbOsdBeat', 'BEAT 0.00');
+      setText('#wbOsdRes', '512²');
+      setText('#wbOsdProfile', 'IDEAL-DC');
+      setText('#seqScopeHz', '60.00');
+      setText('#wbBeatLine', 'FRAME 000 · 0.000 S · 1600 SMP @ 96 KHZ');
+      setText('#wbOsdMs', '— ms');
+      setText('#wbBeatRead', 'BEAT 0.00 / 0.00');
+      setText('#wbCueRead', 'CUE —');
+      setText('#seqBarRead', 'BAR 1.1 / 1');
+      const after = $('#seqAfterList');
+      if (after) after.innerHTML = '';
+      const rail = $('#seqRail');
+      if (rail) {
+        rail.innerHTML = '';
+        rail.style.gridTemplateColumns = 'repeat(9, 1fr)';
+      }
+      const nums = $('#seqRulerNums');
+      if (nums) nums.innerHTML = '';
+      const ticks = $('#seqRulerTicks');
+      if (ticks) {
+        ticks.style.setProperty('--sd-bars', '1');
+        ticks.style.setProperty('--sd-ticks', '1');
+      }
+      const slider = $('#wbBeat');
+      if (slider) {
+        slider.max = '0';
+        slider.value = '0';
+      }
+      const pageCtl = $('#seqPageCtl');
+      if (pageCtl) pageCtl.hidden = true;
+      wbp().selCue = -1;
+      wbp().rulerKey = '';
+      wbp().triggersKey = '';
+      renderTriggerRows();
+      renderSeqJackBay();
+      seqSetCueControlsDisabled(true);
+      updateSeqTransportWidgets();
+      updateSeqSceneUi(null);
+      refreshSeqStatus();
+      if (seqUi.lcd) {
+        seqUi.lcd.setKey('BEAT 0.00');
+        seqUi.lcd.setValue('/ 0.0');
+        seqUi.lcd.setRight('NO PROJECT');
+      }
+      updateWbTransport();
+      return;
+    }
+    if (hint) hint.hidden = true;
+    if (!Number.isFinite(Number(wbp().bpm))) wbp().bpm = Number(doc.bpm) || 120;
+    if (typeof wbp().looping !== 'boolean') wbp().looping = Boolean(doc.looping);
+    if (!Array.isArray(wbp().triggers)) wbp().triggers = (doc.triggers || []).map(parseTriggerRow);
+    wbp().cueLengthBeats = doc.cues.map((c) => Number(c.lengthBeats));
+    const pages = Math.max(1, Math.ceil(doc.cues.length / SEQ_CUE_PAGE));
+    wbp().page = Math.max(0, Math.min(pages - 1, Number(wbp().page) || 0));
+    updateSeqDeckHeader(doc);
+    renderSeqRuler(doc);
+    updateSeqRail(doc);
+    wbp().cue = Math.max(0, Math.min(doc.cues.length - 1, Number(wbp().cue) || 0));
+    updateSeqSelection(wbp().cue, { force: true, skipRail: true, keepPage: true });
+    const tk = JSON.stringify(doc.triggers || []);
+    if (tk !== wbp().triggersKey) {
+      wbp().triggersKey = tk;
+      renderTriggerRows();
+    }
+    renderSeqJackBay();
+    renderSeqTriggerTableIfOpen();
+    seqSetCueControlsDisabled(false);
+    updateSeqTransportWidgets();
+    updateSeqLiveSub();
+    refreshSeqStatus();
+    updateWbTransport();
+    setProjectBeatUi();
+  }
+
+  function renderSeqTriggerTableIfOpen() {
+    // The sheet is rebuilt when opened; while it is open a cue edit must not drop its
+    // rows (they come from the same `wbp().triggers` array), so only the bay refreshes.
+  }
+
+  function renderSeqJackBay() {
+    const bay = $('#seqJackBay');
+    if (!bay) return;
+    bay.innerHTML = '';
+    const rows = wbp().triggers || [];
+    const maxCells = 6;
+    rows.slice(0, maxCells).forEach((row) => {
+      const cell = seqEl('div', 'pl-trg');
+      if (row.passThrough) cell.classList.add('is-readonly');
+      const raw = row.raw || {};
+      const on = raw.on && typeof raw.on === 'object' ? raw.on : null;
+      let src = '—';
+      let act = row.summary || 'row';
+      if (row.passThrough) {
+        if (on && on.note !== undefined) src = `NOTE ${on.note}`;
+        else if (on && on.cc !== undefined) src = `CC ${on.cc}`;
+        else if (on && on.osc !== undefined) src = String(on.osc).toUpperCase();
+        else if (on && on.audio !== undefined) src = 'AUDIO';
+        else if (on) src = Object.keys(on).join('+').toUpperCase();
+        if (raw.action !== undefined) {
+          act = String(raw.action).toUpperCase();
+          if (raw.action === 'goto' && raw.cue !== undefined) act += ` ${raw.cue}`;
+          else if (raw.action === 'param' && raw.id !== undefined) act += ` ${raw.id}`;
+          else if (raw.action === 'scene' && raw.name !== undefined) act += ` ${raw.name}`;
+        }
+      } else {
+        src = `${row.kind.toUpperCase()} ${row.value}`;
+        act = String(row.action).toUpperCase();
+        if (row.action === 'goto' && row.cue !== '') act += ` ${row.cue}`;
+      }
+      const isOn = raw.on && raw.on.note !== undefined && String(raw.action || '') !== 'hold';
+      if (isOn && !row.passThrough) cell.classList.add('is-on');
+      cell.title = row.passThrough ? `read-only · ${row.summary || ''}` : (row.summary || '');
+      cell.append(
+        seqEl('i', 'pl-jack'),
+        seqEl('span', 'pl-trg-src', src),
+        seqEl('span', 'pl-arr', '→'),
+        seqEl('span', 'pl-trg-act', act)
+      );
+      bay.appendChild(cell);
+    });
+    const more = $('#seqTrigMore');
+    if (more) {
+      if (rows.length > maxCells) {
+        more.hidden = false;
+        more.textContent = `+${rows.length - maxCells} more rows · EDIT for the full map`;
+      } else {
+        more.hidden = true;
+        more.textContent = '';
+      }
+    }
+  }
+
+  function trigSheetOpen() {
+    const el = $('#wbTriggers');
+    return Boolean(el && !el.hidden);
+  }
+
+  function setTrigSheet(open) {
+    const el = $('#wbTriggers');
+    if (!el) return;
+    el.hidden = !open;
+    if (open) {
+      renderTriggerRows();
+      renderSeqJackBay();
+      const close = $('#seqTrigClose');
+      if (close) close.focus();
+    }
+  }
+
+  function selectCue(index) {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues[index]) return;
+    wbp().cue = index;
+    wbp().page = Math.floor(index / SEQ_CUE_PAGE);
+    updateSeqSelection(index, { force: true });
+    seekBeat(Number(doc.cues[index].startBeat));
+  }
+
+  function stepWbCue(dir) {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues.length) return;
+    const cue = wbCueFor(wbp().beat);
+    const idx = cue ? cue.index : wbp().cue;
+    let next = idx + dir;
+    if (next < 0) next = wbp().looping ? doc.cues.length - 1 : 0;
+    if (next >= doc.cues.length) next = wbp().looping ? 0 : doc.cues.length - 1;
+    if (next === idx) return;
+    selectCue(next);
+  }
+
+  // One frame-coalesced write per control; one `project_save` batch in flight at a
+  // time. Every op is validated by `owb_project` before the file is written; a refusal
+  // leaves the file untouched and the widgets snap back to the document.
+  function queueSeqEdit(key, build, opts = {}) {
+    if (!wbp().doc) return;
+    seqEdits.pending.set(key, { build, opts });
+    if (!seqEdits.raf) {
+      seqEdits.raf = requestAnimationFrame(() => {
+        seqEdits.raf = 0;
+        flushSeqEdits();
+      });
+    }
+  }
+
+  function waitSeqEdits() {
+    return new Promise((resolve) => {
+      const tick = () => {
+        if (seqEdits.inflight || seqEdits.pending.size || seqEdits.raf) {
+          setTimeout(tick, 20);
+          return;
+        }
+        resolve();
+      };
+      tick();
+    });
+  }
+
+  async function flushSeqEdits() {
+    if (seqEdits.inflight || !seqEdits.pending.size) return;
+    const doc = wbp().doc;
+    if (!doc || !doc.path) return;
+    const first = seqEdits.pending.entries().next().value;
+    const key = first[0];
+    const item = first[1];
+    seqEdits.pending.delete(key);
+    let ops;
+    try {
+      ops = item.build();
+    } catch (err) {
+      wbShowError(errText(err));
+      return;
+    }
+    if (!ops || !ops.length) {
+      if (seqEdits.pending.size) flushSeqEdits();
+      return;
+    }
+    const edits = { ops };
+    if (wbp().dirty) {
+      edits.bpm = clampWbBpm(wbp().bpm, doc.bpm);
+      edits.looping = Boolean(wbp().looping);
+      edits.triggers = (wbp().triggers || []).map(triggerDoc);
+    }
+    seqEdits.inflight = true;
+    const gen = seqEdits.gen;
+    try {
+      const next = await invoke('project_save', { path: doc.path, edits });
+      if (gen !== seqEdits.gen) return;
+      applyProjectDoc(next, item.opts || {});
+    } catch (err) {
+      if (gen !== seqEdits.gen) return;
+      // The file (and the open document) are unchanged: snap the widgets back first,
+      // then leave the refusal on error banner + status strip (updateSeqDoc clears a
+      // flash message, so the error goes on after the snap-back).
+      updateSeqDoc();
+      wbShowError(errText(err));
+    } finally {
+      seqEdits.inflight = false;
+      if (seqEdits.pending.size) {
+        if (seqEdits.raf) {
+          cancelAnimationFrame(seqEdits.raf);
+          seqEdits.raf = 0;
+        }
+        flushSeqEdits();
+      }
+    }
+  }
+
+  function applyProjectDoc(next, opts = {}) {
+    const prevCue = wbp().cue;
+    wbp().doc = next;
+    wbp().dirty = false;
+    wbp().statusFlash = '';
+    if (wbp().statusFlashTimer) {
+      clearTimeout(wbp().statusFlashTimer);
+      wbp().statusFlashTimer = 0;
+    }
+    wbp().bpm = Number(next.bpm) || 120;
+    wbp().looping = Boolean(next.looping);
+    wbp().triggers = (next.triggers || []).map(parseTriggerRow);
+    wbp().triggersKey = '';
+    wbp().cueLengthBeats = next.cues.map((c) => Number(c.lengthBeats));
+    let cue = typeof opts.select === 'function'
+      ? opts.select(next)
+      : (opts.cueIndex != null ? opts.cueIndex : prevCue);
+    if (!Number.isFinite(Number(cue))) cue = prevCue;
+    cue = Math.max(0, Math.min(next.cues.length - 1, Math.round(Number(cue))));
+    wbp().cue = cue;
+    wbp().page = Math.floor(cue / SEQ_CUE_PAGE);
+    wbp().selCue = -1;
+    wbp().metaCue = -1;
+    wbp().sceneUiCue = -1;
+    const total = Number(next.totalBeats) || 0;
+    if (wbp().beat > total) wbp().beat = total;
+    if (opts.seekToSelected && next.cues[cue]) {
+      wbp().beat = Math.max(0, Math.min(total, Number(next.cues[cue].startBeat) || 0));
+    }
+    hideError();
+    updateSeqDoc();
+    if (opts.seekToSelected && next.cues[cue]) {
+      seekBeat(Number(next.cues[cue].startBeat));
+    } else {
+      setProjectBeatUi();
+    }
+    updateWbLiveUi();
+    if (state.workbench || (state.stage.active && state.stage.prev === 'show')) {
+      renderProjectFrame(true);
+    }
+  }
+
+  function seqValueText(id, spec, value) {
+    const ent = seqUi.sceneKnobs[id] || seqUi.lookKnobs[id];
+    const fmt = ent ? seqKnobFormat(id, ent.spec || spec) : (v) => String(v);
+    const unit = seqKnobUnit(id);
+    return `${fmt(value)}${unit ? ` ${unit}` : ''}`;
+  }
+
+  function onSeqCueTransitionInput(kind, value) {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues[wbp().cue] || liveActive()) return;
+    const index = wbp().cue;
+    const kindIdx = kind === 'kind' ? Number(value) : (seqUi.kindSw ? seqUi.kindSw.getIndex() : 0);
+    const easeIdx = kind === 'ease' ? Number(value) : (seqUi.easeSw ? seqUi.easeSw.getIndex() : 0);
+    const nextKind = SEQ_KINDS[kindIdx] || 'cut';
+    let beats = seqUi.beatsKnob ? Number(seqUi.beatsKnob.getValue()) : 0;
+    // A cut stores no span; switching to blend/morph with a zero span seeds one beat so
+    // the new transition is visible (the knob follows).
+    if (nextKind !== 'cut' && !(beats > 0)) {
+      beats = Math.min(1, Number(doc.cues[index].lengthBeats) || 1);
+      if (seqUi.beatsKnob) seqUi.beatsKnob.setValue(beats, { raw: true });
+    }
+    if (nextKind === 'cut') beats = 0;
+    if (kind === 'kind') seqShowLcd('KIND', nextKind.toUpperCase());
+    else if (kind === 'ease') seqShowLcd('EASE', (SEQ_EASES[easeIdx] || 'linear').toUpperCase());
+    else seqShowLcd('BEATS', Number(beats).toFixed(1));
+    queueSeqEdit(`cueTransition:${index}`, () => {
+      const d = wbp().doc;
+      if (!d || !d.cues[index]) return [];
+      return [{
+        op: 'cueTransition',
+        index,
+        kind: nextKind,
+        beats: Number(beats),
+        ease: SEQ_EASES[easeIdx] || 'linear',
+      }];
+    });
+  }
+
+  function onSeqCueLenInput(value) {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues[wbp().cue] || liveActive()) return;
+    const index = wbp().cue;
+    const beats = Number(value);
+    seqShowLcd('LEN', `${beats.toFixed(1)} b`);
+    queueSeqEdit(`cueLength:${index}`, () => {
+      const d = wbp().doc;
+      if (!d || !d.cues[index]) return [];
+      return [{ op: 'cueLength', index, beats: Number(beats) }];
+    });
+  }
+
+  function uniqueSeqSceneName(doc, cue) {
+    const base = `${cue.resolvedOscillation || cue.oscillation || 'scene'}-scene`;
+    const names = new Set((doc.scenes || []).map((s) => s.name));
+    if (!names.has(base)) return base;
+    let n = 2;
+    while (names.has(`${base}-${n}`)) n += 1;
+    return `${base}-${n}`;
+  }
+
+  function onSeqSceneParamInput(id, value) {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues[wbp().cue] || liveActive()) return;
+    const index = wbp().cue;
+    const ent = seqUi.sceneKnobs[id];
+    const spec = ent ? ent.spec : paramSpecs.get(id);
+    const v = Number(Number(value).toFixed(4));
+    seqShowLcd(spec ? spec.label.toUpperCase() : id.toUpperCase(), seqValueText(id, spec, v));
+    queueSeqEdit(`sceneParam:${index}:${id}`, () => {
+      const d = wbp().doc;
+      if (!d || !d.cues[index]) return [];
+      const cue = d.cues[index];
+      let sceneName = cue.scene;
+      const ops = [];
+      if (!sceneName) {
+        sceneName = uniqueSeqSceneName(d, cue);
+        ops.push({
+          op: 'sceneEnsure',
+          name: sceneName,
+          oscillation: cue.resolvedOscillation || cue.oscillation || null,
+        });
+        ops.push({ op: 'cueScene', index, scene: sceneName });
+      }
+      ops.push({ op: 'sceneParam', name: sceneName, id, value: v });
+      return ops;
+    });
+  }
+
+  function onSeqLookInput(id, value) {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues[wbp().cue] || liveActive()) return;
+    const ent = seqUi.lookKnobs[id];
+    const spec = ent ? ent.spec : paramSpecs.get(id);
+    const index = wbp().cue;
+    const v = Number(Number(value).toFixed(4));
+    seqShowLcd(spec ? spec.label.toUpperCase() : id.toUpperCase(), seqValueText(id, spec, v));
+    const cue = doc.cues[index];
+    if (cue && cue.scene) {
+      const field = { 'look.exposure': 'exposure', 'look.bloom': 'bloom', 'look.halo': 'halo', 'look.persistence': 'slowFrac' }[id];
+      if (!field) return;
+      queueSeqEdit(`sceneLook:${index}:${id}`, () => {
+        const d = wbp().doc;
+        const c = d && d.cues[index];
+        if (!c || !c.scene) return [];
+        return [{ op: 'sceneLook', name: c.scene, look: { [field]: v } }];
+      });
+      return;
+    }
+    // Cue with no scene: the look is a preview-only, document-level edit (the cue's
+    // values come from the registry / oscillation; a scene is only created by the
+    // Scene Signal knobs). It rides the project request's look override fields.
+    const key = id.slice('look.'.length);
+    const ov = wbp().sceneOverrides[index] || (wbp().sceneOverrides[index] = {});
+    ov[key] = v;
+    if (spec) queueParamWrite(spec, v, { moving: true, source: 'knob' });
+    renderProjectFrame(true);
   }
 
   // ── trigger map (document shape in, document shape out) ───────────────
@@ -7079,13 +8261,13 @@
         tdRaw.colSpan = 4;
         const summary = document.createElement('input');
         summary.type = 'text';
-        summary.className = 'inline-input tiny wb-trig-raw';
+        summary.className = 'sd-tin wb-trig-raw';
         summary.disabled = true;
         summary.value = row.summary || '';
         summary.title = JSON.stringify(row.raw);
         tdRaw.appendChild(summary);
         const note = document.createElement('span');
-        note.className = 'wb-trig-note';
+        note.className = 'wb-trig-note sd-trig-note';
         note.textContent = 'read-only · kept as-is on save';
         tdRaw.appendChild(note);
 
@@ -7093,7 +8275,7 @@
         tdBtn.className = 'wb-row-actions';
         const del = document.createElement('button');
         del.type = 'button';
-        del.className = 'btn tiny ghost';
+        del.className = 'pl-key pl-key--sm sd-del';
         del.textContent = '×';
         del.title = 'Remove this row';
         del.addEventListener('click', () => {
@@ -7112,7 +8294,7 @@
 
       const tdOn = document.createElement('td');
       const selOn = document.createElement('select');
-      selOn.className = 'select dark compact';
+      selOn.className = 'sd-tsel sd-tsel--on';
       for (const k of ['note', 'cc']) {
         const opt = document.createElement('option');
         opt.value = k;
@@ -7132,7 +8314,7 @@
       inVal.min = '0';
       inVal.max = '127';
       inVal.step = '1';
-      inVal.className = 'inline-input tiny';
+      inVal.className = 'sd-tin sd-tin--num';
       inVal.value = String(row.value);
       inVal.addEventListener('input', () => {
         rows[i].value = Number(inVal.value);
@@ -7142,7 +8324,7 @@
 
       const tdAct = document.createElement('td');
       const selAct = document.createElement('select');
-      selAct.className = 'select dark compact';
+      selAct.className = 'sd-tsel sd-tsel--act';
       for (const a of TRIGGER_ACTIONS) {
         const opt = document.createElement('option');
         opt.value = a;
@@ -7155,7 +8337,7 @@
       const tdCue = document.createElement('td');
       const inCue = document.createElement('input');
       inCue.type = 'text';
-      inCue.className = 'inline-input tiny';
+      inCue.className = 'sd-tin sd-tin--target';
       inCue.placeholder = 'idx/name';
       inCue.value = row.cue;
       inCue.disabled = row.action !== 'goto';
@@ -7175,7 +8357,7 @@
       tdBtn.className = 'wb-row-actions';
       const del = document.createElement('button');
       del.type = 'button';
-      del.className = 'btn tiny ghost';
+      del.className = 'pl-key pl-key--sm sd-del';
       del.textContent = '×';
       del.title = 'Remove this row';
       del.addEventListener('click', () => {
@@ -7185,13 +8367,14 @@
       });
       tdBtn.append(del);
 
-      // Per-row Fire buttons live in the developer drawer (D), ; the row itself
+      // Per-row Fire buttons live in the developer drawer (D); the row itself
       // keeps only its edit controls. Their DOM ids are `wbTrigFire-<i>`.
       if (fireRoot) fireRoot.appendChild(makeTriggerFireButton(i, row));
 
       tr.append(tdOn, tdVal, tdAct, tdCue, tdBtn);
       tbody.appendChild(tr);
     });
+    renderSeqJackBay();
   }
 
   async function fireTrigger(index) {
@@ -7223,19 +8406,44 @@
     // A newly opened document has no run of its own yet (#110): drop the old snapshot.
     wbp().liveGen += 1;
     wbp().live = null;
+    // Drop queued cue-field edits from the previous document and invalidate any reply
+    // still in flight (a save of the old document must not apply to the new one).
+    seqEdits.gen += 1;
+    seqEdits.pending.clear();
+    if (seqEdits.raf) {
+      cancelAnimationFrame(seqEdits.raf);
+      seqEdits.raf = 0;
+    }
     const doc = await invoke('project_open', { path });
     wbp().doc = doc;
     wbp().beat = 0;
     wbp().cue = 0;
+    wbp().page = 0;
+    wbp().selCue = -1;
     wbp().playing = false;
     wbp().queuedReset = false;
     wbp().dirty = false;
+    wbp().bpm = Number(doc.bpm) || 120;
+    wbp().looping = Boolean(doc.looping);
+    wbp().triggers = (doc.triggers || []).map(parseTriggerRow);
+    wbp().triggersKey = '';
+    wbp().rulerKey = '';
     wbp().sceneOverrides = {};
     wbp().sceneUiCue = -1;
     wbp().metaCue = -1;
-    $('#wbScreen').classList.remove('has-frame');
+    wbp().statusFlash = '';
+    if (wbp().statusFlashTimer) {
+      clearTimeout(wbp().statusFlashTimer);
+      wbp().statusFlashTimer = 0;
+    }
+    const screen = $('#wbScreen');
+    if (screen) {
+      screen.classList.remove('has-frame');
+      screen.classList.add('raw-mode');
+    }
     hideError();
-    updateWorkbench();
+    updateSeqDoc();
+    updateWbLiveUi();
     wbMsg(`opened ${doc.path} — ${doc.cues.length} cues, ${doc.totalBeats} beats`);
     setFootMsg(`Project ${doc.name} · ${doc.cues.length} cues · ${doc.totalBeats} beats`);
     await renderProjectFrame(true);
@@ -7252,6 +8460,8 @@
   }
 
   async function wbSave() {
+    // Any queued cue-field write lands first so Save never races a batch to the file.
+    await waitSeqEdits();
     const doc = wbp().doc;
     if (!doc) {
       wbMsg('no project open');
@@ -7268,30 +8478,21 @@
         wbShowError('Refusing to save a .owb project over a graph JSON path');
         return false;
       }
-      const bpm = clampWbBpm($('#wbBpm').value, doc.bpm);
-      if ($('#wbBpm')) $('#wbBpm').value = String(bpm);
+      const bpm = clampWbBpm(wbp().bpm, doc.bpm);
       wbp().bpm = bpm;
+      if (seqUi.bpmKnob) seqUi.bpmKnob.setValue(bpm, { raw: true });
       // Cue lengths name every cue in order (project_save validates the count).
-      const cueLengthBeats = doc.cues.map((cue, i) => {
-        const raw = Number(wbp().cueLengthBeats ? wbp().cueLengthBeats[i] : NaN);
-        return Number.isFinite(raw) && raw > 0 ? raw : Number(cue.lengthBeats);
-      });
+      const cueLengthBeats = doc.cues.map((cue) => Number(cue.lengthBeats));
       const edits = {
         bpm,
-        looping: Boolean($('#wbLoop').checked),
+        looping: Boolean(wbp().looping),
         cueLengthBeats,
-        triggers: wbp().triggers.map(triggerDoc),
+        triggers: (wbp().triggers || []).map(triggerDoc),
       };
       const next = await invoke('project_save', { path: target, edits });
-      wbp().doc = next;
-      wbp().dirty = false;
-      const totalBeats = Number(next.totalBeats) || 0;
-      if (wbp().beat > totalBeats) wbp().beat = totalBeats;
-      hideError();
-      updateWorkbench();
-      wbMsg(`saved ${next.path} — bpm ${next.bpm}, ${next.cues.length} cues, ${next.triggers.length} trigger rows`);
+      applyProjectDoc(next, { cueIndex: wbp().cue });
       setFootMsg(`Saved ${next.path}`);
-      if (state.workbench || state.stage.active) renderProjectFrame(true);
+      wbMsg(`saved ${next.path} — bpm ${next.bpm}, ${next.cues.length} cues, ${next.triggers.length} trigger rows`);
       return true;
     } catch (err) {
       wbShowError(errText(err));
@@ -7439,8 +8640,8 @@
     }
     const cue = doc ? wbCueFor(b) : null;
     const cues = doc ? doc.cues : [];
-    const curName = cue ? cue.oscillation : '—';
-    const nextName = cue && cue.index + 1 < cues.length ? cues[cue.index + 1].oscillation : '—';
+    const curName = cue ? cueLabel(cue) : '—';
+    const nextName = cue && cue.index + 1 < cues.length ? cueLabel(cues[cue.index + 1]) : '—';
     setText('#stageCue', `${curName} → ${nextName}`);
     const bars = Math.max(1, Math.round(total / 4));
     const barNo = Math.floor(b / 4) + 1;
@@ -7505,7 +8706,7 @@
   function wireWorkbench() {
     $('#btnProjectView').addEventListener('click', () => {
       if (state.workbench) {
-        // Leaving the Show surface with unsaved edits asks first (J5).
+        // Leaving the SEQ surface with unsaved edits asks first (J5).
         if (!confirmDiscard()) return;
         setWorkbench(false);
       } else {
@@ -7519,9 +8720,19 @@
     $('#wbSaveTrig').addEventListener('click', wbSave);
     $('#wbPlay').addEventListener('click', wbTogglePlay);
     $('#wbRewind').addEventListener('click', () => seekBeat(0));
+    $('#wbPrev').addEventListener('click', () => stepWbCue(-1));
+    $('#wbNext').addEventListener('click', () => stepWbCue(1));
     $('#wbLiveStart').addEventListener('click', wbLiveStart);
     $('#wbLiveStop').addEventListener('click', () => wbLiveStop(true));
     $('#wbRefreshPorts').addEventListener('click', wbRefreshLiveInputs);
+
+    // Trigger map sheet (the jack bay is the visual summary; the sheet edits rows).
+    $('#seqTrigEdit').addEventListener('click', () => setTrigSheet(true));
+    $('#seqTrigClose').addEventListener('click', () => setTrigSheet(false));
+    const sheet = $('#wbTriggers');
+    sheet.addEventListener('click', (e) => {
+      if (e.target === sheet) setTrigSheet(false);
+    });
     $('#wbAddTrigger').addEventListener('click', () => {
       wbp().triggers.push({
         raw: undefined, passThrough: false, kind: 'note', value: 60, action: 'next', cue: '', cueKind: 'index', summary: '',
@@ -7529,30 +8740,99 @@
       wbMarkDirty();
       renderTriggerRows();
     });
-    $('#wbBpm').addEventListener('change', (e) => {
-      const bpm = clampWbBpm(e.target.value, wbp().bpm);
-      e.target.value = String(bpm);
-      wbp().bpm = bpm;
-      wbMarkDirty();
-      refreshTransRead();
+
+    // Cue field: add / delete / reorder (one validated project_save batch each).
+    $('#seqCueAdd').addEventListener('click', () => {
+      const doc = wbp().doc;
+      if (!doc || !doc.cues.length) return;
+      const at = Math.max(0, Math.min(doc.cues.length - 1, wbp().cue));
+      const source = doc.cues[at];
+      const osc = source.resolvedOscillation || source.oscillation || '';
+      queueSeqEdit('structure:add', () => {
+        const d = wbp().doc;
+        if (!d) return [];
+        const after = Math.max(0, Math.min(d.cues.length - 1, at));
+        return [{
+          op: 'cueAdd',
+          after,
+          oscillation: osc,
+          scene: null,
+          lengthBeats: 4,
+          transition: { kind: 'cut', beats: 0, ease: 'linear' },
+        }];
+      }, {
+        select: (next) => Math.max(0, Math.min(next.cues.length - 1, at + 1)),
+        seekToSelected: true,
+      });
     });
-    $('#wbLoop').addEventListener('change', (e) => {
-      wbp().looping = Boolean(e.target.checked);
-      wbMarkDirty();
-      refreshTransRead();
+    $('#seqCueDel').addEventListener('click', () => {
+      const doc = wbp().doc;
+      if (!doc || doc.cues.length <= 1) return;
+      const index = wbp().cue;
+      queueSeqEdit('structure:del', () => [{ op: 'cueRemove', index }], {
+        select: (next) => Math.max(0, Math.min(next.cues.length - 1, index)),
+        seekToSelected: true,
+      });
     });
+    const moveCue = (dir) => {
+      const doc = wbp().doc;
+      if (!doc) return;
+      const from = wbp().cue;
+      const to = from + dir;
+      if (to < 0 || to >= doc.cues.length) return;
+      queueSeqEdit('structure:move', () => [{ op: 'cueMove', from, to }], {
+        select: () => to,
+        seekToSelected: true,
+      });
+    };
+    $('#seqCueMovePrev').addEventListener('click', () => moveCue(-1));
+    $('#seqCueMoveNext').addEventListener('click', () => moveCue(1));
+
+    // Rail: click a module to select + seek.
+    $('#seqRail').addEventListener('click', (e) => {
+      const mod = e.target && e.target.closest ? e.target.closest('.sd-mod') : null;
+      if (!mod) return;
+      selectCue(Number(mod.dataset.index));
+    });
+    // Rail paging: nine modules per page.
+    const pageBy = (dir) => {
+      const doc = wbp().doc;
+      if (!doc) return;
+      const pages = Math.max(1, Math.ceil(doc.cues.length / SEQ_CUE_PAGE));
+      const next = Math.max(0, Math.min(pages - 1, (Number(wbp().page) || 0) + dir));
+      if (next === wbp().page) return;
+      wbp().page = next;
+      updateSeqRail(doc);
+      updateSeqFoot(doc);
+    };
+    $('#seqPagePrev').addEventListener('click', () => pageBy(-1));
+    $('#seqPageNext').addEventListener('click', () => pageBy(1));
+
     $('#wbBeat').addEventListener('input', (e) => {
       if (wbp().playing) wbStop(false);
-      const total = wbp().doc ? wbp().doc.totalBeats || 0 : 0;
+      if (liveActive()) wbLiveStop(false, true);
+      const total = wbp().doc ? Number(wbp().doc.totalBeats) || 0 : 0;
       wbp().beat = Math.max(0, Math.min(total, Number(e.target.value) || 0));
       setProjectBeatUi();
       renderProjectFrame(true);
     });
+
+    // Live config controls re-read into the deck sub-line (clock / quantise / OSC).
+    for (const sel of ['#wbClock', '#wbQuantise', '#wbOscPort', '#wbDry', '#wbMidiPort', '#wbDevice']) {
+      const el = $(sel);
+      if (!el) continue;
+      const evt = el.type === 'checkbox' || el.tagName === 'SELECT' ? 'change' : 'input';
+      el.addEventListener(evt, () => {
+        updateSeqLiveSub();
+        updateSeqTransportWidgets();
+      });
+    }
   }
 
   // ───────────────────────────── init ─────────────────────────────
   function init() {
     buildRackShell();
+    buildSeqShell();
     ensureMidiSettingsUi();
     ensureCcBindingsDrawer();
     syncCcMarks();

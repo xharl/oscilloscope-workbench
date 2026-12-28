@@ -46,8 +46,9 @@ use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Re
 use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, check_imports, parse_project, prepare_project, resolve_import_paths,
-    to_project_json, validate_cc_bindings, CcBinding, ClockSource, Ease, MotionMode, OscLook,
-    Project, ProjectEngine, Quantise, Session, TransitionKind, Trigger, TriggerAction,
+    to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease, MotionMode, OscLook,
+    OscMix, OscMotion, Project, ProjectEngine, Quantise, Session, Transition,
+    TransitionKind, Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -587,18 +588,119 @@ pub struct CueInfo {
     pub index: usize,
     /// The oscillation this cue plays (`Project::cues[i].oscillation`).
     pub oscillation: String,
+    /// The scene this cue shows (`Project::cues[i].scene`).
+    pub scene: Option<String>,
+    /// The oscillation the cue resolves to: its own, or the one its scene supplies
+    /// (`Project::cue_oscillation`). Empty when the cue resolves to nothing.
+    pub resolved_oscillation: String,
     /// Beats before this cue (`Project::cue_start_beats`).
     pub start_beat: f64,
     pub length_beats: f64,
     pub end_beat: f64,
     /// `cut` | `blend` | `morph` — the transition on the incoming cue.
     pub transition_kind: String,
-    /// The transition's stored window in beats (`cut` spans zero).
+    /// The transition's span in beats (`cut` spans zero).
     pub transition_beats: f64,
+    /// The transition's stored `beats` field (kept by a `cut`).
+    pub transition_stored_beats: f64,
     /// `linear` | `in` | `out` | `in_out`.
     pub transition_ease: String,
     /// The cue's tube profile.
     pub profile: String,
+}
+
+/// One scene of the open document: parameter overrides, look and motion.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneInfo {
+    pub name: String,
+    pub oscillation: Option<String>,
+    pub params: BTreeMap<String, f64>,
+    pub look: Option<LookInfo>,
+    pub motion: Option<MotionInfo>,
+}
+
+/// The tube look of a scene or oscillation (the `OscLook` fields, camelCase).
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookInfo {
+    pub exposure: f64,
+    pub bloom: f64,
+    pub halo: f64,
+    pub slow_frac: f64,
+    pub slow_tau_ms: f64,
+}
+
+impl LookInfo {
+    fn from_look(look: &OscLook) -> Self {
+        Self {
+            exposure: look.exposure,
+            bloom: look.bloom,
+            halo: look.halo,
+            slow_frac: look.slow_frac,
+            slow_tau_ms: look.slow_tau_ms,
+        }
+    }
+}
+
+/// A beat-driven motion override (the `OscMotion` fields, camelCase).
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotionInfo {
+    pub mode: String,
+    pub period_beats: f64,
+    pub amp: f64,
+    pub phase: f64,
+}
+
+impl MotionInfo {
+    fn from_motion(motion: &OscMotion) -> Self {
+        Self {
+            mode: motion_name(motion.mode).to_string(),
+            period_beats: motion.period_beats,
+            amp: motion.amp,
+            phase: motion.phase,
+        }
+    }
+}
+
+fn mix_law_name(law: MixLaw) -> &'static str {
+    match law {
+        MixLaw::Linear => "linear",
+        MixLaw::EqualPower => "equal_power",
+        MixLaw::Smooth => "smooth",
+    }
+}
+
+/// The read-only mixer block of one embedded oscillation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixInfo {
+    /// `none` | `file` | `stream`.
+    pub source: String,
+    pub path: Option<String>,
+    pub device: Option<String>,
+    /// `linear` | `equal_power` | `smooth`.
+    pub law: String,
+    pub gain_a: f64,
+    pub gain_b: f64,
+    pub xfade: f64,
+    pub mute: bool,
+}
+
+impl MixInfo {
+    fn from_mix(mix: &OscMix) -> Self {
+        Self {
+            source: mix.source.name().to_string(),
+            path: mix.path.clone(),
+            device: mix.device.clone(),
+            law: mix_law_name(mix.law).to_string(),
+            gain_a: mix.gain_a,
+            gain_b: mix.gain_b,
+            xfade: mix.xfade,
+            mute: mix.mute,
+        }
+    }
 }
 
 /// One embedded oscillation, summarized for the cue inspector.
@@ -617,6 +719,8 @@ pub struct OscInfo {
     pub halo: f64,
     pub slow_frac: f64,
     pub slow_tau_ms: f64,
+    /// The oscillation's mixer block, when the document sets one.
+    pub mix: Option<MixInfo>,
     /// The graph document, pretty-printed for the inspector's read-only pane.
     pub graph_json: String,
     pub nodes: usize,
@@ -642,6 +746,8 @@ pub struct ProjectDoc {
     pub samples_per_frame: u32,
     pub cues: Vec<CueInfo>,
     pub oscillations: Vec<OscInfo>,
+    /// The document's named scenes (parameter / look / motion overrides).
+    pub scenes: Vec<SceneInfo>,
     /// The document's own trigger rows (`{"on":{"note":60},"action":"next"}`): the
     /// frontend edits exactly the JSON the file holds and `project_save` parses it
     /// back through `owb_project`'s validation, so no second trigger dialect exists.
@@ -649,6 +755,10 @@ pub struct ProjectDoc {
 }
 
 /// An edit of the open document (`project_save`). Absent fields are left alone.
+///
+/// `ops` are applied in order and validate through `owb_project`'s cue/scene edit API:
+/// any invalid op returns its validation error and the file is not written, so a Save of
+/// the cue field is one atomic write + re-open and the reply is what the file now holds.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProjectEdits {
@@ -658,6 +768,304 @@ pub struct ProjectEdits {
     pub cue_length_beats: Option<Vec<f64>>,
     /// Replacement trigger map, in the document's own JSON shape.
     pub triggers: Option<Vec<Trigger>>,
+    /// Ordered validated cue / scene edits (see [`ProjectEdit`]).
+    pub ops: Vec<ProjectEdit>,
+}
+
+/// One cue / scene edit, tagged `"op"` with camelCase variant names.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum ProjectEdit {
+    /// Insert a cue after index `after` (`null` appends).
+    CueAdd {
+        #[serde(default)]
+        after: Option<usize>,
+        #[serde(default)]
+        oscillation: String,
+        #[serde(default)]
+        scene: Option<String>,
+        #[serde(rename = "lengthBeats")]
+        length_beats: f64,
+        #[serde(default)]
+        transition: Option<TransitionEdit>,
+    },
+    CueRemove {
+        index: usize,
+    },
+    CueMove {
+        from: usize,
+        to: usize,
+    },
+    CueLength {
+        index: usize,
+        beats: f64,
+    },
+    CueTransition {
+        index: usize,
+        kind: String,
+        beats: f64,
+        ease: String,
+    },
+    CueOscillation {
+        index: usize,
+        oscillation: String,
+    },
+    CueScene {
+        index: usize,
+        #[serde(default)]
+        scene: Option<String>,
+    },
+    SceneEnsure {
+        name: String,
+        #[serde(default)]
+        oscillation: Option<String>,
+    },
+    SceneRemove {
+        name: String,
+    },
+    SceneParam {
+        name: String,
+        id: String,
+        value: f64,
+    },
+    /// Set or clear (`look: null`) the scene's tube look; a partial patch keeps the
+    /// other fields of the current look (the scene's oscillation look when it sets none).
+    SceneLook {
+        name: String,
+        #[serde(default)]
+        look: Option<LookEdit>,
+    },
+    /// Set or clear (`motion: null`) the scene's motion; a partial patch keeps the other
+    /// fields of the current motion (the scene's oscillation motion when it sets none).
+    SceneMotion {
+        name: String,
+        #[serde(default)]
+        motion: Option<MotionEdit>,
+    },
+}
+
+/// A transition on a new cue (`kind` defaults to `cut`, `ease` to `linear`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TransitionEdit {
+    pub kind: Option<String>,
+    pub beats: Option<f64>,
+    pub ease: Option<String>,
+}
+
+/// A look override patch: only the given fields change.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LookEdit {
+    pub exposure: Option<f64>,
+    pub bloom: Option<f64>,
+    pub halo: Option<f64>,
+    pub slow_frac: Option<f64>,
+    pub slow_tau_ms: Option<f64>,
+}
+
+/// A motion override patch: only the given fields change.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MotionEdit {
+    pub mode: Option<String>,
+    pub period_beats: Option<f64>,
+    pub amp: Option<f64>,
+    pub phase: Option<f64>,
+}
+
+fn parse_transition_kind(name: &str) -> Result<TransitionKind, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cut" => Ok(TransitionKind::Cut),
+        "blend" => Ok(TransitionKind::Blend),
+        "morph" => Ok(TransitionKind::Morph),
+        other => Err(format!(
+            "unknown transition kind {other:?} (cut, blend, morph)"
+        )),
+    }
+}
+
+fn parse_ease(name: &str) -> Result<Ease, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "linear" => Ok(Ease::Linear),
+        "in" => Ok(Ease::In),
+        "out" => Ok(Ease::Out),
+        "in_out" => Ok(Ease::InOut),
+        other => Err(format!(
+            "unknown transition ease {other:?} (linear, in, out, in_out)"
+        )),
+    }
+}
+
+fn parse_motion_mode(name: &str) -> Result<MotionMode, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(MotionMode::Off),
+        "sway" => Ok(MotionMode::Sway),
+        "spin" => Ok(MotionMode::Spin),
+        "pulse" => Ok(MotionMode::Pulse),
+        other => Err(format!(
+            "unknown motion mode {other:?} (off, sway, spin, pulse)"
+        )),
+    }
+}
+
+fn tube_default_look() -> OscLook {
+    OscLook {
+        exposure: 3.6,
+        bloom: 0.35,
+        halo: 0.06,
+        slow_frac: 0.04,
+        slow_tau_ms: 50.0,
+    }
+}
+
+fn default_motion() -> OscMotion {
+    OscMotion {
+        mode: MotionMode::Off,
+        period_beats: 2.0,
+        amp: 0.1,
+        phase: 0.0,
+    }
+}
+
+/// The look a partial [`ProjectEdit::SceneLook`] patches when the scene sets none: its
+/// oscillation's look, or the tube defaults for a scene with no oscillation.
+fn scene_look_base(project: &Project, name: &str) -> Result<OscLook, String> {
+    let scene = project
+        .scene(name)
+        .ok_or_else(|| format!("scene {name:?}: this project has no scene by that name"))?;
+    Ok(scene
+        .oscillation
+        .as_deref()
+        .and_then(|osc| project.oscillation(osc))
+        .map(|osc| osc.look)
+        .unwrap_or_else(tube_default_look))
+}
+
+/// The motion a partial [`ProjectEdit::SceneMotion`] patches when the scene sets none.
+fn scene_motion_base(project: &Project, name: &str) -> Result<OscMotion, String> {
+    let scene = project
+        .scene(name)
+        .ok_or_else(|| format!("scene {name:?}: this project has no scene by that name"))?;
+    Ok(scene
+        .oscillation
+        .as_deref()
+        .and_then(|osc| project.oscillation(osc))
+        .map(|osc| osc.motion)
+        .unwrap_or_else(default_motion))
+}
+
+/// Apply one validated edit to the candidate project; on error nothing has been written.
+fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), String> {
+    match edit {
+        ProjectEdit::CueAdd {
+            after,
+            oscillation,
+            scene,
+            length_beats,
+            transition,
+        } => {
+            let transition = match transition {
+                Some(edit) => Transition {
+                    kind: match edit.kind.as_deref() {
+                        Some(kind) => parse_transition_kind(kind)?,
+                        None => TransitionKind::Cut,
+                    },
+                    beats: edit.beats.unwrap_or(0.0),
+                    ease: match edit.ease.as_deref() {
+                        Some(ease) => parse_ease(ease)?,
+                        None => Ease::Linear,
+                    },
+                },
+                None => Transition::cut(),
+            };
+            let mut cue = Cue::new(oscillation.clone(), *length_beats, transition);
+            if let Some(name) = scene {
+                cue.scene = Some(name.clone());
+            }
+            project.add_cue(*after, cue)?;
+        }
+        ProjectEdit::CueRemove { index } => {
+            project.remove_cue(*index)?;
+        }
+        ProjectEdit::CueMove { from, to } => project.move_cue(*from, *to)?,
+        ProjectEdit::CueLength { index, beats } => project.set_cue_length(*index, *beats)?,
+        ProjectEdit::CueTransition {
+            index,
+            kind,
+            beats,
+            ease,
+        } => {
+            let kind = parse_transition_kind(kind)?;
+            let ease = parse_ease(ease)?;
+            project.set_cue_transition(*index, kind, *beats, ease)?;
+        }
+        ProjectEdit::CueOscillation { index, oscillation } => {
+            project.set_cue_oscillation(*index, oscillation)?;
+        }
+        ProjectEdit::CueScene { index, scene } => {
+            project.set_cue_scene(*index, scene.as_deref())?;
+        }
+        ProjectEdit::SceneEnsure { name, oscillation } => {
+            project.ensure_scene(name, oscillation.as_deref())?;
+        }
+        ProjectEdit::SceneRemove { name } => {
+            project.remove_scene(name)?;
+        }
+        ProjectEdit::SceneParam { name, id, value } => {
+            project.set_scene_param(name, id, *value)?;
+        }
+        ProjectEdit::SceneLook { name, look } => match look {
+            None => project.set_scene_look(name, None)?,
+            Some(edit) => {
+                let base = scene_look_base(project, name)?;
+                let mut next = project
+                    .scene(name)
+                    .and_then(|scene| scene.look)
+                    .unwrap_or(base);
+                if let Some(value) = edit.exposure {
+                    next.exposure = value;
+                }
+                if let Some(value) = edit.bloom {
+                    next.bloom = value;
+                }
+                if let Some(value) = edit.halo {
+                    next.halo = value;
+                }
+                if let Some(value) = edit.slow_frac {
+                    next.slow_frac = value;
+                }
+                if let Some(value) = edit.slow_tau_ms {
+                    next.slow_tau_ms = value;
+                }
+                project.set_scene_look(name, Some(next))?;
+            }
+        },
+        ProjectEdit::SceneMotion { name, motion } => match motion {
+            None => project.set_scene_motion(name, None)?,
+            Some(edit) => {
+                let base = scene_motion_base(project, name)?;
+                let mut next = project
+                    .scene(name)
+                    .and_then(|scene| scene.motion)
+                    .unwrap_or(base);
+                if let Some(mode) = edit.mode.as_deref() {
+                    next.mode = parse_motion_mode(mode)?;
+                }
+                if let Some(value) = edit.period_beats {
+                    next.period_beats = value;
+                }
+                if let Some(value) = edit.amp {
+                    next.amp = value;
+                }
+                if let Some(value) = edit.phase {
+                    next.phase = value;
+                }
+                project.set_scene_motion(name, Some(next))?;
+            }
+        },
+    }
+    Ok(())
 }
 
 /// One beat of the timeline, rendered (`project_render`).
@@ -973,18 +1381,20 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
         .enumerate()
         .map(|(index, cue)| {
             let start_beat = project.cue_start_beats(index);
-            let profile = project
-                .oscillation(&cue.oscillation)
-                .map(|osc| osc.profile.clone())
-                .unwrap_or_default();
+            let resolved = project.cue_oscillation(cue);
+            let resolved_oscillation = resolved.map(|osc| osc.name.clone()).unwrap_or_default();
+            let profile = resolved.map(|osc| osc.profile.clone()).unwrap_or_default();
             CueInfo {
                 index,
                 oscillation: cue.oscillation.clone(),
+                scene: cue.scene.clone(),
+                resolved_oscillation,
                 start_beat,
                 length_beats: cue.length_beats,
                 end_beat: start_beat + cue.length_beats,
                 transition_kind: transition_kind_name(cue.transition.kind).to_string(),
                 transition_beats: cue.transition.span_beats(),
+                transition_stored_beats: cue.transition.beats,
                 transition_ease: ease_name(cue.transition.ease).to_string(),
                 profile,
             }
@@ -1010,9 +1420,21 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
                 halo: osc.look.halo,
                 slow_frac: osc.look.slow_frac,
                 slow_tau_ms: osc.look.slow_tau_ms,
+                mix: osc.mix.as_ref().map(MixInfo::from_mix),
                 graph_json,
                 nodes: osc.graph.nodes.len(),
             }
+        })
+        .collect();
+    let scenes = project
+        .scenes
+        .iter()
+        .map(|scene| SceneInfo {
+            name: scene.name.clone(),
+            oscillation: scene.oscillation.clone(),
+            params: scene.params.clone(),
+            look: scene.look.as_ref().map(LookInfo::from_look),
+            motion: scene.motion.as_ref().map(MotionInfo::from_motion),
         })
         .collect();
     Ok(ProjectDoc {
@@ -1033,6 +1455,7 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
         samples_per_frame: session.engine.samples_per_frame(),
         cues,
         oscillations,
+        scenes,
         triggers: project.triggers.clone(),
     })
 }
@@ -2547,6 +2970,11 @@ impl Engine {
             let session = self.project.as_ref().ok_or("no project open")?;
             session.project.clone()
         };
+        // Cue/scene ops validate on every step (an invalid one changes nothing) and run
+        // before the flat fields so a removed/reordered cue is reflected in `cue_length_beats`.
+        for op in &edits.ops {
+            apply_project_edit(&mut project, op)?;
+        }
         if let Some(bpm) = edits.bpm {
             project.bpm = bpm;
         }
@@ -2645,13 +3073,22 @@ impl Engine {
             .get(cue_index)
             .ok_or_else(|| format!("project has no cue {cue_index}"))?
             .clone();
+        let (scene_look, resolved_osc) = session.project.appearance_at(req.beat);
+        let cue_look: OscLook = match scene_look {
+            Some(look) => *look,
+            None => session
+                .project
+                .oscillation(resolved_osc)
+                .map(|osc| osc.look)
+                .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {resolved_osc:?}"))?,
+        };
+        let resolved_osc = resolved_osc.to_string();
         let osc_index = session
             .project
             .oscillations
             .iter()
-            .position(|osc| osc.name == cue.oscillation)
-            .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {:?}", cue.oscillation))?;
-        let cue_look: OscLook = session.project.oscillations[osc_index].look;
+            .position(|osc| osc.name == resolved_osc)
+            .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {resolved_osc:?}"))?;
         let cue_start = session.project.cue_start_beats(cue_index);
         let total_beats = session.project.total_beats();
         let bpm = session.project.bpm;
@@ -2663,7 +3100,7 @@ impl Engine {
                 .project
                 .cues
                 .first()
-                .and_then(|first| session.project.oscillation(&first.oscillation))
+                .and_then(|first| session.project.cue_oscillation(first))
                 .map(|osc| osc.profile.clone())
                 .ok_or_else(|| {
                     format!(
@@ -2794,7 +3231,7 @@ impl Engine {
             bpm,
             looping,
             cue_index,
-            cue_oscillation: cue.oscillation,
+            cue_oscillation: resolved_osc,
             cue_start_beat: cue_start,
             cue_length_beats: cue.length_beats,
             beat_in_cue: pos.beat_in_cue,
@@ -6574,6 +7011,7 @@ mod tests {
             looping: Some(false),
             cue_length_beats: Some(vec![4.0, 8.0, 8.0, 8.0, 8.0, 6.0, 8.0, 8.0, 8.0]),
             triggers: Some(triggers.clone()),
+            ops: Vec::new(),
         };
         let path =
             std::env::temp_dir().join(format!("owb-gui-test-project-{}.owb", std::process::id()));
@@ -6645,7 +7083,581 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    // ---- one composite scratch per raster (issue #71) --------------------------------------
+    /// The cue-field ops: every `ProjectEdits::ops` variant round-trips a temp `.owb`
+    /// through one atomic write + re-open, and `ProjectDoc` carries the new fields.
+    #[test]
+    fn project_save_cue_and_scene_ops_round_trip() {
+        let path = std::env::temp_dir().join(format!("owb-gui-test-ops-{}.owb", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::copy(showcase_path(), &path).expect("copy the showcase");
+        let mut e = Engine::new();
+        let doc = e.project_open(path.to_str().unwrap()).expect("the showcase opens");
+        assert_eq!(doc.cues.len(), 9);
+        assert!(doc.scenes.is_empty());
+        assert_eq!(doc.cues[0].scene, None);
+        assert_eq!(doc.cues[0].resolved_oscillation, doc.cues[0].oscillation);
+        assert_eq!(doc.cues[0].transition_stored_beats, doc.cues[0].transition_beats);
+
+        // CueAdd: a crystal cue after cue 1 (start 12), 6 beats, morph 2 in_out; the flat
+        // fields in the same save still apply.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    bpm: Some(100.0),
+                    looping: Some(false),
+                    ops: vec![ProjectEdit::CueAdd {
+                        after: Some(1),
+                        oscillation: "crystal".into(),
+                        scene: None,
+                        length_beats: 6.0,
+                        transition: Some(TransitionEdit {
+                            kind: Some("morph".into()),
+                            beats: Some(2.0),
+                            ease: Some("in_out".into()),
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueAdd saves");
+        assert_eq!(saved.bpm, 100.0, "old field in the same save");
+        assert!(!saved.looping, "old field in the same save");
+        assert_eq!(saved.cues.len(), 10);
+        assert_eq!(saved.total_beats, 74.0);
+        let added = &saved.cues[2];
+        assert_eq!(added.oscillation, "crystal");
+        assert_eq!(added.scene, None);
+        assert_eq!(added.resolved_oscillation, "crystal");
+        assert_eq!(added.start_beat, 12.0);
+        assert_eq!(added.length_beats, 6.0);
+        assert_eq!(added.end_beat, 18.0);
+        assert_eq!(added.transition_kind, "morph");
+        assert_eq!(added.transition_beats, 2.0);
+        assert_eq!(added.transition_stored_beats, 2.0);
+        assert_eq!(added.transition_ease, "in_out");
+        assert_eq!(saved.cues[3].start_beat, 18.0, "later cues re-flow");
+
+        // CueLength.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueLength { index: 2, beats: 7.5 }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueLength saves");
+        assert_eq!(saved.cues[2].length_beats, 7.5);
+        assert_eq!(saved.cues[2].end_beat, 19.5);
+        assert_eq!(saved.cues[3].start_beat, 19.5);
+        assert_eq!(saved.total_beats, 75.5);
+
+        // CueTransition: a cut spans 0 beats while keeping its stored beats.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueTransition {
+                        index: 2,
+                        kind: "cut".into(),
+                        beats: 1.0,
+                        ease: "linear".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueTransition saves");
+        assert_eq!(saved.cues[2].transition_kind, "cut");
+        assert_eq!(saved.cues[2].transition_beats, 0.0);
+        assert_eq!(saved.cues[2].transition_stored_beats, 1.0);
+        assert_eq!(saved.cues[2].transition_ease, "linear");
+
+        // SceneEnsure + SceneParam + SceneLook + SceneMotion + CueScene + CueOscillation(""):
+        // a scene-only cue resolves its oscillation, look and motion through the scene.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneEnsure {
+                            name: "solo-crystal".into(),
+                            oscillation: Some("crystal".into()),
+                        },
+                        ProjectEdit::SceneParam {
+                            name: "solo-crystal".into(),
+                            id: "fit.margin".into(),
+                            value: 0.25,
+                        },
+                        ProjectEdit::SceneLook {
+                            name: "solo-crystal".into(),
+                            look: Some(LookEdit {
+                                exposure: Some(4.5),
+                                bloom: Some(0.4),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::SceneMotion {
+                            name: "solo-crystal".into(),
+                            motion: Some(MotionEdit {
+                                mode: Some("spin".into()),
+                                period_beats: Some(6.0),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::CueScene {
+                            index: 2,
+                            scene: Some("solo-crystal".into()),
+                        },
+                        ProjectEdit::CueOscillation {
+                            index: 2,
+                            oscillation: String::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("scene ops save");
+        assert_eq!(saved.scenes.len(), 1);
+        let scene = &saved.scenes[0];
+        assert_eq!(scene.name, "solo-crystal");
+        assert_eq!(scene.oscillation.as_deref(), Some("crystal"));
+        assert_eq!(scene.params.get("fit.margin"), Some(&0.25));
+        let crystal = saved
+            .oscillations
+            .iter()
+            .find(|osc| osc.name == "crystal")
+            .expect("crystal is embedded");
+        let look = scene.look.expect("scene look is carried");
+        assert_eq!(look.exposure, 4.5);
+        assert_eq!(look.bloom, 0.4);
+        assert_eq!(look.halo, crystal.halo, "unpatched field seeded from the oscillation");
+        assert_eq!(look.slow_frac, crystal.slow_frac);
+        assert_eq!(look.slow_tau_ms, crystal.slow_tau_ms);
+        let motion = scene.motion.expect("scene motion is carried");
+        assert_eq!(motion.mode, "spin");
+        assert_eq!(motion.period_beats, 6.0);
+        assert_eq!(motion.amp, crystal.motion_amp, "unpatched field seeded from the oscillation");
+        assert_eq!(motion.phase, crystal.motion_phase);
+        assert_eq!(saved.cues[2].oscillation, "");
+        assert_eq!(saved.cues[2].scene.as_deref(), Some("solo-crystal"));
+        assert_eq!(saved.cues[2].resolved_oscillation, "crystal");
+        assert_eq!(saved.cues[2].profile, crystal.profile);
+        // A scene-only cue renders through the scene's oscillation (not "" unknown).
+        e.project_frame_raw(&project_req(12.0))
+            .expect("the scene cue renders");
+
+        // Partial patches keep the other fields.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneLook {
+                            name: "solo-crystal".into(),
+                            look: Some(LookEdit {
+                                halo: Some(0.12),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::SceneMotion {
+                            name: "solo-crystal".into(),
+                            motion: Some(MotionEdit {
+                                amp: Some(0.25),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("partial patches save");
+        let look = saved.scenes[0].look.expect("look");
+        assert_eq!(look.exposure, 4.5, "unpatched exposure kept");
+        assert_eq!(look.bloom, 0.4);
+        assert_eq!(look.halo, 0.12);
+        let motion = saved.scenes[0].motion.expect("motion");
+        assert_eq!(motion.mode, "spin", "unpatched mode kept");
+        assert_eq!(motion.period_beats, 6.0);
+        assert_eq!(motion.amp, 0.25);
+
+        // SceneRemove is refused while the cue references the scene, and writes nothing.
+        let before = fs::read(&path).expect("the file is readable");
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::SceneRemove {
+                        name: "solo-crystal".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a referenced scene cannot be removed");
+        assert!(err.contains("uses it"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).expect("still readable"), before);
+
+        // A cue left with neither an oscillation nor a scene is refused too.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueScene {
+                        index: 2,
+                        scene: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a cue with no oscillation and no scene is invalid");
+        assert!(err.contains("no oscillation"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).expect("still readable"), before);
+
+        // Give the cue its own oscillation back, clear the scene, remove it, reorder and
+        // drop the added cue.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::CueOscillation {
+                            index: 2,
+                            oscillation: "blueprint".into(),
+                        },
+                        ProjectEdit::CueScene {
+                            index: 2,
+                            scene: None,
+                        },
+                        ProjectEdit::SceneRemove {
+                            name: "solo-crystal".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("clear and remove the scene");
+        assert!(saved.scenes.is_empty());
+        assert_eq!(saved.cues[2].oscillation, "blueprint");
+        assert_eq!(saved.cues[2].scene, None);
+
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueMove { from: 2, to: 0 }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueMove saves");
+        assert_eq!(saved.cues[0].oscillation, "blueprint");
+        assert_eq!(saved.cues[0].start_beat, 0.0);
+        assert_eq!(saved.cues[1].oscillation, "boot-title");
+        assert_eq!(saved.cues[1].start_beat, 7.5);
+
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueRemove { index: 0 }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueRemove saves");
+        assert_eq!(saved.cues.len(), 9);
+        assert_eq!(saved.cues[0].oscillation, "boot-title");
+        assert_eq!(saved.cues[0].start_beat, 0.0);
+        assert_eq!(saved.total_beats, 68.0);
+        assert_eq!(saved.bpm, 100.0);
+        assert!(!saved.looping);
+
+        // A fresh engine opens exactly what the reply reported.
+        let reopened = Engine::new()
+            .project_open(path.to_str().unwrap())
+            .expect("the saved file re-opens");
+        assert_eq!(reopened.cues.len(), 9);
+        assert_eq!(reopened.total_beats, 68.0);
+        assert_eq!(reopened.cues[0].oscillation, "boot-title");
+        assert!(reopened.scenes.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A rejected op (or a later op of a batch) leaves the file byte-identical and the
+    /// previously open document in memory.
+    #[test]
+    fn project_save_invalid_ops_write_nothing() {
+        let path = std::env::temp_dir().join(format!("owb-gui-test-badops-{}.owb", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::copy(showcase_path(), &path).expect("copy the showcase");
+        let mut e = Engine::new();
+        let doc = e.project_open(path.to_str().unwrap()).expect("the showcase opens");
+        let opened = fs::read_to_string(&path).expect("readable");
+        let _ = doc;
+
+        // One valid op then one invalid: the batch is atomic and no byte is written.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::CueLength { index: 0, beats: 5.0 },
+                        ProjectEdit::CueLength { index: 0, beats: -1.0 },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a non-positive cue length is invalid");
+        assert!(err.contains("length_beats"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened, "no byte written");
+        let after = e.project_open(path.to_str().unwrap()).expect("re-open");
+        assert_eq!(after.cues[0].length_beats, 4.0, "the old document is intact");
+        assert_eq!(after.total_beats, 68.0);
+
+        // Unknown transition kind.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueTransition {
+                        index: 0,
+                        kind: "wipe".into(),
+                        beats: 1.0,
+                        ease: "linear".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("an unknown transition kind is invalid");
+        assert!(err.contains("unknown transition kind"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened);
+
+        // Transition beats beyond the cue's length.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueTransition {
+                        index: 0,
+                        kind: "blend".into(),
+                        beats: 99.0,
+                        ease: "in".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("beats beyond length_beats are invalid");
+        assert!(err.contains("exceed length_beats"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened);
+
+        // A batch that creates a scene and then names an unknown registry id writes nothing.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneEnsure {
+                            name: "bad-scene".into(),
+                            oscillation: Some("boot-title".into()),
+                        },
+                        ProjectEdit::SceneParam {
+                            name: "bad-scene".into(),
+                            id: "fit.no_such_param".into(),
+                            value: 0.2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect_err("an unknown registry id is invalid");
+        assert!(err.contains("fit.no_such_param"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened, "no byte written");
+        let after = e.project_open(path.to_str().unwrap()).expect("re-open");
+        assert!(after.scenes.is_empty(), "the scene was not created");
+
+        // The in-memory project still renders the untouched showcase.
+        assert!(e.project_frame_raw(&project_req(0.5)).is_ok());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// `ProjectDoc` carries the cue/scene fields and the embedded mixer block; the scene
+    /// look patches its oscillation's look, and the frame renders through the scene.
+    #[test]
+    fn project_doc_carries_scene_cue_and_mix_fields() {
+        let path = std::env::temp_dir().join(format!("owb-gui-test-doc-{}.owb", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let text = fs::read_to_string(showcase_path()).expect("the showcase is readable");
+        let mut project = parse_project(&text).expect("the showcase parses");
+        project.oscillations[0].mix = Some(OscMix {
+            source: owb_project::MixSource::File,
+            path: Some("bed.wav".into()),
+            device: None,
+            law: owb_project::MixLaw::Smooth,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: true,
+        });
+        fs::write(&path, to_project_json(&project).unwrap()).expect("write the fixture");
+        let mut e = Engine::new();
+        let doc = e.project_open(path.to_str().unwrap()).expect("the fixture opens");
+        let mix = doc.oscillations[0].mix.as_ref().expect("the mix block is carried");
+        assert_eq!(mix.source, "file");
+        assert_eq!(mix.path.as_deref(), Some("bed.wav"));
+        assert_eq!(mix.device, None);
+        assert_eq!(mix.law, "smooth");
+        assert_eq!(mix.gain_a, 0.0);
+        assert_eq!(mix.gain_b, -1.9);
+        assert_eq!(mix.xfade, 0.25);
+        assert!(mix.mute);
+        assert_eq!(doc.oscillations[0].name, "boot-title");
+
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneEnsure {
+                            name: "intro-scene".into(),
+                            oscillation: Some("boot-title".into()),
+                        },
+                        ProjectEdit::SceneParam {
+                            name: "intro-scene".into(),
+                            id: "fit.margin".into(),
+                            value: 0.2,
+                        },
+                        ProjectEdit::SceneLook {
+                            name: "intro-scene".into(),
+                            look: Some(LookEdit {
+                                exposure: Some(4.2),
+                                halo: Some(0.1),
+                                slow_frac: Some(0.06),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::SceneMotion {
+                            name: "intro-scene".into(),
+                            motion: Some(MotionEdit {
+                                mode: Some("sway".into()),
+                                period_beats: Some(3.0),
+                                amp: Some(0.3),
+                                phase: Some(0.25),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::CueScene {
+                            index: 0,
+                            scene: Some("intro-scene".into()),
+                        },
+                        ProjectEdit::CueOscillation {
+                            index: 0,
+                            oscillation: String::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("scene edits save");
+        let cue = &saved.cues[0];
+        assert_eq!(cue.oscillation, "");
+        assert_eq!(cue.scene.as_deref(), Some("intro-scene"));
+        assert_eq!(cue.resolved_oscillation, "boot-title");
+        assert_eq!(cue.profile, doc.oscillations[0].profile);
+        let scene = &saved.scenes[0];
+        assert_eq!(scene.name, "intro-scene");
+        assert_eq!(scene.oscillation.as_deref(), Some("boot-title"));
+        assert_eq!(scene.params.get("fit.margin"), Some(&0.2));
+        let look = scene.look.expect("look");
+        assert_eq!(look.exposure, 4.2);
+        assert_eq!(look.halo, 0.1);
+        assert_eq!(look.slow_frac, 0.06);
+        assert_eq!(look.slow_tau_ms, doc.oscillations[0].slow_tau_ms);
+        assert_eq!(look.bloom, doc.oscillations[0].bloom);
+        let motion = scene.motion.expect("motion");
+        assert_eq!(motion.mode, "sway");
+        assert_eq!(motion.period_beats, 3.0);
+        assert_eq!(motion.amp, 0.3);
+        assert_eq!(motion.phase, 0.25);
+        e.project_frame_raw(&project_req(0.5))
+            .expect("the scene-only cue renders its frame");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The `project_save` wire shape: camelCase op names, `lengthBeats`, camelCase look
+    /// and motion patch fields, and explicit nulls clearing look/motion.
+    #[test]
+    fn project_edits_parse_camel_case_ops() {
+        let edits: ProjectEdits = serde_json::from_str(
+            r#"{
+                "bpm": 110.0,
+                "ops": [
+                    {"op":"cueAdd","after":1,"oscillation":"crystal","lengthBeats":4.0,
+                     "transition":{"kind":"blend","beats":2.0,"ease":"in"}},
+                    {"op":"cueLength","index":2,"beats":6.0},
+                    {"op":"cueTransition","index":2,"kind":"morph","beats":3.0,"ease":"in_out"},
+                    {"op":"cueMove","from":2,"to":0},
+                    {"op":"cueRemove","index":0},
+                    {"op":"cueOscillation","index":0,"oscillation":"badge"},
+                    {"op":"cueScene","index":0,"scene":"s"},
+                    {"op":"sceneEnsure","name":"s","oscillation":"badge"},
+                    {"op":"sceneParam","name":"s","id":"fit.margin","value":0.2},
+                    {"op":"sceneLook","name":"s","look":{"exposure":4.0,"slowFrac":0.05,"slowTauMs":40.0}},
+                    {"op":"sceneMotion","name":"s","motion":{"mode":"sway","periodBeats":4.0}},
+                    {"op":"sceneLook","name":"s","look":null},
+                    {"op":"sceneMotion","name":"s","motion":null},
+                    {"op":"sceneRemove","name":"s"}
+                ]
+            }"#,
+        )
+        .expect("camelCase edits parse");
+        assert_eq!(edits.bpm, Some(110.0));
+        assert_eq!(edits.ops.len(), 14);
+        match &edits.ops[0] {
+            ProjectEdit::CueAdd {
+                after: Some(1),
+                oscillation,
+                length_beats,
+                transition: Some(transition),
+                ..
+            } => {
+                assert_eq!(oscillation, "crystal");
+                assert_eq!(*length_beats, 4.0);
+                assert_eq!(transition.kind.as_deref(), Some("blend"));
+                assert_eq!(transition.beats, Some(2.0));
+                assert_eq!(transition.ease.as_deref(), Some("in"));
+            }
+            other => panic!("unexpected first op: {other:?}"),
+        }
+        match &edits.ops[9] {
+            ProjectEdit::SceneLook {
+                name,
+                look: Some(look),
+            } => {
+                assert_eq!(name, "s");
+                assert_eq!(look.exposure, Some(4.0));
+                assert_eq!(look.slow_frac, Some(0.05));
+                assert_eq!(look.slow_tau_ms, Some(40.0));
+            }
+            other => panic!("unexpected sceneLook op: {other:?}"),
+        }
+        match &edits.ops[10] {
+            ProjectEdit::SceneMotion {
+                motion: Some(motion),
+                ..
+            } => {
+                assert_eq!(motion.mode.as_deref(), Some("sway"));
+                assert_eq!(motion.period_beats, Some(4.0));
+            }
+            other => panic!("unexpected sceneMotion op: {other:?}"),
+        }
+        assert!(matches!(
+            &edits.ops[11],
+            ProjectEdit::SceneLook { look: None, .. }
+        ));
+        assert!(matches!(
+            &edits.ops[12],
+            ProjectEdit::SceneMotion { motion: None, .. }
+        ));
+        assert!(matches!(&edits.ops[13], ProjectEdit::SceneRemove { .. }));
+    }
 
     /// #71: the preview composite (256²) and the pause composite (512²) shared one
     /// `CrtScratch`, and `CrtScratch::prepare` only returns early for the *same* raster — so every
