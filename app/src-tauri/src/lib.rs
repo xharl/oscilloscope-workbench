@@ -286,6 +286,22 @@ pub struct RenderRequest {
     pub halo: Option<f64>,
     /// Phosphor slow-tail fraction override (scope look).
     pub persistence: Option<f64>,
+    /// Music bed path (`music`): when set — or when `mix_shape`/`mix_music` is set — the
+    /// frame is the post-mix signal, summed before the tube through the same `mix_into`
+    /// the live runner and the Show preview use (`docs/rack-mixer.md` §4).
+    #[serde(default)]
+    pub music: Option<String>,
+    /// Per-channel gain on the shape pair (channel A) `[X, Y]`, default `[1, 1]`.
+    #[serde(default)]
+    pub mix_shape: Option<[f32; 2]>,
+    /// Per-channel gain on the music pair (channel B, `[left, right]`); default `[1, 1]`
+    /// with a bed and `[0, 0]` without one.
+    #[serde(default)]
+    pub mix_music: Option<[f32; 2]>,
+    /// Bed frame index (`mixFrame`); `None` reads the bed at the request's own frame
+    /// (the Rack's frame counter), so a playing loop advances the bed in step.
+    #[serde(default)]
+    pub mix_frame: Option<u64>,
     /// Built-in animation: `off`, `sway`, `spin`, `pulse`.
     #[serde(default = "default_animate")]
     pub animate: String,
@@ -1929,7 +1945,33 @@ impl Engine {
                 return Err(err);
             }
         };
+        let mut frame = frame;
         self.seek_frames = seek_frames;
+
+        // The mixer (`music` / `mixShape` / `mixMusic` / `mixFrame`): channel A (the
+        // graph) is scaled by `mixShape`, and a bed (`music`) is summed through the same
+        // `mix_into` the Show preview and the live runner run. A request with none of the
+        // fields skips this block, so the default path is unchanged; `[0, 0]` pairs give
+        // the muted flat trace.
+        if req.music.is_some() || req.mix_shape.is_some() || req.mix_music.is_some() {
+            let music_gain = req
+                .mix_music
+                .unwrap_or(if req.music.is_some() { [1.0, 1.0] } else { [0.0, 0.0] });
+            let gains = owb_dsp::mix::MixGains::new(
+                req.mix_shape.unwrap_or([1.0, 1.0]),
+                music_gain,
+            )
+            .sanitised();
+            if let Some(path) = req.music.as_deref() {
+                let k = req.mix_frame.unwrap_or(req.frame);
+                let bed = music_bed_for(&mut self.music_bed, path)?;
+                owb_dsp::mix::mix_into(&mut frame.xy, bed.frame(k, frame.n), gains);
+            } else {
+                for (i, x) in frame.xy.iter_mut().enumerate() {
+                    *x *= gains.shape[i % 2];
+                }
+            }
+        }
 
         // ---- composite and encode ----
         let composed = {
@@ -4126,6 +4168,37 @@ fn load_project(path: String) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))
 }
 
+/// `osc_open` reply: the parsed oscillation plus the two pieces the Rack applies —
+/// its `mix` block (absent = off) and its graph.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OscOpen {
+    pub oscillation: owb_project::osc::Oscillation,
+    pub mix: Option<owb_project::osc::OscMix>,
+    pub graph: Graph,
+}
+
+/// Open a `.osc` oscillation document: parse (format tag + field validation) and
+/// return the oscillation, its mixer block and its graph for the Rack.
+#[tauri::command]
+fn osc_open(path: String) -> Result<OscOpen, String> {
+    let src = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+    let oscillation = owb_project::osc::parse_osc(&src)?;
+    Ok(OscOpen {
+        mix: oscillation.mix.clone(),
+        graph: oscillation.graph.clone(),
+        oscillation,
+    })
+}
+
+/// Write an oscillation to `path` as a `.osc` document (`to_osc_json`, validated first)
+/// through the same atomic write the graph and project writers use.
+#[tauri::command]
+fn osc_save(path: String, oscillation: owb_project::osc::Oscillation) -> Result<(), String> {
+    let json = owb_project::osc::to_osc_json(&oscillation)?;
+    write_atomic(&path, format!("{json}\n").as_bytes())
+}
+
 #[tauri::command]
 fn save_project(path: String, graph: String) -> Result<(), String> {
     // Validate before writing: a project that can't compile — or whose import nodes
@@ -4144,13 +4217,14 @@ fn save_project(path: String, graph: String) -> Result<(), String> {
 
 /// The dialog filter for a `pick_file` kind — `(label, extensions)` in filter order.
 ///
-/// Split by what the caller can read: `graph` is the Rack's top-bar Open (graph JSON
-/// only — a `.owb` project document is not a graph and belongs to the Show), `project`
-/// is the Show's open (`.owb` first), `source` is the import source picker. An unknown
-/// kind opens an unfiltered dialog.
+/// Split by what the caller can read: `graph` is the Rack's Open (oscillation `.osc`
+/// documents and bare graph JSON — a `.owb` project document is not a graph and belongs
+/// to the Show), `project` is the Show's open (`.owb` first), `source` is the import
+/// source picker, `music` is the mixer's channel-B WAV bed. An unknown kind opens an
+/// unfiltered dialog.
 fn pick_file_filter(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
     match kind {
-        "graph" => Some(("Graph JSON", &["json", "owbproj"])),
+        "graph" => Some(("Graph or oscillation", &["osc", "json", "owbproj"])),
         "project" => Some(("OWB project", &["owb", "owbproj"])),
         "source" => Some((
             "Scope source",
@@ -4158,6 +4232,7 @@ fn pick_file_filter(kind: &str) -> Option<(&'static str, &'static [&'static str]
                 "svg", "dxf", "gcode", "nc", "stl", "obj", "glb", "png", "jpg", "jpeg", "csv",
             ],
         )),
+        "music" => Some(("Audio bed", &["wav"])),
         _ => None,
     }
 }
@@ -4243,6 +4318,8 @@ pub fn run() {
             save_rendered_png,
             load_project,
             save_project,
+            osc_open,
+            osc_save,
             project_open,
             project_save,
             project_render,
@@ -4310,6 +4387,10 @@ mod tests {
             bloom: None,
             halo: None,
             persistence: None,
+            music: None,
+            mix_shape: None,
+            mix_music: None,
+            mix_frame: None,
             animate: "off".into(),
             loop_frames: 120,
             motion_preset: None,
@@ -6863,13 +6944,14 @@ mod tests {
     }
 
     /// R3: the dialog filter table is split by what the caller can read — the Rack's Open
-    /// (`graph`) offers graph JSON only, the Show's open (`project`) offers `.owb` and
-    /// `.owbproj` (no `.json`), the source picker keeps its import extensions.
+    /// (`graph`) offers oscillation documents and graph JSON, the Show's open (`project`)
+    /// offers `.owb` and `.owbproj` (no `.json`), the source picker keeps its import
+    /// extensions, the mixer's channel-B picker offers WAV beds.
     #[test]
     fn pick_file_filters_split_graph_and_project_kinds() {
         let (graph_label, graph_exts) = pick_file_filter("graph").expect("graph has a filter");
-        assert_eq!(graph_label, "Graph JSON");
-        assert_eq!(graph_exts, &["json", "owbproj"][..]);
+        assert_eq!(graph_label, "Graph or oscillation");
+        assert_eq!(graph_exts, &["osc", "json", "owbproj"][..]);
         assert!(
             !graph_exts.contains(&"owb"),
             "a .owb document is not a graph JSON"
@@ -6888,6 +6970,10 @@ mod tests {
         assert_eq!(source_label, "Scope source");
         assert_eq!(source_exts.len(), 11);
         assert!(source_exts.contains(&"svg") && source_exts.contains(&"csv"));
+
+        let (music_label, music_exts) = pick_file_filter("music").expect("music has a filter");
+        assert_eq!(music_label, "Audio bed");
+        assert_eq!(music_exts, &["wav"][..]);
 
         assert!(
             pick_file_filter("nope").is_none(),
@@ -7259,6 +7345,195 @@ mod tests {
         assert!(err.contains("Graph compile"), "{err}");
         assert!(!not_graph.exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The Rack request builder shape (`rack` job and preview): the mixer block travels
+    /// on `RackRequest.mix` and the four `mix.*` ids travel in `values`; the gains and
+    /// the preview mixer echo resolve them through the same registry rule the renderer
+    /// uses (smooth at xfade 0.25 with B at −1.9 dB; mute zeroes all four gains).
+    #[test]
+    fn rack_request_carries_mix_block_and_the_four_mix_values() {
+        use owb_dsp::mix::{fader, FaderLaw};
+        use owb_project::osc::MixSource;
+
+        let mut map: std::collections::BTreeMap<String, f64> =
+            crate::params::default_values().into_iter().collect();
+        map.insert("mix.gain_a".into(), 0.0);
+        map.insert("mix.gain_b".into(), -1.9);
+        map.insert("mix.xfade".into(), 0.25);
+        map.insert("mix.law".into(), 2.0);
+        let payload = serde_json::json!({
+            "source": {"kind": "text", "text": "OWB", "height": 1.0},
+            "values": map,
+            "frame": 0,
+            "samples": 1600,
+            "fs": 96000.0,
+            "bpm": 120.0,
+            "mix": {"source": "file", "path": "/tmp/bed.wav", "mute": false}
+        });
+        let req: owb_project::rack::RackRequest =
+            serde_json::from_value(payload).expect("the Rack request payload parses");
+        let mix = req.mix.as_ref().expect("the mix block");
+        assert_eq!(mix.source, MixSource::File);
+        assert_eq!(mix.path.as_deref(), Some("/tmp/bed.wav"));
+        assert!(!mix.mute);
+        assert_eq!(req.values.get("mix.gain_a"), Some(&0.0));
+        assert_eq!(req.values.get("mix.gain_b"), Some(&-1.9));
+        assert_eq!(req.values.get("mix.xfade"), Some(&0.25));
+        assert_eq!(req.values.get("mix.law"), Some(&2.0));
+
+        let gains = owb_project::rack::mix_gains(&req.values, true);
+        let (a, b) = fader(FaderLaw::Smooth, 0.25);
+        let db_b = 10f32.powf(-1.9 / 20.0);
+        assert!((gains.shape[0] - a).abs() < 1e-6, "{:?}", gains.shape);
+        assert!((gains.shape[1] - a).abs() < 1e-6, "{:?}", gains.shape);
+        assert!((gains.music[0] - db_b * b).abs() < 1e-6, "{:?}", gains.music);
+        assert!((gains.music[1] - db_b * b).abs() < 1e-6, "{:?}", gains.music);
+
+        // The preview snapshot carries `values` + `hasB` + `mute`; its echo is the same
+        // four gains, channel B is silent without a source, and mute zeroes them.
+        let echo = crate::preview::mix_echo(&req.values, true, false);
+        assert!((echo[0] - f64::from(a)).abs() < 1e-6, "{echo:?}");
+        assert!((echo[2] - f64::from(db_b * b)).abs() < 1e-6, "{echo:?}");
+        let no_b = crate::preview::mix_echo(&req.values, false, false);
+        assert_eq!(no_b[2], 0.0);
+        assert_eq!(no_b[3], 0.0);
+        assert_eq!(crate::preview::mix_echo(&req.values, true, true), [0.0; 4]);
+    }
+
+    /// The Rack preview's mix fields on `RenderRequest`: `mixShape` scales the graph
+    /// frame before the tube (0.5 halves the trace), `[0, 0]` pairs give the muted flat
+    /// trace, and a request with none of the fields is the unchanged identity.
+    #[test]
+    fn render_mix_fields_scale_the_frame_before_the_tube() {
+        let mut e = Engine::new();
+        let q = req(test_graph("text", "HI"));
+        let base = e.render(&q).expect("the base frame renders");
+        let base_xy = base.debug.as_ref().unwrap().xy.clone();
+        assert!(
+            base_xy.iter().any(|v| v.abs() > 1e-6),
+            "the test trace must have deflection to scale"
+        );
+
+        let mut half = q.clone();
+        half.mix_shape = Some([0.5, 0.5]);
+        let half_x = e.render(&half).expect("the half-gain frame renders");
+        let half_xy = half_x.debug.as_ref().unwrap().xy.clone();
+        for (a, b) in base_xy.iter().zip(&half_xy) {
+            assert!(
+                (a * 0.5 - b).abs() < 1e-5,
+                "mixShape 0.5 must halve the trace: {a} -> {b}"
+            );
+        }
+
+        let mut muted = q.clone();
+        muted.mix_shape = Some([0.0, 0.0]);
+        muted.mix_music = Some([0.0, 0.0]);
+        let flat = e.render(&muted).expect("the muted frame renders");
+        assert!(
+            flat.debug.unwrap().xy.iter().all(|v| v.abs() < 1e-9),
+            "zero mix gains must silence the trace (the flat centre trace)"
+        );
+    }
+
+    /// `osc_save` writes a validated `.osc` document and `osc_open` returns the same
+    /// oscillation — graph, mixer fields and mute; an invalid mixer block never writes.
+    #[test]
+    fn osc_save_open_round_trips_the_mixer_and_graph() {
+        use owb_project::osc::{MixLaw, MixSource, OscMix, Oscillation, OscMotion};
+
+        let dir = std::env::temp_dir().join(format!("owb-gui-osc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("intro.osc");
+        let path_str = path.to_str().unwrap().to_string();
+
+        let graph = Graph::from_json(&test_graph("text", "HI")).expect("the graph parses");
+        let mut osc = Oscillation::new("intro", graph.clone());
+        osc.profile = "ideal-dc".into();
+        osc.motion = OscMotion {
+            mode: MotionMode::Sway,
+            period_beats: 3.0,
+            amp: 0.2,
+            phase: 0.25,
+        };
+        osc.look = OscLook {
+            exposure: 3.2,
+            bloom: 0.3,
+            halo: 0.05,
+            slow_frac: 0.04,
+            slow_tau_ms: 50.0,
+        };
+        osc.mix = Some(OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            device: None,
+            law: MixLaw::Smooth,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: true,
+        });
+
+        osc_save(path_str.clone(), osc.clone()).expect("osc_save writes");
+        assert!(path.exists());
+        let text = fs::read_to_string(&path).expect("the document is readable");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(json["format"], "owb.osc/1");
+        assert_eq!(json["mix"]["source"], "file");
+        assert_eq!(json["mix"]["path"], "bed.wav");
+        assert_eq!(json["mix"]["law"], "smooth");
+        assert_eq!(json["mix"]["mute"], true);
+        assert!((json["mix"]["gain_b"].as_f64().unwrap() + 1.9).abs() < 1e-9);
+        assert!(
+            !dir.join("intro.osc.tmp").exists(),
+            "the atomic write must not leave a temp sibling"
+        );
+
+        let opened = osc_open(path_str.clone()).expect("osc_open reads the document");
+        assert_eq!(opened.oscillation, osc);
+        assert_eq!(opened.graph, graph);
+        let mix = opened.mix.expect("the mix block");
+        assert_eq!(mix.source, MixSource::File);
+        assert_eq!(mix.path.as_deref(), Some("bed.wav"));
+        assert_eq!(mix.law, MixLaw::Smooth);
+        assert_eq!(mix.gain_a, 0.0);
+        assert_eq!(mix.gain_b, -1.9);
+        assert_eq!(mix.xfade, 0.25);
+        assert!(mix.mute);
+
+        // An out-of-range mixer block is refused before the file is touched.
+        let bad_path = dir.join("bad.osc");
+        let mut bad = osc.clone();
+        bad.mix.as_mut().unwrap().gain_b = 99.0;
+        let err = osc_save(bad_path.to_str().unwrap().to_string(), bad)
+            .expect_err("an invalid gain must not save");
+        assert!(err.contains("mix.gain_b"), "unexpected error: {err}");
+        assert!(!bad_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `.json` Rack save still writes the bare graph (nodes + edges only, no `.osc`
+    /// format tag and no mixer block).
+    #[test]
+    fn bare_json_save_writes_graph_json_without_a_mix_block() {
+        let dir = std::env::temp_dir().join(format!("owb-gui-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("rack.json");
+        save_project(path.to_str().unwrap().to_string(), test_graph("text", "HI"))
+            .expect("the bare graph saves");
+        let text = fs::read_to_string(&path).expect("the graph is readable");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert!(parsed.get("nodes").is_some() && parsed.get("edges").is_some());
+        assert!(
+            parsed.get("format").is_none(),
+            "bare graph JSON carries no .osc format tag"
+        );
+        assert!(
+            parsed.get("mix").is_none(),
+            "bare graph JSON carries no mixer block"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
