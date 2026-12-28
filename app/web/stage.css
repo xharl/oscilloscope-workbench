@@ -1,0 +1,394 @@
+/* ============================================================================
+   OWB — Stage surface on the M1 TEK 2400 ground.
+   The tube, full-bleed: the real frame centred on the M1 ground in the charcoal
+   bezel, the HUD chip row bottom-left (auto-fade, H toggles) with the mute tag,
+   the key hints bottom-right and the red error badge. Every rule is scoped to
+   #stageView / .st- so Rack, SEQ and the sheets keep their own styles.
+   ========================================================================== */
+
+/* Stage replaces the surface chrome: hide the active plate while it is up (the
+   worker keeps drawing the hidden surface and the Stage canvas together). */
+.app.stage-on > .rk-surface {
+  display: none !important;
+}
+
+.stageview.st-surface {
+  position: fixed;
+  inset: 0;
+  z-index: 30; /* below the D drawer (40) and the overlays (65) */
+  overflow: hidden;
+  color: var(--pl-ink);
+  background:
+    radial-gradient(46% 54% at 50% 41%, rgba(88, 101, 116, .26) 0%, rgba(88, 101, 116, .07) 48%, rgba(27, 30, 29, 0) 74%),
+    radial-gradient(120% 90% at 50% 0%, #303434 0%, #1f2222 55%, #131515 100%);
+}
+
+/* ---- light painted-aluminium chip (plate material in miniature) ---------- */
+.st-chip {
+  background:
+    radial-gradient(130% 80% at 50% -20%, rgba(255, 255, 255, .55), transparent 62%),
+    repeating-linear-gradient(90deg, rgba(255, 255, 255, .07) 0 1px, rgba(0, 0, 0, 0) 1px 2px, rgba(0, 0, 0, .022) 2px 3px),
+    linear-gradient(180deg, #cdcac1 0%, #c1beb5 42%, #b2afa6 100%);
+  border: 1px solid #8a877f;
+  border-radius: 3px;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .85),
+    inset 0 0 0 1px rgba(255, 255, 255, .22),
+    inset 0 -3px 5px rgba(0, 0, 0, .17),
+    0 8px 22px rgba(0, 0, 0, .55);
+  color: var(--pl-ink);
+}
+
+/* ---- nameplate chip · top-left ------------------------------------------- */
+.st-tag {
+  position: absolute;
+  left: 40px;
+  top: 32px;
+  z-index: 4;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 15px 2px;
+  font: 600 10px/1 var(--pl-f-leg);
+  letter-spacing: .22em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--pl-ink-2);
+}
+
+.st-tag::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--pl-acc);
+}
+
+.st-tag .st-wm {
+  font: 700 12px/1 var(--pl-f-leg);
+  letter-spacing: .16em;
+  color: var(--pl-acc);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, .55);
+}
+
+.st-tag .st-sep {
+  color: var(--pl-ink-3);
+  letter-spacing: 0;
+}
+
+/* ---- tube: charcoal bezel over the real frame ---------------------------- */
+.st-tube {
+  position: absolute;
+  left: 50%;
+  top: 118px;
+  width: 590px;
+  height: 602px;
+  margin-left: -295px;
+  padding: 38px 38px 0;
+  z-index: 2;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #34383c 0%, #24272b 26%, #1b1e21 100%);
+  border: 1px solid #15181a;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .16),
+    inset 0 0 0 1px rgba(0, 0, 0, .6),
+    0 34px 90px rgba(0, 0, 0, .62),
+    0 0 0 1px rgba(0, 0, 0, .55);
+}
+
+/* engraved corner ticks */
+.st-tk {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+}
+
+.st-tk::before,
+.st-tk::after {
+  content: "";
+  position: absolute;
+  background: rgba(226, 232, 225, .48);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, .55);
+}
+
+.st-tk::before { width: 18px; height: 2px; }
+.st-tk::after { width: 2px; height: 18px; }
+.st-tl { left: 12px; top: 12px; }
+.st-tr { right: 12px; top: 12px; }
+.st-bl { left: 12px; bottom: 12px; }
+.st-br { right: 12px; bottom: 12px; }
+.st-tl::before { left: 0; top: 0; }
+.st-tl::after { left: 0; top: 0; }
+.st-tr::before { right: 0; top: 0; }
+.st-tr::after { right: 0; top: 0; }
+.st-bl::before { left: 0; bottom: 0; }
+.st-bl::after { left: 0; bottom: 0; }
+.st-br::before { right: 0; bottom: 0; }
+.st-br::after { right: 0; bottom: 0; }
+
+.st-bezel-legend {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 38px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font: 600 9.5px/1 var(--pl-f-leg);
+  letter-spacing: .24em;
+  text-transform: uppercase;
+  color: #879195;
+  white-space: nowrap;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, .6);
+}
+
+.st-glass {
+  position: relative;
+  width: 512px;
+  height: 512px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #030505;
+  box-shadow: 0 0 0 1px #000, 0 0 0 2px #2c3033, inset 0 0 34px rgba(0, 0, 0, .85);
+}
+
+.st-glass canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: transparent;
+  pointer-events: none;
+}
+
+/* glass vignette + bevel sheen (pointer-transparent, above the canvas) */
+.st-glass::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(118% 100% at 50% 46%, rgba(0, 0, 0, 0) 58%, rgba(0, 0, 0, .42) 100%),
+    linear-gradient(114deg, rgba(255, 255, 255, .055) 0%, rgba(255, 255, 255, 0) 17%);
+}
+
+.st-chin {
+  height: 50px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 2px;
+  font: 600 10px/1 var(--pl-f-leg);
+  letter-spacing: .14em;
+  text-transform: uppercase;
+  color: #9aa29c;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.st-chin b {
+  font-weight: 600;
+  color: #e2e8e1;
+}
+
+/* ---- HUD chip row + mute tag · bottom-left ------------------------------- */
+.stage-hud-row {
+  position: absolute;
+  left: 40px;
+  bottom: 36px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: calc(100vw - 480px);
+  opacity: 1;
+  transition: opacity .4s ease;
+  pointer-events: none;
+}
+
+.stage-hud-row.faded {
+  opacity: 0;
+}
+
+.st-hud {
+  position: relative;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  padding: 0 16px 2px;
+  font: 600 12px/1 var(--pl-f-mono);
+  letter-spacing: .05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--pl-ink);
+  overflow: hidden;
+}
+
+.st-hud::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: var(--pl-acc);
+}
+
+.st-hud .stage-live {
+  font-weight: 700;
+  color: var(--pl-ink-3);
+}
+
+.st-hud .stage-live.on {
+  color: #a31e16;
+}
+
+.st-hud .st-sep {
+  margin: 0 12px;
+  color: var(--pl-acc);
+  opacity: .72;
+  letter-spacing: 0;
+}
+
+.st-hud .st-dim {
+  color: var(--pl-ink-3);
+}
+
+.st-mutetag {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 11px;
+  font: 600 10px/1 var(--pl-f-leg);
+  letter-spacing: .15em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--pl-ink-3);
+}
+
+.st-mlamp {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: radial-gradient(circle at 40% 35%, #7a7e7b, #3a3d3b 70%);
+  box-shadow:
+    0 0 0 1px #1c1e1d,
+    0 0 0 2px rgba(255, 255, 255, .32),
+    inset 0 1px 0 rgba(255, 255, 255, .30);
+}
+
+.st-mutetag.is-on {
+  color: var(--pl-ink);
+}
+
+.st-mutetag.is-on .st-mlamp {
+  background: radial-gradient(circle at 40% 32%, #ffe0d6 0%, #d02a20 46%, #7e150f 100%);
+  box-shadow:
+    0 0 0 1px #232626,
+    0 0 0 2px rgba(23, 25, 26, .18),
+    0 0 9px rgba(208, 42, 32, .62),
+    inset 0 1px 1px rgba(255, 255, 255, .42);
+}
+
+/* ---- key hints · bottom-right -------------------------------------------- */
+.st-hint {
+  position: absolute;
+  right: 40px;
+  bottom: 38px;
+  z-index: 3;
+  height: 40px;
+  display: flex;
+  align-items: center;
+  padding: 0 15px;
+  font: 600 10px/1 var(--pl-f-leg);
+  letter-spacing: .17em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--pl-ink);
+  pointer-events: none;
+}
+
+.st-hint .st-kg {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.st-hint .st-kg b {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  font: 700 10px/1 var(--pl-f-mono);
+  letter-spacing: .02em;
+  color: var(--pl-ink);
+  background: rgba(23, 25, 26, .07);
+  border: 1px solid rgba(23, 25, 26, .55);
+  border-radius: 2px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45);
+}
+
+.st-hint .st-hsep {
+  margin: 0 11px;
+  color: rgba(23, 25, 26, .45);
+  letter-spacing: 0;
+}
+
+/* ---- error badge --------------------------------------------------------- */
+.stageview .stage-err {
+  position: absolute;
+  top: 32px;
+  right: 40px;
+  z-index: 5;
+  max-width: min(46ch, 46vw);
+  padding: 8px 12px 8px 11px;
+  border: 1px solid #8c1810;
+  border-radius: 3px;
+  background:
+    radial-gradient(130% 80% at 50% -20%, rgba(255, 255, 255, .5), transparent 62%),
+    linear-gradient(180deg, #cdcac1 0%, #c1beb5 42%, #b2afa6 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, .8),
+    0 8px 22px rgba(0, 0, 0, .55);
+  font: 500 10px/1.35 var(--pl-f-mono);
+  color: #6f130d;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}
+
+.stageview .stage-err::before {
+  content: "";
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 7px;
+  border-radius: 50%;
+  vertical-align: -1px;
+  background: radial-gradient(circle at 40% 32%, #ffe0d6 0%, #d02a20 46%, #7e150f 100%);
+  box-shadow: 0 0 7px rgba(208, 42, 32, .55);
+}
+
+/* ---- shorter windows: keep the tube clear of the HUD row ------------------ */
+@media (max-height: 820px) {
+  .st-tube {
+    top: 64px;
+    transform: scale(.84);
+    transform-origin: top center;
+  }
+  .st-tag {
+    top: 20px;
+  }
+}

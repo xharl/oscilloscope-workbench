@@ -14,6 +14,8 @@
   <link rel="stylesheet" href="plate.css" />
   <link rel="stylesheet" href="rack.css" />
   <link rel="stylesheet" href="show.css" />
+  <link rel="stylesheet" href="stage.css" />
+  <link rel="stylesheet" href="dialogs.css" />
 </head>
 <body>
 <svg class="sd-sprite" aria-hidden="true" focusable="false">
@@ -495,16 +497,54 @@
     </div>
   </main>
 
-  <!-- ──────────────── Stage surface — full-bleed, canvas only ──────────────── -->
-  <section class="stageview" id="stageView" hidden aria-label="Stage — full-bleed output">
-    <canvas id="stageCanvas" aria-label="Stage scope output"></canvas>
-    <div class="stage-hud" id="stageHud">
-      <span class="stage-live" id="stageLive">●</span>
-      <span id="stageCue">— → —</span>
-      <span id="stageBar">bar 0.0 / 0</span>
-      <span id="stageQuant">Q beat</span>
-      <span id="stageFps">— fps</span>
+  <!-- ──────────────── Stage surface — full-bleed tube on the plate ground ──────────────── -->
+  <section class="stageview st-surface pl-root" id="stageView" hidden aria-label="Stage — full-bleed output">
+    <div class="st-tag st-chip" id="stageTag">
+      <span class="st-wm">OWB</span>
+      <span>STAGE</span>
+      <span class="st-sep">·</span>
+      <span id="stageTagScene">SCENE —</span>
     </div>
+
+    <div class="st-tube" id="stageTube">
+      <i class="st-tk st-tl"></i><i class="st-tk st-tr"></i><i class="st-tk st-bl"></i><i class="st-tk st-br"></i>
+      <span class="st-bezel-legend" id="stageBezelLegend">OWB 2400 · P31 PHOSPHOR · 512² RASTER</span>
+      <div class="st-glass" id="stageScreen">
+        <canvas id="stageCanvas" aria-label="Stage scope output"></canvas>
+      </div>
+      <div class="st-chin">
+        <span><b id="stageChinL">SCENE — · BEAT 0.00</b></span>
+        <span id="stageChinR">512² · IDEAL-DC · 60.00 HZ SCOPE</span>
+      </div>
+    </div>
+
+    <div class="stage-hud-row" id="stageHud">
+      <div class="st-chip st-hud" id="stageHudChip">
+        <span class="stage-live" id="stageLive">● LIVE</span>
+        <span class="st-sep">·</span>
+        <span id="stageCue">— → —</span>
+        <span class="st-sep">·</span>
+        <span id="stageBeat">BEAT 0.00</span>
+        <span class="st-sep">·</span>
+        <span id="stageBar">BAR 0.0 / 0</span>
+        <span class="st-sep">·</span>
+        <span class="st-dim" id="stageQuant">Q beat</span>
+        <span class="st-sep">·</span>
+        <span class="st-dim" id="stageFps">— fps</span>
+      </div>
+      <div class="st-chip st-mutetag" id="stageMuteTag">
+        <i class="st-mlamp"></i><span id="stageMuteText">MUTED: OFF</span>
+      </div>
+    </div>
+
+    <div class="st-chip st-hint" id="stageHint">
+      <span class="st-kg"><b>H</b> HUD</span>
+      <span class="st-hsep">·</span>
+      <span class="st-kg"><b>F</b> FULLSCREEN</span>
+      <span class="st-hsep">·</span>
+      <span class="st-kg"><b>ESC</b> BENCH</span>
+    </div>
+
     <div class="stage-err" id="stageErr" role="alert" hidden></div>
   </section>
 
@@ -522,8 +562,8 @@
     </div>
   </footer>
 
-  <!-- shared error banner (Rack · Show · Stage) — fixed above the status bar -->
-  <div class="error-banner" id="errorBanner" role="alert" hidden>
+  <!-- shared error banner (Rack · SEQ · Stage) — fixed above the status bar -->
+  <div class="error-banner pl-root" id="errorBanner" role="alert" hidden>
     <div class="error-icon">!</div>
     <div class="error-body">
       <div class="error-title">RENDER FAILED</div>
@@ -533,9 +573,10 @@
   </div>
 
   <!-- ──────────────── developer drawer (D, ) — every dev-only panel lives here ──────────────── -->
-  <aside class="devdrawer" id="devDrawer" hidden aria-label="Developer drawer">
+  <aside class="devdrawer pl-root" id="devDrawer" hidden aria-label="Developer drawer">
     <div class="devdrawer-head">
       <span class="devdrawer-title">DEVELOPER</span>
+      <span class="devdrawer-ver" id="devVersion">OWB GUI</span>
       <button type="button" class="overlay-close" id="devClose" aria-label="Close developer drawer">×</button>
     </div>
 
@@ -683,7 +724,7 @@
 
     <!-- GRAPH JSON — the Rack graph JSON editor (Project pane) + the Show .owb cue graph -->
     <details class="disclosure dev-sec" id="devSecGraphJson">
-      <summary><span class="disclosure-arrow">▸</span><span>Graph JSON</span><span class="disclosure-hint">rack graph · show .owb graph</span></summary>
+      <summary><span class="disclosure-arrow">▸</span><span>Graph JSON</span><span class="disclosure-hint">rack graph · SEQ .owb graph</span></summary>
       <div class="disclosure-body dev-sec-body">
         <div class="project-head">
           <div>
@@ -712,10 +753,10 @@
 
     <!-- SHOW — cue facts + trigger Fire buttons and the tube/look facts (Tube pane) -->
     <details class="disclosure dev-sec" id="devSecShow" open>
-      <summary><span class="disclosure-arrow">▸</span><span>Show</span><span class="disclosure-hint">cue facts · trigger fire · tube facts</span></summary>
+      <summary><span class="disclosure-arrow">▸</span><span>SEQ</span><span class="disclosure-hint">cue facts · trigger fire · tube facts</span></summary>
       <div class="disclosure-body dev-sec-body">
         <div class="dev-head-row">
-          <span class="dev-section-title">SHOW · CUE FACTS</span>
+          <span class="dev-section-title">SEQ · CUE FACTS</span>
           <span class="tag" id="wbCueTag">—</span>
         </div>
         <div class="facts">
@@ -761,10 +802,10 @@
     </details>
   </aside>
 
-  <!-- ─────────────────────────── settings dialog (⚙) ─────────────────────────── -->
+  <!-- ─────────────────────────── settings sheet (⚙ · S) ─────────────────────────── -->
   <div class="overlay" id="settingsDialog" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" hidden>
-    <div class="overlay-card settings-card">
-      <div class="overlay-head">
+    <div class="overlay-card settings-card dl-card pl-root">
+      <div class="overlay-head dl-head">
         <span class="overlay-title" id="settingsTitle">Settings</span>
         <button type="button" class="overlay-close" id="settingsCloseX" aria-label="Close settings">×</button>
       </div>
@@ -822,6 +863,13 @@
           <button type="button" class="btn ghost small full" id="btnTubeReset">Reset Look defaults</button>
         </div>
       </section>
+      <section class="settings-section" aria-labelledby="settingsVersionHeading">
+        <div class="section-head"><span id="settingsVersionHeading">VERSION</span></div>
+        <div class="dl-version">
+          <span class="mini-label">Build</span>
+          <b id="settingsVersion">OWB GUI</b>
+        </div>
+      </section>
       <div class="settings-foot">
         <button type="button" class="btn accent small" id="settingsSave">Save</button>
         <button type="button" class="btn ghost small" id="settingsReset">Reset to defaults</button>
@@ -830,17 +878,17 @@
     </div>
   </div>
 
-  <!-- ─────────────────────────── render dialog (R) ─────────────────────────── -->
+  <!-- ─────────────────────────── render sheet (R) ─────────────────────────── -->
   <div class="overlay" id="renderDialog" role="dialog" aria-modal="true" aria-labelledby="renderTitle" hidden>
-    <div class="overlay-card settings-card render-card">
-      <div class="overlay-head">
+    <div class="overlay-card settings-card render-card dl-card pl-root">
+      <div class="overlay-head dl-head">
         <span class="overlay-title" id="renderTitle">Render</span>
         <button type="button" class="overlay-close" id="renderCloseX" aria-label="Close render">×</button>
       </div>
       <section class="settings-section" aria-labelledby="renderSourceHeading">
         <div class="section-head"><span id="renderSourceHeading">SOURCE</span></div>
         <div class="segmented wide" id="renderSourceTabs" role="tablist" aria-label="Render source">
-          <button type="button" role="tab" aria-selected="false" data-src="project">Show timeline (.owb)</button>
+          <button type="button" role="tab" aria-selected="false" data-src="project">SEQ timeline (.owb)</button>
           <button type="button" role="tab" aria-selected="true" data-src="rack" class="active">Rack loop</button>
         </div>
         <p class="insp-note subtle" id="renderSourceNote" hidden></p>
@@ -918,29 +966,31 @@
     </div>
   </div>
 
-  <!-- ─────────────────────────── keyboard map overlay (?) ─────────────────────────── -->
+  <!-- ─────────────────────────── key map sheet (?) ─────────────────────────── -->
   <div class="overlay" id="helpOverlay" role="dialog" aria-modal="true" aria-labelledby="helpTitle" hidden>
-    <div class="overlay-card">
-      <div class="overlay-head">
-        <span class="overlay-title" id="helpTitle">Keyboard</span>
+    <div class="overlay-card help-card dl-card pl-root">
+      <div class="overlay-head dl-head">
+        <span class="overlay-title" id="helpTitle">Key Map</span>
         <button type="button" class="overlay-close" id="helpClose" aria-label="Close keyboard map">×</button>
       </div>
       <table class="keys-table">
-        <thead><tr><th>Key</th><th>Rack</th><th>Show</th><th>Stage</th></tr></thead>
+        <thead><tr><th>Key</th><th>Rack</th><th>SEQ</th><th>Stage</th></tr></thead>
         <tbody>
-          <tr><td><kbd>Space</kbd></td><td>play / pause</td><td>play / pause preview</td><td>play / pause</td></tr>
-          <tr><td><kbd>M</kbd></td><td>mute / unmute the output</td><td>—</td><td>mute (from Rack)</td></tr>
-          <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>step frame ±1</td><td>step beat ±1</td><td>prev / next cue</td></tr>
+          <tr><td><kbd>Space</kbd></td><td>play / pause (audible)</td><td>play / pause preview</td><td>play / pause</td></tr>
+          <tr><td><kbd>←</kbd> <kbd>→</kbd></td><td>frame ±1</td><td>beat ±1</td><td>prev / next cue</td></tr>
           <tr><td><kbd>Home</kbd></td><td>frame 0</td><td>beat 0</td><td>beat 0</td></tr>
-          <tr><td><kbd>1</kbd>–<kbd>9</kbd></td><td><kbd>1</kbd> Rack · <kbd>2</kbd> Show</td><td><kbd>1</kbd> Rack · <kbd>2</kbd> Show</td><td>jump to cue</td></tr>
-          <tr><td><kbd>E</kbd></td><td>Export PNG</td><td>Export PNG</td><td>—</td></tr>
-          <tr><td><kbd>R</kbd></td><td>Render…</td><td>Render…</td><td>—</td></tr>
-          <tr><td><kbd>F</kbd></td><td>enter Stage</td><td>enter Stage</td><td>OS fullscreen</td></tr>
+          <tr><td><kbd>1</kbd> … <kbd>9</kbd></td><td><kbd>1</kbd> Rack · <kbd>2</kbd> SEQ · <kbd>3</kbd>–<kbd>9</kbd> cue on SEQ</td><td><kbd>1</kbd> Rack · <kbd>2</kbd> SEQ · <kbd>3</kbd>–<kbd>9</kbd> jump to cue</td><td>jump to cue</td></tr>
+          <tr><td><kbd>M</kbd></td><td>mute / unmute the Rack output</td><td>—</td><td>mute (from Rack)</td></tr>
           <tr><td><kbd>G</kbd></td><td>—</td><td>Go live / Stop</td><td>Go live / Stop</td></tr>
+          <tr><td><kbd>F</kbd></td><td>enter Stage</td><td>enter Stage</td><td>fullscreen</td></tr>
           <tr><td><kbd>H</kbd></td><td>—</td><td>—</td><td>toggle HUD</td></tr>
-          <tr><td><kbd>?</kbd></td><td>this overlay</td><td>this overlay</td><td>this overlay</td></tr>
+          <tr><td><kbd>E</kbd></td><td>Export PNG</td><td>Export PNG</td><td>—</td></tr>
+          <tr><td><kbd>R</kbd></td><td>Render sheet</td><td>Render sheet</td><td>—</td></tr>
+          <tr><td><kbd>L</kbd></td><td>loop</td><td>loop</td><td>—</td></tr>
+          <tr><td><kbd>S</kbd></td><td>settings sheet</td><td>settings sheet</td><td>—</td></tr>
           <tr><td><kbd>D</kbd></td><td>developer drawer</td><td>developer drawer</td><td>developer drawer</td></tr>
-          <tr><td><kbd>Esc</kbd></td><td>close overlay / menu / drawer</td><td>close overlay / menu / drawer / exit Stage</td><td>exit Stage</td></tr>
+          <tr><td><kbd>?</kbd></td><td>this key map</td><td>this key map</td><td>this key map</td></tr>
+          <tr><td><kbd>Esc</kbd></td><td>close sheet → blur</td><td>close sheet / drawer · exit Stage</td><td>exit Stage</td></tr>
         </tbody>
       </table>
       <div class="overlay-foot">owb-core · deterministic</div>
