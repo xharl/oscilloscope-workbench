@@ -6,434 +6,197 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
-- **Audible Rack play and mute** (`owb-rack-play`, `docs/rack-mixer.md` §3–§4):
-  - `rack_play_start { request, options }` / `rack_play_update { request }` /
-    `rack_play_mute { muted }` / `rack_play_stop` / `rack_play_status` — the Rack's live
-    twin of `render_rack`: a paced `owb-rack-play` thread renders the frame loop
-    (`rack_graph` at frame `k` → evaluate → mix → stereo samples), mixes channel B (a
-    stereo WAV bed) with `owb_project::rack::mix_gains` through the 5 ms `RampedGains`
-    ramp and writes to `CpalSink` (its SPSC ring and stereo-linked rate-fallback
-    resampler) or to `NullSink` when `options.dry`. `options` is
-    `{ device?, dry?, fromFrame? }`; a refusal (bad bed, unknown device, a `stream`
-    source, a graph that does not compile) is the `Err` of `rack_play_start` and nothing
-    runs.
-  - `RackPlayStatus { running, muted, dry, device, fs, n, fps, frame, frames, bufferedMs,
-    dropouts, underruns, error, mix }` with
-    `mix = { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns,
-    overruns }`. `rack_play_update` swaps the request snapshot at the next frame boundary
-    (a gain/fader/law change only retargets the ramp; a source/values change recompiles
-    the graph there); `rack_play_mute` ramps the gain target to zero (and back) over 5 ms
-    while the frame counter keeps rising; `mix.mute` on the start request seeds the live
-    mute flag (a saved muted oscillation starts muted).
-  - Rack transport: `Space` / Play opens the configured output (`audioOutputDevice`,
-    default output otherwise) and starts the play thread beside the preview; the frame
-    counter and the playing preview follow `rack_play_status` (~15 Hz); `M` / `MUTE`
-    toggles `rack_play_mute` (the `MUTED` badge and the flat centre preview trace follow
-    `state.mix.mute`, which stays the document's saved mute); the audio-state line under
-    the CRT reads `audio: default output · 60 fps` / `muted` / `preview only — <error>`;
-    a refused start leaves the preview running; a Settings output-device change restarts
-    the thread on the new device; leaving the Rack for SEQ or closing the window stops
-    it.
+- **TEK-2400 plate interface** — the desktop GUI is rebuilt on one instrument-plate design
+  (`app/web/plate.css`, `plate.js`, `rack.css`, `show.css`, `stage.css`, `dialogs.css`):
+  shared tokens and a base reset, a nameplate carrying the surface rocker `RACK │ SEQ` and the
+  `OPEN` / `SAVE` / `RENDER` / `STAGE` / `RESET` / `DEV` keys, an editable LCD, registry-built
+  plate knobs and rockers, panel legends, a 30 px status strip per surface, and sheets on the
+  same plate. There is no top bar and no bottom status bar; the old `styles.css`, the legacy
+  toolbar/status-bar DOM, `#btnProjectView`, `#devToggle`, `#footVersion`, `#footMsg` and the
+  header gear are gone (dead markup, CSS, JS and constants removed; selector audit 321 ids,
+  0 duplicate, 0 missing; `node --check` clean). The `?` key map and the `D` drawer keep every
+  shortcut; `S` is the Settings key.
+- **Rack on the plate** — panels A SOURCE (`TEXT │ FILE`, LCD glyph edit, import picker/drop),
+  B SHAPE (fit/transform rows + the `▸ 3D TRANSFORM` disclosure with the 12-parameter transform,
+  warp and camera rows), C MOTION (presets with amp/period/phase, loop key), D SCAN, E SCREEN ·
+  LOOK (preview only; look rows, Scope/Oracle, profile, Reset Look defaults), F OUTPUT/flow
+  facts, G MIXER and the CRT with OSD, transport and status strip. Every knob drags, takes
+  arrow/PageUp/PageDown/Home/End keys and exact LCD entry; `RESET` calls `reset_params`;
+  `LOOK DEFAULTS` resets the look ids only.
+- **Rack mixer and audible play** — `G MIXER` edits the document `mix` block (`mix.gain_a`,
+  `mix.gain_b`, `mix.xfade`, `mix.law` linear/equal-power/smooth), channel B source
+  `OFF │ FILE` with a stereo WAV bed picker, the monitor mute (`M` key / `MUTE`), and an audio
+  status line. `Space`/Play starts both the preview and the audible `rack_play_start` thread
+  (cpal sink or dry null sink; 5 ms `RampedGains` per-sample ramp on gain/mute changes;
+  `rack_play_update` coalesces snapshots, `rack_play_mute` ramps mute, `rack_play_stop` joins,
+  `rack_play_status` reports underruns and the mix echo). `.osc` documents gain the `mix` block
+  (absent = off, old documents round-trip byte-identical); `RackRequest` carries `mix` into
+  `render_rack` and the play thread; `owb project render --music` and the CLI keep their rules.
+  The `STREAM` source is not offered until capture is built.
+- **MIDI CC control** — engine: a lock-free `CcTap` (16 × 128 latest values, per-slot sequence
+  numbers, `MidiPump` draining), `Oscillation.cc_bindings` (serde default, old documents
+  byte-identical), `validate_cc_bindings` (signal-class ids only, CC 20–23 reserved for the
+  mixer, no duplicate CC), and `apply_cc_overrides` mapping 0–127 onto each spec's min..max.
+  App: `midi_ports`, `midi_learn`, `midi_learn_status`, `midi_bindings`, a Settings **MIDI IN**
+  section (enable, port, refresh; persisted as `midiInEnabled` / `midiInPort`), right-click
+  learn on Rack signal knobs (LEARN sub-mark, `CC n` mark, unbind, reserved/non-signal refusal,
+  `Esc` cancel), the `CC BINDINGS` drawer section, per-frame `cc` echo in the preview header
+  with fast-seek while CCs arrive and one exact replay 300 ms after the last, and CC overrides
+  on the audible Rack thread through the same 5 ms ramp.
+- **Sequencer (SEQ) surface** — the `.owb` workbench on the plate: cue field with cue
+  add/remove/reorder plus kind (cut/blend/morph), ease, beats and length edits sent as one
+  coalesced validated `project_save` op batch (snapping back with the engine message on a
+  refusal); scene signal overrides for `fit.margin`, `warp.amount`, `motion.amp`,
+  `motion.period_beats` (creating `<oscillation>-scene` on first edit); scene Look rows stored
+  in the document, or preview-only per-cue Look overrides when the cue names no scene; the
+  jacket/trigger sheet with action rows and read-only pass-through rows saved verbatim; live
+  config (dry, internal/MIDI clock, MIDI port refresh, OSC port, quantise, output device,
+  music-bed disclosure, live readout); guarded Go live / Stop (`G`); nine-module proportional
+  sequence deck with ruler/scrubber/carriage, paging, cue jump keys `3`–`9`, BPM 20–300, loop
+  (`L`) and quantise cycle; a dedicated SEQ CRT/OSD and status strip.
+- **Stage surface** — full-viewport dark ground with a 590×602 bezel, 512×512 phosphor glass
+  and a contain-fitted canvas driven as a third preview-worker target (`rack`, `project`,
+  `stage`); HUD with live dot, scene → cue, beat/bar, quantise, fps and MUTED marker that
+  auto-fades after 5 s (`H` toggles); `F` toggles fullscreen through the new `set_fullscreen`
+  command (webview window `main`, fallback `requestFullscreen`); `Esc` returns to the previous
+  surface; failed renders keep the last frame and show the error badge.
+- **Render sheet** — the full-definition render dialog rebuilt on the plate with its eight
+  sections and 36 ids: source `SEQ timeline (.owb)` / `Rack loop`, output `Audio + video
+  (WAV + MP4)` / `Audio only (WAV)` (AV disabled with a note when `render_capabilities` says
+  `ffmpeg` is missing), raster 512²/1024²/2048²/4096², frame rate 30/60/120 fps (stream rate =
+  fps × samples/frame), read-only MIXER line, Rack LOOP repeats 1–8 with readout and
+  motion-off note, destination picker with derived `.wav`/`.mp4` list, progress bar/stage/
+  elapsed/ETA/state tag/result/outputs, Render/Cancel/Close. One job at a time on its own
+  thread; `render_start`/`render_status`/`render_cancel`; a cancel or failure removes partial
+  outputs. The render itself is the shared `owb-cli` lib API (`render_project_file` and
+  `render_rack`) so the GUI matches `owb project render` and the Rack preview frame for frame.
+- **Settings sheet, key map, drawer** — Settings restyled with AUDIO (device + refresh + note),
+  MIDI IN, PLAYBACK (raster 256/384/448/512/640/768, fps 1–60), SCREEN (look rows, blanking,
+  Scope/Oracle, profile, Reset Look defaults) and VERSION, with Save/Reset/status persisted in
+  `settings.json` (`get_settings`/`save_settings`; normalizes raster 128–1024 and fps 1–60,
+  writes atomically, loads an old 1024 as 768); `?` key map lists Rack / SEQ / Stage columns;
+  the drawer keeps its sections plus `CC BINDINGS`.
+- **Preview worker and edit classes** — `app/web/preview-worker.js` owns one `OffscreenCanvas`
+  per target and draws newest-wins once per animation frame, acknowledging frames
+  (`preview_ack`); preview frames travel as `[u32 header_len][header JSON][RGBA8]` through
+  `preview_start`/`preview_update` (Rust names `cc_preview_start`/`cc_preview_update`, wire
+  names unchanged, Rack header wrapped with the CC echo). Signal-class edits use fast-seek with
+  the `MOD · SEEK` tag; look/screen edits coalesce 30 ms and composite one exact frame; export
+  and pause never use fast-seek; `Export PNG` (`E`) pins the shown frame index.
+- **Perf and docs** — `perf/gui_profile.py` points at the plate ids (Rack boot, source LCD edit,
+  shape/3D, motion, mixer, play, settings, render, CC learn, SEQ cue field, stage);
+  `perf/RESULTS.md` gains the plate budget section (frame period p50/p95 16.7/17.1 ms, 59.90
+  sent / 60.15 drawn fps, 262 144 B/frame, 0 layout recalc, 3.44 % TaskDuration, fast-seek drag
+  medians 19.1/18.9/20.6 ms, paused look edit 47.5 ms over budget, CC probe n/a without hardware).
+  `docs/gui.md`, `docs/laptop-test.md`, `README.md`, `docs/ui-redesign.md`, `docs/mix.md`,
+  `docs/project.md`, `docs/live.md`, `docs/windows.md`, `docs/rack-mixer.md` updated; six new
+  screenshots at 1440×880 (`owb-gui-rack/sequencer/stage/render/settings/drawer.png`) replace the
+  old UI set and mockups.
 
-- **MIDI CC control path (engine)** (`owb-control::midi_live`, `owb-project::cc`):
-  - `CcTap` — a lock-free, allocation-free CC tap: an `[AtomicU16; 2048]` latest-value
-    table (16 channels × 128 CC numbers, `u16::MAX` = never seen) plus a global sequence
-    counter and per-slot sequence numbers. `absorb(&MidiMsg)` records only
-    `ControlChange`; `absorb_messages(&[MidiMsg])` and `drain_from(&mut impl MidiPump)`
-    feed a drained `MidirSource` / `ByteSource`; `latest(channel, cc)`, `latest_any(cc)`
-    (most recent channel wins), `sequence()` and `last_sequence(channel, cc)` sample it
-    from the render/audio tick with no lock.
-  - `Oscillation.cc_bindings: Vec<CcBinding>` (`CcBinding { cc, param_id }`, the same
-    flat snake_case schema as the instrument's CC-learn entry, `deny_unknown_fields`) in
-    `.osc` and inline `.owb` oscillations; `#[serde(default, skip_serializing_if =
-    "Vec::is_empty")]` so old documents round-trip byte-identical. Validation refuses
-    `cc > 127`, CC 20–23 (reserved for the mixer), non-signal ids (screen/look ids are
-    preview-only; `show.*` verbs are actions), unknown ids and duplicate `cc` in one
-    oscillation.
-  - `owb_project::apply_cc_overrides(values, bindings, tap) -> Vec<String>` maps each
-    binding's latest 7-bit value (any channel 0–15) linearly onto the registry spec's
-    `min..=max` (stepped ids round to the nearest index), resolves through
-    `owb_params::resolve`, writes `values` and reports only the ids that changed; no
-    bindings leaves `values` untouched.
-  - `docs/project.md` §1–§2.
+### Changed
 
-- **MIDI CC control in the Rack** (app + `app/web`):
-  - `midi_ports` lists the host MIDI input ports (`MidirSource::ports()`; `[]` when none),
-    and the Settings dialog gains a `MIDI IN` section (enable checkbox + input picker +
-    Refresh) persisted in `settings.json` as `midiInEnabled` / `midiInPort`. Saving opens
-    (or closes) one app-owned MIDI-IN reader thread that drains the port into a lock-free
-    `CcTap`; a port that cannot be opened is reported in the settings note and
-    `midi_learn_status`, never a failed save. The Rack preview and the audible play
-    thread share that one tap (the device is opened once).
-  - `midi_learn { id }` / `midi_learn_status` / `midi_bindings { bindings }`: the runtime
-    holds the open document's `cc_bindings`; a learn arms a signal-class id, binds the
-    next control change (validation: reserved CC 20–23, non-signal id, duplicate CC),
-    and reports the outcome once. `midi_bindings` reads or replaces the validated list —
-    right-click learn/unbind, `osc_open` and `osc_save` all use it.
-  - The preview render tick and the Rack-play frame boundary apply
-    `apply_cc_overrides` to the request's registry values before the graph / mixer gains
-    are built (the preview rebuilds the Rack graph from the overridden values, the play
-    thread reuses its 5 ms gain ramp); the preview frame header carries the `cc` echo
-    (`[{ id, value }]` for bound ids whose resolved value changed) and the CC-driven
-    mixer `gains` echo, and a paused preview is re-asked while CCs keep moving.
-  - Right-click a continuous knob to arm MIDI learn: the value slot shows `LEARN …`, the
-    LCD shows `<id> · move a CC`, the next CC binds; `Esc` or a second right-click
-    cancels, a reserved CC or a screen-class id is refused with the validation message in
-    the status strip. A bound knob shows a `CC n` sub-mark; right-clicking it unbinds
-    (`Unbind MIDI`); the knob's arc and value follow the header echo without writing the
-    registry back (fast-seek while CCs arrive, exact replay after 300 ms quiet); the `D`
-    drawer lists `CC BINDINGS` (`CC n → id`) read-only.
-  - `osc_save` / `osc_open` carry `cc_bindings`.
-
-- **Cue and scene edits, scene overrides in the engine** (`owb-project`):
-  - `Project` edit API (module `cue_edit`): `add_cue`, `remove_cue` (never the last cue; a
-    removal that would dangle a trigger is refused), `move_cue`, `set_cue_length`,
-    `set_cue_transition`, `set_cue_oscillation`, `set_cue_scene`, `ensure_scene`,
-    `unique_scene_name`, `set_scene_params`, `set_scene_param`, `set_scene_motion`,
-    `set_scene_look`, `remove_scene` (refused while a cue or a `scene` trigger uses it).
-    Every edit validates a candidate copy through `Project::validate` and swaps it in only
-    on success, so an invalid edit changes nothing and its error names the cue, scene or
-    id; untouched fields (triggers, settings, oscillations, mixer blocks) round-trip
-    byte-identically.
-  - Cue scene overrides reach the frame: `ProjectEngine::frame_at` compiles one variant per
-    (oscillation, scene) pair whose graph carries the scene's node `params` (registry id →
-    `targets::target_for` → `targets::write`, clamped through the registry) and whose motion
-    is `Scene.motion` with any `motion.*` entries of `params` applied (`motion.preset`
-    selects the `MOTION_PRESETS` entry by rounded index, `motion.loop` is inert). Each side
-    of a transition applies its own scene at its own local beat; a cue naming only a scene
-    borrows the scene's oscillation; a cue without a scene or with an empty/screen-only
-    scene reuses the base compiled plan and renders byte-identically.
-    `Project::appearance_at(beat) -> (Option<&OscLook>, &str)` exposes the screen-class
-    scene look and the resolved oscillation for the cue that owns the beat.
-    `SceneState::motion` carries the refined `OscMotion` and `SceneState::motion_spec()`
-    the full engine `MotionSpec` (preset bundles included).
-  - `docs/project.md` §3 step 6–7, §6.1, §6.3, §7.
-
-- **Preview frame transport** (`app/src-tauri/src/preview.rs`, `app/web/preview-worker.js`,
-  `app/web/app.js`): the live preview is pushed from a paced Rust thread instead of polled.
-  New Tauri commands `preview_start` / `preview_update` / `preview_stop` / `preview_ack` (the
-  existing commands are unchanged). Frames travel over a `Channel<InvokeResponseBody>` as
-  `InvokeResponseBody::Raw` payloads `[u32 LE header_len][header JSON][RGBA8 pixels]`
-  (alpha 255) carrying frame index, beat, achieved fps, rasters, byte count, the mixer gain
-  echo (`gains` / `mute`), the `cc` echo list and the render timings. One frame in flight
-  (acknowledged by the page, released after a 750 ms timeout so a lost ack cannot stall the
-  preview). One deadline grid at `render.preview_fps`: an overrun drops ticks instead of
-  catching up, and a paused snapshot renders one frame on demand when `preview_update`
-  arrives. `preview_start` reuses `RenderRequest` / `ProjectRenderRequest`; the Rack graph
-  is held static with `motion.preset` off so the engine's motion tracks run per frame without
-  recompiling the plan or replaying the simulator. `render_raw` and `project_render` keep
-  their RGB8 payloads for export and tests.
-  The front end transfers each received `ArrayBuffer` to `preview-worker.js`, which wraps
-  the pixels in an `ImageData` view (no copy, no pixel loop) and paints the OffscreenCanvas
-  coalesced to one draw per animation frame (newest frame wins); the main thread parses the
-  header only and writes no DOM during playback. Stage canvases are extra draw targets of
-  the same worker; without `OffscreenCanvas`/Worker the page falls back to a main-thread
-  `putImageData`. `profile_note` rows now carry `sendMs`, a nested `header`
-  (`fps`, `frame`, `imageBytes`, `previewRes`, `simRes`, `backendMs`, `drawMs`), the mixer
-  echo and the beat, which `perf/gui_profile.py` already parses.
-- **GUI plate layer**: `app/web/plate.css` and `app/web/plate.js` — the light anodized-aluminium
-  token stylesheet (Archivo + JetBrains Mono bundled as woff2 with OFL texts) and plain-DOM
-  component factories (knob, stepped switch, rocker, keycap, LCD, panel, strip, screen inset,
-  CRT, status strip), with a static component demo at `tools/plate-demo/index.html`.
-- **Rack on the plate + edit classes** (`app/web/index.html`, `app/web/app.js`,
-  `app/web/rack.css`, `app/src-tauri/src/params.rs`, `app/src-tauri/src/lib.rs`): the Rack is
-  rebuilt as the 1440-wide instrument plate — 58 px nameplate (badge/wordmark/model, LCD,
-  `RACK │ SEQ` rocker, OPEN/SAVE/RENDER/STAGE/RESET keys, PWR LED), left panels A Source /
-  B Shape (40 px knobs + `3D TRANSFORM` disclosure) / C Motion, the 512² CRT in its bezel
-  with chin legends, transport (`Space`, `←`/`→`, `Home`), frame line, `LOOP`/`MUTE` keys and
-  printed flow strip, right panels D Scan (52 px knobs), E Screen·Look slate inset with the
-  `LOOK DEFAULTS` key and printed facts, F Output, and the 30 px status strip. Every control
-  is still registry-driven (`set_param`; writes coalesced to one flush per animation frame),
-  the Rack error is a red chip on the affected panel head + status text (no modal), and
-  look edits are kept out of the signal path. `EditClass::of` classifies every registry id
-  (L screen/look, T tube/raster, S signal, V verb) and `RenderRequest::with_edit_policy`
-  pins the replay rule: `fast_seek` only for a moving signal drag/CC edit, one exact replay
-  after 300 ms idle, on Space-stop and before PNG export (`MOD · SEEK` while a fast-seek
-  frame is live).
-
-- **SEQ deck on the plate + cue/scene edits** (`app/web/index.html`, `app/web/app.js`,
-  `app/web/show.css`, `app/src-tauri/src/lib.rs`): the old Show workbench is rebuilt as the
-  SEQ deck on the plate primitives — the 1440-wide sequencer surface with the SEQ nameplate
-  (LCD, `RACK │ SEQ` rocker, OPEN/SAVE/RENDER/STAGE keys), 264 px CRT with chin OSD and
-  frame/tube-foot strip, cue edit field (`KIND` / `EASE` switches, `BEATS` / `LEN` knobs,
-  start/end slots, after-this-cue list, `+ CUE` / reorder / delete), `SCENE SIGNAL` knobs
-  (fit / warp / motion / period), `SCREEN · LOOK` slate inset (exposure / bloom / halation /
-  persistence, preview-only), trigger jack bay + trigger-map sheet (read-only pass-through
-  rows kept verbatim), Go live / Stop with the live config panel (dry, clock, MIDI port +
-  refresh, OSC port, quantise, device, music bed disclosure, live readout), and the
-  nine-module sequence deck: proportional rail, sliding carriage, printed ruler + beat
-  scrubber, beat/bar/cue readouts, BPM knob, LOOP and Q keys, and bank paging when the
-  document has more than nine cues. `project_save` grows an `ops` list (cue add/remove/
-  move/length/transition/oscillation/scene and scene ensure/remove/param/look/motion,
-  applied in order through the validating cue editor before the old flat fields) while
-  keeping the old `bpm` / `looping` / `cueLengthBeats` / `triggers` fields; `ProjectDoc`
-  now carries `scenes`, per-cue `scene` / `resolvedOscillation` / `transitionStoredBeats`
-  and per-oscillation `mix`. Cue edits are coalesced per animation frame, serialized to
-  one save at a time, and a refused edit leaves the file untouched and snaps the widgets
-  back with the engine's message. `docs/gui.md` Surface B describes the SEQ deck.
-
-- **Rack mixer panel and `.osc` documents** (`app/web/index.html`, `app/web/app.js`,
-  `app/web/rack.css`, `app/src-tauri/src/lib.rs`): the `G MIXER` panel at the foot of the Rack's
-  left column — channel-B source rocker (`OFF │ FILE`), WAV bed picker/clear
-  (`pick_file { kind: "music" }`), `A gain` / `B gain` (dB, `off` at −60), `Crossfade` with its
-  law read-out (`A 0.844 · B 0.156`) and the `Law` stepped switch (`linear` / `equal_power` /
-  `smooth`); the B rows are disabled with `no channel B source` when off and a `MUTED` badge
-  shows in the status strip. The mixer block rides `RackRequest.mix`; every Rack preview and
-  render request carries `music` / `mixShape` / `mixMusic` so the tube draws the post-mix frame
-  (mute sends zero pairs for the flat centre trace) alongside the four `mix.*` values. Rack
-  `SAVE` defaults to `.osc` (name = file stem,
-  graph at frame 0 or the loaded graph, profile/look/motion from the registry ids, `mix` block;
-  a `.json` name still writes bare graph JSON) and Rack `OPEN` reads `.osc` (restoring the
-  graph, mixer and registry values) or `.json` (graph only); new `osc_open` / `osc_save`
-  commands. The Render sheet drops the Show-only `MUSIC BED` block and shows a read-only
-  `MIXER` line (`B: bed.wav (file) · law smooth · A 0.0 dB · B −1.9 dB · xfade 0.25`, `B: off`,
-  or `mix: per oscillation (document)` on a timeline job, plus `mute on — output silent`); a
-  Rack job carries the live request.
-- **Rack mixer core** (`owb-params`, `owb-dsp::mix`): registry rows `mix.gain_a` / `mix.gain_b` (dB, −60…+12, default 0), `mix.xfade` (0…1, default 0) and `mix.law` (`linear` / `equal_power` / `smooth`, default `smooth`); `owb_dsp::mix::{FaderLaw, fader, db_to_gain, rack_gains}` — the selectable crossfade law, the −60 dB off-detent dB→gain rule and the `MixGains` bundle (channel B absent ⇒ music gains 0, mute ⇒ all four gains 0).
-- **Rack mixer — document block, offline Rack render and the engine** (`owb-project`,
-  `owb-cli`):
-  - `Oscillation.mix` (`owb_project::osc::OscMix`: `source` `none`/`file`/`stream`,
-    `path`, `device`, `law` `linear`/`equal_power`/`smooth`, `gain_a`/`gain_b` in dB
-    −60…+12, `xfade` 0…1, `mute`) in `.osc` and inline `.owb` oscillations; absent = the
-    mixer off with the defaults and no `mix` key written, so existing documents round-trip
-    byte-identical. Validation names the oscillation (gains, `xfade`, `file` needs a
-    non-empty `path`); `prepare_project` resolves and checks the bed path (a missing or
-    non-stereo bed is a load error naming the oscillation).
-  - `RackRequest.mix: Option<RackMix>` (`source`, `path`, `device`, `mute`; absent = none,
-    mute false, old payloads unchanged) and `owb_project::rack::mix_gains(values, has_b)` —
-    resolves `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law` through their registry
-    specs and builds the `MixGains` through `owb_dsp::mix::rack_gains` (registry defaults
-    ⇒ `MixGains::SHAPE_ONLY`, the identity contract).
-  - `owb_cli::api::render_rack` applies the mixer per frame before the tube: channel B is
-    the stereo WAV bed slice `k·n..k·n+n` for `source = file`, the gains are constant
-    (offline parity) through `mix_into`, `mute` zeroes the output, and the video is
-    encoded from the post-mix frame. `stream` is refused offline (`rack render: a stream
-    cannot be rendered — choose a file or turn channel B off`); a bad bed is a `rack: mix
-    file …` error.
-  - `ProjectEngine::frame_at` applies each oscillation's file mix before the tube (bed
-    cached by path at the profile's rate; blend/morph transitions combine the mixed
-    sides); `source = stream` is rendered as channel A only and noted once per project;
-    `mute` zeroes the mixed frame and prints the one-line note. `owb osc render`,
-    `owb project render` (WAV, video and PNG), `owb project play`, `owb show` and the GUI
-    Show/preview paths share this one engine rule; the Show's `--music` timeline bed sums
-    on top of it.
-- **Shape × music mixer — offline parity** (`owb-dsp::mix`, `owb project render --music`):
-  - `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — the mixer sums the stereo music pair
-    into the shape XY pair per channel: `X = shape_x·shape[0] + music_l·music[0]`,
-    `Y = shape_y·shape[1] + music_r·music[1]` (`shape` = [X, Y], `music` = [left → X,
-    right → Y], no channel swap). Non-finite samples and gains read as 0; a short music
-    slice leaves the shape alone on the rest while still applying its gain. `RampedGains`
-    is the per-sample linear gain ramp for live automation (0-length = instant step).
-  - `owb project render --music <file.wav> [--mix-shape <g|gx,gy>] [--mix-music <g|gl,gr>]`:
-    the bed is read once, converted to the render's `--fs` (stereo-linked
-    `StereoResampler`, bypassed when the rates match) and sliced by frame index
-    (`k·n .. k·n+n`). The WAV, the MP4 and the `--out` PNG all carry the post-mix signal
-    (the preview draws the mixed frame); a bed shorter than the render plays zero music
-    past its end; per-channel gains are range-checked (`|g| <= 8`), `--mix-music` without
-    `--music` is a usage error, and the summary line reports the bed and the gains.
-  - `wav::read_stereo` (interleaved stereo f32 + rate) extracted from `read_wav`.
-
-- **`owb-mix-plug` — the mixer as a CLAP effect** (`com.owb.owb-mix`, stereo effect, 2 in →
-  2 out, no MIDI):
-  - One stereo input — the music signal — summed with the `.owb` shape timeline into the
-    stereo output through `owb_dsp::mix`: `X = shape_x·mix.shape_x + in_l·mix.music_l`,
-    `Y = shape_y·mix.shape_y + in_r·mix.music_r`.
-  - Host parameters `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r` (±8, default
-    1,1), ramped per sample (5 ms at the host rate — `RampedGains`), so DAW automation never
-    clicks. No MIDI input; automate the parameters directly.
-  - Assets at load: the `.owb` text in plugin state (key `"owb"`, like the show plugin) and
-    `OWB_MIX_OWB=<file.owb>` (re-read on activation). A malformed document is refused and
-    the previous one stays.
-  - Sample-true timeline (`rt::MixRt`): the block-start host beat (`pos_beats`, `tempo`)
-    snaps a (frame k, sample pos) cursor; frame `k` covers `n` samples and is rendered at
-    `(k + 0.5)·bpf`, `bpf = n/fs·bpm/60` — the offline rule, so live and
-    `render --music` agree sample for sample (test: `live_output_matches_the_offline_rule_sample_for_sample`).
-    Seeks, tempo changes, stops and scrubs re-snap the cursor; starvation repeats the last
-    valid frame and counts the underrun. Stopped transport holds (loops) the frame while
-    the music keeps mixing.
-  - The producer thread renders ring entries ahead of the host transport (lookahead 3
-    frames, 2 ms passes, `want`/`epoch` hand-off in `Shared` atomics); the audio callback
-    locks nothing, allocates nothing and renders no frame.
-  - Post-mix tap ring (`OwbMixPlug::drain_tap`): the preview feed is the output after the
-    mix, not the shape alone.
-  - `docs/mix.md`: reference, DAW install/load, headroom, tests.
-- **Mixer — remaining surfaces** (`owb-mix-plug`, `owb project play`, GUI live):
-  - `owb-mix-plug::preview::{MixPreview, PreviewSettings}`: the post-mix preview rasterizer
-    — drains the plugin's post-mix tap (`drain_tap`) into an RGB8 scope frame (32..=1024 px,
-    the show plugin's raster rules). The preview draws the mixed output, not the shape.
-  - `owb-mix-plug::cc`: MIDI CC 20..=23 drive the four gains directly (0..=2.0 linear per
-    7-bit value; once seen, a CC overrides its channel's host parameter; the 5 ms ramp
-    glides between steps). `MIDI_INPUT` is now `MidiCCs`.
-  - `owb project play --music <wav> [--mix-shape g|gx,gy] [--mix-music g|gl,gr]`: the
-    standalone live mixer — the bed (converted to 96 kHz) is summed into every frame pushed
-    to the device (and into the frames a `--dry` run renders) with the offline rule; a
-    stopped transport still plays the music. The header names the bed and the gains.
-  - GUI live (`live_start` / `LiveOptions`): `music`, `mixShape`, `mixMusic` options and
-    the live panel's MUSIC / SHAPE / MUSIC G fields; `LiveRunner::turn` mixes the bed into
-    every frame (dry and device).
-  - `owb_audio::music::MusicBed` (with `read_stereo`): the bed loader moved from `owb-cli`
-    to `owb-audio` so the CLI, the GUI and the plugin share one implementation.
-
-- **Rate fallback, buffer and ring control on the audio device path** (`owb-dsp`, `owb-audio`,
-  `owb play`, `owb project play`, GUI live):
-  - `owb_dsp::resample::StereoResampler` — a streaming windowed-sinc sample-rate converter with
-    one kernel and one phase for both channels (the L/R relation is preserved; an L/R sample
-    skew survives the conversion) and exact DC gain. `CpalSink::open` now falls back when the
-    device reports no 2-channel configuration at the requested rate: it picks the device
-    default rate when a 2-channel range covers it, else the nearest range endpoint, and
-    converts on the producer side. `resampled()` / `requested_rate()` / `sample_rate()` /
-    `resampler_taps()` report it; `with_strict_rate(true)` (`owb play --no-resample`)
-    restores the hard error. `slots_for` / `flush` / `device_samples` size the converted
-    frame's ring need, emit the converter tail, and predict `samples_played`.
-  - `CpalSink::with_buffer_frames(n)` requests `BufferSize::Fixed(n)`, validated against the
-    buffer range the device reports for the chosen configuration (the error names the range);
-    `with_ring_ms(ms)` sizes the SPSC ring from a duration. `owb play` gains `--buffer`,
-    `--ring-ms` and `--no-resample`, prints a notice when it resamples, and reports the rate
-    actually played, the buffer and the ring latency.
-- **Live feed lead** (`owb project play --lead-ms`, GUI live): the live loop paced exactly at
-  the device rate with a single frame queued, so any scheduling hiccup or render spike drained
-  the ring to silence. It now prefills 100 ms of frames (internal clock; `--lead-ms` sets it,
-  `0` = old behaviour, refused under `--clock midi` — a MIDI clock is the beat itself) and
-  keeps the beat grid: prefilled frames advance the internal clock one `dt` each, so frame k is
-  beat k·dt whether prefilled or paced. `owb play` is ring-paced — it never sleeps on a
-  wall-clock grid, so the ring stays full instead of one frame deep.
-
-- **Stage surface and system sheets on the plate** (`app/web/index.html`, `app/web/app.js`,
-  `app/web/stage.css`, `app/web/dialogs.css`, `app/src-tauri/src/lib.rs`):
-  - Stage is the M1 TEK-2400 ground: a centred tube (charcoal bezel, corner ticks, phosphor
-    glass, raster legend and chin facts) painted by the same preview-worker canvas path; the
-    top-left nameplate chip, HUD chip (`● LIVE · <SCENE> → <TRANSITION> · BEAT … · BAR x.y / n ·
-    Q <mode> · <fps> FPS`; auto-fades after 5 s, `H` toggles, any key or pointer wakes it), a
-    `MUTED` tag when the live mix is muted (Rack mute or a muted SEQ oscillation), the
-    `H HUD · F FULLSCREEN · ESC BENCH` hints, and the red error badge while a failed render
-    keeps the last frame. `F` calls the new `set_fullscreen` command (Tauri window
-    `set_fullscreen`; falls back to the WebView Fullscreen API when unavailable); `Esc` leaves
-    Stage; `Space`, `←`/`→` and `Home` keep the surface's transport; `D`/`?` open over Stage.
-  - The Render sheet, Settings sheet, `?` key map and `D` developer drawer are restyled onto
-    the anodized plate (segmented rockers, recessed inputs, keycap buttons, LCD wells) with
-    every old field, id, validation, disabled state, polling loop and persistence path kept:
-    Render keeps both sources, both outputs, 512²–4096² rasters, 30/60/120 fps, Rack loop
-    repeats, destination picker, planned-file list, progress/elapsed/ETA/cancel and the
-    read-only MIXER line; Settings keeps audio output, preview raster/fps, the MIDI IN block,
-    the registry-driven SCREEN·LOOK controls, version (new row reading `OWB GUI v…`) and
-    save/reset. The drawer keeps all eleven sections plus CC BINDINGS; the `?` map lists
-    every surface's keys in a `Key | Rack | SEQ | Stage` table. `Space` is no longer swallowed
-    by a focused button/keycap; a nameplate `DEV` key opens the drawer from Rack and SEQ.
+- **Show is now Sequencer (SEQ)** throughout the GUI and docs: the `Rack │ SEQ` rocker, SEQ
+  surface, stage and drawer copy. The command handler exposes 45 commands: the original 29 names
+  unchanged plus 16 additive ones (`osc_open`, `osc_save`, `preview_start`, `preview_update`,
+  `preview_stop`, `preview_ack`, `rack_play_start`, `rack_play_update`, `rack_play_mute`,
+  `rack_play_stop`, `rack_play_status`, `midi_ports`, `midi_learn`, `midi_learn_status`,
+  `midi_bindings`, `set_fullscreen`).
+- `AppSettings` gains `midiInEnabled` / `midiInPort`; `save_settings` applies the MIDI input
+  open/close to the CC runtime.
+- The Rack graph is built per request by `rack_graph` from the registry values (source →
+  reflect → fit → 12-param transform → warp → camera → scan) with `motion.*` evaluated at the
+  frame's beat; there is no morph node in the Rack. `RackRequest` carries an optional `mix`.
+- Preview defaults: raster list up to 768², fps range 1–60 (Settings); Settings load clamps old
+  values. Rack status strip shows `READY · LOOP ON · 120 FR` and the file/tempo cells; SEQ
+  status strip carries cues/beats/loop, file, dirty `•`, MIX chip and muted badge.
+- The developer drawer now has twelve sections (adding `CC BINDINGS`); the trigger sheet and
+  key map are plate sheets; error surfaces are the shared banner plus Rack chip/strip and Stage
+  badge.
+- `perf/gui_profile.py` step ids and paused-edit selectors follow the plate (`#rackGlyphSlot`,
+  `[data-param="look.exposure"] .pl-knob`, `#settingsDialog`, sequence deck/cue field ids).
 
 ### Fixed
 
+- **Rack advanced blanking row** — opening the screen disclosure referenced a non-existent
+  constant; it now points at `RACK_ADVANCED_SCREEN_IDS`, so `scan.blanking` is wired instead of
+  throwing during Rack init.
 - **`owb-project` cross-cue morph indexed `cue_osc` twice** (`ProjectEngine::frame_at`): the
-  morph branch passed the already-resolved oscillation indices into `morph_frame`, which
-  indexes `cue_osc[incoming_cue]` again — wrong side when the oscillation list is not in cue
-  order, and `index out of bounds` (`engine.rs:1256`) when an oscillation index exceeds the
-  cue count. The call now passes the cue indices (`morph_frame`'s actual contract). Tests:
+  morph branch passed resolved oscillation indices into `morph_frame`, which indexes
+  `cue_osc[incoming_cue]` again — wrong side when the oscillation list is not in cue order, and
+  an out-of-bounds panic when an oscillation index exceeded the cue count. Tests:
   `morph_is_resolved_by_cue_not_by_oscillation_order`,
   `morph_with_more_oscillations_than_cues_does_not_panic`,
-  `a_timeline_with_unsorted_oscillations_matches_the_sorted_one` (`owb-mix-plug`).
+  `a_timeline_with_unsorted_oscillations_matches_the_sorted_one`.
 - **`owb project play --dry` sampled frame k at the frame start** (`k·bpf`) instead of the
-  documented centre `(k + 0.5)·bpf` the offline render and the mix plugin use: the dry clock
-  now takes half a step before frame 0, so `--dry --music` frame k equals `project render
-  --music` frame k. The printed beats move to the centre (`frame 0 … beat 0.017`, the cut to
-  cue 1 at frame 120) — test `dry_frame_k_is_rendered_at_the_frame_centre`.
-- **`CpalSink` resampler flush** emitted the last converted chunk a second time instead of
-  the converter's tail: `write` now clears the scratch after queuing it. Tests:
+  documented centre `(k + 0.5)·bpf` the offline render and mix plugin use; the dry clock now
+  takes half a step before frame 0 so `--dry --music` frame k equals `project render --music`
+  frame k (test `dry_frame_k_is_rendered_at_the_frame_centre`).
+- **`CpalSink` resampler flush** emitted the last converted chunk twice instead of the
+  converter's tail; `write` now clears the scratch after queuing (tests
   `write_clears_the_scratch_and_flush_emits_the_converters_tail`,
-  `slots_for_is_an_upper_bound_on_the_converted_frame`; the device-gated rate-fallback
-  test's two wrong assertions (`slots_for(8) >= 16`, `device_samples(1600) == 0`) fixed.
-- **`owb-mix-plug`: deterministic offline bounce.** The audio callback took frames only from
-  the producer's async ring (2 ms passes, 3-frame lookahead) and repeated the last frame on
-  a miss; a qtractor freewheel export (≈45× realtime) outran the producer, lost the shape
-  and differed run to run. On a ring miss the callback now renders
-  `frame_at((k + 0.5)·bpf)` inline through a `FrameSource` (document mutex taken on that
-  path only); `rt::grid_beat` is the one grid rule the producer and the inline path share,
-  so ring frames and rendered frames are bit-identical. Tests:
-  `a_missed_frame_is_rendered_at_the_frame_centre_not_repeated`,
-  `the_frame_source_does_not_change_the_output`, `grid_beat_is_the_offline_render_beat`.
-  `docs/mix.md` and the `lib.rs` header now describe the ring as a prefetch cache.
-- **Docs**: `docs/instrument.md` Known limits — host automation is effective for the five
-  live `inst.*` params only (the other 36 are baked at `initialize`), and the instrument
-  plays the beat-0 frame loop, not the timeline; `docs/live.md` Known limits — the Show
-  plugin has no in-DAW observable and qtractor feeds MIDI only to MIDI-track chains;
-  `docs/gui.md` dry mode (samples the frame start; the CLI/render/plugin sample the centre).
+  `slots_for_is_an_upper_bound_on_the_converted_frame`).
+- **`owb-mix-plug` deterministic offline bounce**: on a ring miss the callback renders
+  `frame_at((k + 0.5)·bpf)` inline through a `FrameSource` instead of repeating the last frame;
+  `rt::grid_beat` is the one grid rule shared by producer and inline path, so ring frames and
+  rendered frames are bit-identical (tests `a_missed_frame_is_rendered_at_the_frame_centre_not_repeated`,
+  `the_frame_source_does_not_change_the_output`, `grid_beat_is_the_offline_render_beat`).
+- Docs corrected: `docs/instrument.md` Known limits (host automation is effective for the five
+  live `inst.*` params only; the instrument plays the beat-0 frame loop, not the timeline),
+  `docs/live.md` Known limits (the Show plugin has no in-DAW observable and qtractor feeds MIDI
+  only to MIDI-track chains), `docs/gui.md` dry mode; `docs/mix.md`, `docs/project.md`,
+  `docs/live.md` stale "not wired yet" statements removed (motion rows, scene signal, cue
+  edits, Stage worker path).
+- The Rack's `Advanced` screen row, motion rows state gating and the drawer/graph/session
+  refresh-on-open behaviour are kept; dead controls that only rendered disabled with a
+  `not wired yet` note were removed (Export menu WAV/MP4 items, legacy Warp block, disabled
+  Animation select, Rack Morph group, duplicate preview raster/fps selects, Raw camera section,
+  redundant Settings footer Close), rather than left disabled.
 
-### Added (desktop app, Render dialog)
+### Removed
 
-- **Full-definition render from the GUI** — `Render…` (top bar, key `R`) opens a dialog that
-  renders **audio only (24-bit stereo WAV)** or **audio + video (WAV + H.264 MP4)** of either
-  the open `.owb` timeline (whole set, one pass, optional music bed) or the Rack's own loop
-  (`motion.loop` frames × loops), at 512² / 1024² / 2048² / 4096² and 30 / 60 / 120 fps
-  (stream rate = fps × samples per frame), with a progress bar, frame counter, elapsed/ETA
-  and Cancel. Video needs `ffmpeg` on PATH — the dialog probes it (`render_capabilities`) and
-  offers audio only when it is missing.
-  - **One implementation**: `owb-cli` is now a lib + bin (`owb_cli::api`):
-    `render_project_file` runs the exact pipeline `owb project render` drives
-    (`pipeline::render_with` — engine, cue looks/transitions, music bed, WAV writer, CRT
-    simulator, ffmpeg pipe) and `render_rack` loops the Rack's live graph (`rack_graph` at
-    the frame's beat, `frame_samples` for the budget, one simulator across the clip) so the
-    render matches what the preview draws frame for frame. `ffmpeg_available()` is the PATH
-    probe. A stop or failure removes the partial outputs.
-  - `pipeline::render_with` / `Progress` / `ProgressStage` / `Fail::cancelled` — the progress
-    hook (`&mut dyn FnMut(&Progress) -> bool`, `false` cancels between frames) the CLI does
-    not use (`render` passes a hook that never stops). `owb-project::rack::frame_samples`
-    is the one rule for the Rack's samples-per-frame (graph, live engine — and now the
-    render).
-  - Tauri commands `render_capabilities`, `render_start`, `render_status`, `render_cancel`
-    (`app/src-tauri/src/render.rs`): one job at a time on its own thread, progress polled by
-    the dialog, stop flag checked per frame; `fps` is resolved to the stream rate from the
-    document's (or the scanner's) frame budget before the thread starts.
+- `app/web/styles.css` (1,253 lines) and the top-bar/status-bar DOM, dead JS helpers and dead
+  constants it served.
+- `examples/apex-live-showcase/` — the old demo project and its assets; its old-document fixture
+  is kept as `examples/legacy-opener.osc` for the round-trip tests, and the two render tests now
+  point at `tests/data/showcase/showcase.owb` (1600 samples/frame; the `30 fps × 1600 = 48 kHz`
+  assertion is unchanged).
+- Old UI screenshots and design mockups in `docs/images/` (`mockup-*.png`,
+  `owb-gui-rack-1120.png`, `owb-gui-show*.png`, `owb-gui-windows.png`,
+  `owb-gui-live-windows.png`, `owb-social.png`); every remaining image is referenced by a doc.
+- `grep apex-live-showcase` returns 0 hits.
 
-### Changed (desktop app, UI cleanup)
+### Performance
 
-- **SCREEN moved out of the Rack** — the screen class is preview only, never in the audio, so
-  it is no longer the Rack column's second master block: the look params
-  (`look.exposure`/`bloom`/`halo`/`persistence`), `scan.blanking`, the Look type
-  (Scope │ Oracle), the profile select and `Reset Look defaults` now live in the
-  `⚙ Settings` dialog's **SCREEN** section (`#rackScreenGroups`, `#rackAdvancedScreen`,
-  `#lookTabs`, `#selProfile`, `#btnTubeReset`). The Rack rail is Source / Shape / Motion /
-  Scan plus the closed `▸ Advanced` disclosure (signal-class rows only).
-- **Dead controls removed from the GUI** — every control that only rendered disabled with a
-  `not wired yet` note is gone instead of shown: the Export menu's WAV/MP4 items (a single
-  `Export PNG` button now runs `save_rendered_png` directly; WAV and MP4 are the Render…
-  dialog above), the `▸ Advanced` legacy Warp
-  block (the registry `warp.kind` / `warp.amount` / `warp.axis` rows in `▸ 3D transform` were
-  the same three parameters), the disabled Animation select (`#pAnim`), the Rack **Morph**
-  group (`morph.t`, disabled Target and `mode · sweep` — the Rack graph has no `morph` node;
-  morph is a Show cue transition, not an instrument operator), the disabled Source **Height**
-  row (hidden while a Fit node normalises it away), the Show header `Open .owb` / `Save`
-  buttons (the top-bar `Open` / `Save` already load and write `.owb` on Show), `+ cue` and the
-  per-row `✎` / `◀ ▶ ×` cue buttons with their notes, the Show scene form's disabled Signal
-  rows and the whole `▸ Edit scene` disclosure (only the screen-class Look rows have a
-  command), the developer drawer's Raw camera section, and the Settings dialog's redundant
-  footer `Close` button.
-- **Duplicate controls unified** — preview raster and preview fps live only in the ⚙ Settings
-  dialog (`render.raster`, `render.preview_fps`; the dialog also persists them); the Rack's
-  `#selRes` / `#selPlayFps` copies were removed, as was `syncLegacyWarp`. `btnTubeReset` reads
-  `Reset Look defaults`.
-- **Less work per frame / per edit** — the session log no longer rebuilds its DOM rows on
-  every 4th playback frame (it redraws when its drawer section opens), the Graph JSON
-  textarea is only pretty-printed while its section is open, slider drags keep one `set_param`
-  in flight per parameter (the newest value waits behind it), and paused renders ask for the
-  debug trace only while the developer drawer's debug section is open (opening it requests one
-  refresh render).
-- `perf/gui_profile.py` steps point at the surviving controls (`#param-warp-kind`,
-  `#param-motion-preset`, `#settingsPreviewRes`), and the look/profile steps open the Settings
-  dialog first (their controls live in `⚙ Settings → SCREEN` now).
-- **State-gated Motion rows** — with `motion.preset = off` (the registry default) the
-  `motion.amp`, `motion.period_beats` and `motion.phase` rows render disabled with a title,
-  since nothing drives them until a preset is picked.
+- **Plate preview** (headless Chromium, mock bridge, 1440×880; `perf/RESULTS.md` §GUI plate):
+  frame period p50/p95 **16.7 / 17.1 ms** (max 19.3), **59.90 sent / 60.15 drawn fps**,
+  transport/IPC 0.088/0.088/0.2 ms, draw 0.097/0.10/0.2 ms, 262 144 B/frame, 0 layout/style
+  recalcs, TaskDuration 3.44 %. Signal-class drags (`fit.margin`, 24 samples, fast-seek) medians
+  19.1/18.9/20.6 ms, max 35.3 ms. Paused exposure edit is **47.5 ms**, over the 20 ms budget
+  (30 ms look coalescing + exact frame); paused rotate edit 28.0 ms (fast-seek).
+- **Animated Rack playback** — `RenderRequest` carries optional motion fields
+  (`motionPreset`/`motionAmp`/`motionPeriodBeats`/`motionPhase`/`bpm`) and
+  `Engine::apply_animation` evaluates the registry motion tracks at the frame's beat, writing
+  the transform node params in place; playing a preset no longer rebuilds the graph, recompiles
+  the plan and replays 0..frame every tick (Orbit frames 77–119: 739 ms backend / 712 ms
+  advance at 0.92 fps → 9.4 ms / 0 ms at 10.0 fps, byte-identical to the baked graph for six
+  presets × three frames).
+- **Less work per frame / per edit** — the session log rebuilds only while its section is open,
+  the Graph JSON textarea pretty-prints only while open, slider drags keep one `set_param` in
+  flight per parameter, paused renders request the debug trace only while the debug section is
+  open, and the preview worker decouples pixel draw from DOM/overlay work.
 
-### Performance (desktop app)
+### Tests
 
-- **Animated Rack playback: motion evaluated per frame** — the Rack graph stays
-  frame-independent: `RenderRequest` carries `motionPreset`/`motionAmp`/`motionPeriodBeats`/
-  `motionPhase`/`bpm` (all optional, so older payloads keep the graph-baked path) and
-  `Engine::apply_animation` evaluates the registry motion tracks on the 12 transform slots
-  at the frame's beat, writing the transform node params in place. Playing a motion preset
-  no longer rebuilds the graph, recompiles the plan, resets the simulator and replays
-  0..frame every tick: Orbit at frames 77–119 drops from 739 ms backend / 712 ms advance p50
-  (0.92 fps) to 9.4 ms / 0 ms (10.0 fps), byte-identical to the baked `rack_graph` for six
-  presets × three frames (tests `engine_motion_matches_the_baked_rack_graph`,
-  `engine_motion_playback_never_replays_history`).
+- `cargo test --workspace`: **1,481 passed, 0 failed** at the last full gate; `owb selftest` ALL
+  PASS (9/9); `cargo metadata --locked` clean. The GUI crate's own suite (`app/src-tauri`, 124
+  test functions at this tree) runs in the `windows` and `app-linux` CI jobs.
+- Static: `node --check` on `app/web/app.js`, `plate.js`, `preview-worker.js`; selector audit
+  321 ids / 0 duplicate / 0 missing; 349 functions / 0 dead; `perf/gui_profile.py --self-test`
+  exits 0.
+- Headless harness (mock bridge): six 1440×880 captures, boot/SEQ/Stage/Render/Settings/drawer
+  probes, render job DONE with WAV+MP4 names, help/settings/stage/SEQ trigger/SEQ save flows,
+  zero console errors. The laptop run sheet (`docs/laptop-test.md`) carries the hardware checks
+  that need audio, MIDI, ffmpeg, fullscreen and 125 % scaling.
 
 ## [v0.2.0-beta.1] - 2026-12-26
 
@@ -653,7 +416,3 @@ First beta release: Linux and Windows binaries (`owb` CLI + `owb-gui` desktop ap
 - Windows binaries are unsigned; Linux archive is unsigned tarball + sha256.
 - No installers yet (plain binaries); no Ableton Link backend; real-scope calibration needs
   hardware.
-
-## Unreleased
-
-See [ROADMAP.md](ROADMAP.md).

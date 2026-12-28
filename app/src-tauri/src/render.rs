@@ -616,7 +616,7 @@ mod tests {
     #[test]
     fn the_project_job_resolves_the_stream_rate_from_the_documents_budget() {
         let path = format!(
-            "{}/../../examples/apex-live-showcase/apex-live-showcase.owb",
+            "{}/../../tests/data/showcase/showcase.owb",
             env!("CARGO_MANIFEST_DIR")
         );
         let prepared = prepare(RenderJob::Project {

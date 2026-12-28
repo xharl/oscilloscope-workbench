@@ -1,35 +1,36 @@
 # Manual test run-sheet — the workbench on Linux and Windows
 
-A hand-test procedure for the desktop app and the CLI on a real machine, written so the
-scripted steps can run end to end and only the lines a human must look at or listen to
-are handed back.
+A hand-test procedure for the desktop app and the CLI on a real machine. The scripted steps run
+end to end; the lines a human must look at or listen to are marked **human**.
 
-On the current tree CI runs `cargo test --workspace` **1343 passed, 0 failed**, `owb selftest`
-**9/9**, and the `windows` + `app-linux` jobs run the GUI crate's own tests (76 tests —
-`grep -c '#\[test\]' app/src-tauri/src/*.rs`). Re-check the number on the commit you test —
-the count only grows.
+At the last full gate `cargo test --workspace` reported **1,481 passed, 0 failed**, `owb selftest`
+**ALL PASS (9/9)**, and the `windows` + `app-linux` CI jobs run the GUI crate's own tests
+(`grep -c '#\[test\]' app/src-tauri/src/*.rs` counts the tests in the tree; quote the jobs'
+`test result:` lines on the commit you test — the count only grows). `perf/gui_profile.py
+--self-test` exits 0 on the same tree.
 
-The three-surface UI (shell, Rack / Show / Stage, developer drawer) is in; the `### UI pass`
-under §4 covers it. The six-file screenshot set is in `docs/images/`. The live surfaces
-(instrument `com.owb.owb-instrument`, show `com.owb.owb-show`, standalone `owb scope` preview,
-audio-tap triggers `owb show --tap`) are in too — see `docs/instrument.md` and `docs/live.md`
-for their hardware-only checklists.
+The GUI is the TEK-2400 plate: three surfaces — **Rack**, **Sequencer (SEQ)** and **Stage** —
+plus the Render and Settings sheets, the `?` key map and the `D` developer drawer. The current
+`docs/images/` captures were taken in headless Chromium at 1440×880 with the mock bridge; the
+hardware pass replaces them with real captures (see §6). The live plugin surfaces (instrument,
+show plugin, `owb scope`) have their own hardware checklists in `docs/instrument.md` and
+`docs/live.md`.
 
 ## 0. Who does what
 
-**Authoritative evidence per platform:** the GitHub Actions job named `windows` is the
-Windows build/test evidence in this repo, and `app-linux` the Linux app evidence; the
-root `test` job covers the workspace suite on ubuntu. A green job in CI says nothing about
-the machine you are on — the run sheet from the machine you are testing is the evidence there.
+**Authoritative evidence per platform:** the GitHub Actions job `windows` is the Windows
+build/test evidence in this repo, `app-linux` the Linux app evidence, and the root `test` job
+covers the workspace suite on ubuntu. The run sheet from the machine you are testing is the
+evidence there.
 
 | step | scripted / CLI / DOM | human |
 |---|---|---|
 | build, clean clone, `git log -1` | ✔ | |
-| `cargo test --workspace`, `owb selftest`, `owb show` / `owb project render` smokes | ✔ (quote the output lines) | |
-| launch the app, open `showcase.owb`, read the DOM / devtools console | ✔ | |
-| "does the trace rotate when you drag `xform.rz`?" | | ✔ |
-| audio out (speakers/headphones), MIDI controller, file dialogs | | ✔ |
-| fill the run sheet (§7) and file issues for failures | ✔ | |
+| `cargo test --workspace`, `owb selftest`, CLI smokes | ✔ (quote the output lines) | |
+| launch the app, open `showcase.owb`, read the WebView console | ✔ | |
+| drag/type on the plate and say whether the trace follows | | ✔ |
+| audio out (speakers/headphones), MIDI controller, file dialogs, ffmpeg render | | ✔ |
+| fill the run sheet (§8) and file issues for failures | ✔ | |
 
 Record every scripted step verbatim (command + tail of the output + the commit). A failure
 without the command output is not a finding.
@@ -43,10 +44,9 @@ git log -1 --oneline   # record the SHA you are testing
 ```
 
 Requirements: Windows — `docs/windows.md` §1 (MSVC Build Tools, WebView2, `rustup default
-stable-msvc`). Linux — `rustc`/`cargo` stable, `node` for the JS check, and for the app
-`webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator3`, `librsvg2` dev packages
-(`libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev` on
-Debian/Ubuntu).
+stable-msvc`), plus `ffmpeg` on `PATH` for the video export check. Linux — `rustc`/`cargo`
+stable, `node` for the JS check, `ffmpeg`, and for the app `libwebkit2gtk-4.1-dev libgtk-3-dev
+libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev` on Debian/Ubuntu.
 
 ## 2. Automated gates (headless, both platforms)
 
@@ -54,15 +54,18 @@ Debian/Ubuntu).
 cargo build --release --workspace
 cargo test --workspace
 cargo run --release -p owb-cli -- selftest
-node --check app/web/app.js
+node --check app/web/app.js && node --check app/web/plate.js && node --check app/web/preview-worker.js
 cargo metadata --locked > /dev/null && echo metadata-locked-ok
+python3 perf/gui_profile.py --self-test
+python3 perf/gui_profile.py --step-ids
 ```
 
-Expected: workspace tests **1343 passed, 0 failed**; selftest **ALL PASS
-(9/9)**; `node --check` silent exit 0. Quote the `test result:` lines and the selftest
-summary.
+Expected: workspace tests **1,481 passed, 0 failed**; selftest **ALL PASS (9/9)**; `node --check`
+silent exit 0; `perf/gui_profile.py --self-test` prints `self-test: ok` and exits 0; `--step-ids`
+lists the plate control ids (`#btnPlay`, `[data-param="look.exposure"] .pl-knob`, `#rackGlyphSlot`,
+`#settingsDialog`, …). Quote the `test result:` lines and the selftest summary.
 
-The GUI crate is a **separate workspace** (`app/src-tauri`, own `Cargo.lock`):
+The GUI crate is a separate workspace (`app/src-tauri`, own `Cargo.lock`):
 
 ```sh
 # Linux
@@ -73,246 +76,279 @@ cd app\src-tauri; cargo test --no-fail-fast; cargo build --release
 ```
 
 The binary lands at `app/src-tauri/target/release/owb-gui` (Linux) or
-`app\src-tauri\target\release\owb-gui.exe` (Windows). Quote the GUI test `test result:`
-line; a GUI test failure is a finding even when the workspace suite is green.
+`app\src-tauri\target\release\owb-gui.exe` (Windows). Quote the GUI `test result:` line; a GUI
+test failure is a finding even when the workspace suite is green.
 
 ## 3. CLI smokes (both platforms)
 
-Run each twice and byte-compare the outputs — these commands are deterministic.
+Run deterministic smokes twice and byte-compare the outputs.
 
 ```sh
 # a headless show: WAV + PNG + JSONL control track
-target/release/owb.exe show tests/data/showcase/showcase.owb --dry --clock internal \
+target/release/owb show tests/data/showcase/showcase.owb --dry --clock internal \
     --bpm 120 --length 2 --wav a.wav --out a.png --control a.jsonl
-#   (Linux: target/release/owb …)
-#   record the summary line; re-run to b.* and compare hashes of a.* and b.*
+#   (Linux: target/release/owb …) — re-run to b.* and compare hashes
 
-# a project render at one beat, and a whole-timeline WAV
-target/release/owb.exe project render tests/data/showcase/showcase.owb \
+# whole-timeline WAV + one beat frame
+target/release/owb project render tests/data/showcase/showcase.owb \
     --wav proj.wav --out frame.png --beat 8
-#   re-run to proj2.wav / frame2.png and compare hashes
 
 # what the box can drive
-target/release/owb.exe play --list-devices
-target/release/owb.exe project play --list-ports
+target/release/owb play --list-devices
+target/release/owb project play --list-ports
 ```
 
-Expected: the files exist with non-zero size, PNG starts with the PNG signature, two runs
-hash identically, `--list-devices` names the default output (ALSA/PulseAudio on Linux,
-WASAPI on Windows — `docs/windows.md` §10 shows a Windows device line). `--list-ports` may print
-"no MIDI input ports reported by the host" — that is not a failure unless a controller
-is plugged in.
+Expected: files exist with non-zero size, PNG starts with the PNG signature, two runs hash
+identically, `--list-devices` names the default output (ALSA/PulseAudio on Linux, WASAPI on
+Windows — `docs/windows.md` §10 shows a Windows line). `--list-ports` may print `no MIDI input
+ports reported by the host`; that is not a failure unless a controller is plugged in.
 
-The two runs must be **byte-identical**; if they differ, keep both hashes in the report.
-
-## 4. The app window (scripted DOM steps, human looks)
+## 4. Launch the app
 
 Linux: `app/src-tauri/target/release/owb-gui`; Windows:
-`app\src-tauri\target\release\owb-gui.exe`. Give the first WebView2 paint a few seconds
-on Windows.
+`app\src-tauri\target\release\owb-gui.exe`. Give the first WebView2 paint a few seconds on
+Windows. The window is 1440×880 by default; check once at 100 % and once with Windows display
+scaling at **125 %** (see §5). There is no top bar and no bottom status bar — the nameplate
+carries `RACK │ SEQ` and the keys, and each surface has its own 30 px status strip.
 
-DOM steps (real DOM events through the devtools/CDP port, not synthetic API calls):
+Open `tests/data/showcase/showcase.owb` with the nameplate **OPEN** key (or switch the rocker to
+`SEQ` and open it there). The showcase is 9 cues / 68 beats, so the SEQ deck fills with cue
+modules (the deck pages beyond nine).
 
-1. Window opens; the scope canvas shows a lit trace; the status pill leaves `BOOTING`.
-2. **Open** the showcase: `tests/data/showcase/showcase.owb` (9 cues, 68 beats; the file
-   dialog can be filled with `WM_SETTEXT` or the CDP file input). The top-bar `Open`
-   dialog asks for graph JSON; a picked `.owb` routes to the Show loader and switches the
-   surface to Show. The cue list shows 9 rows and the status strip reports the loaded
-   project.
-3. **Rack — SIGNAL.** The groups are built from the `owb-params` registry
-   (`buildRackControls()`), not hand-written:
-   - `Shape`: `fit.margin`, `xform.rz`, `xform.sx`, `xform.sy`, `xform.tx`, `xform.ty`.
-     Move each one; the preview must change and the value readout must follow the
-     clamped reply from `set_param` (drag past the end → the readout stops at the
-     registry min/max).
-   - **Offset X / Offset Y** (`xform.tx` / `xform.ty`): each translates the shape
-     only — Offset X left/right, Offset Y up/down — with the shape's width **and
-     height unchanged** (no stretching/squashing; this is the regression check for
-     the reported deformation).
-   - **File source orientation**: switch the source to a file (`Rack ▸ Source ▸ File…`)
-     and pick a PNG or SVG with an obvious orientation (text, or an up-pointing shape):
-     the picture renders **upright**, not vertically mirrored — every source goes
-     through the `reflect` node (`source → reflect → fit → …`), the same as text.
-   - `Scan`: `scan.samples`, `scan.order` — `samples` changes the trace resolution.
-   - `Motion`: `motion.preset` is enabled. Pick `sway` then `spin_z` and press play:
-     the trace animates (the backend renders the motion in each frame's beat) and the
-     loop length is `motion.loop` (`Rack ▸ Advanced ▸ Signal`, default 120 frames).
-     Set the preset back to `off` → the trace is static and identical to before, and the
-     `motion.amp` / `motion.period_beats` / `motion.phase` rows are disabled (nothing
-     drives them while the preset is `off`).
-     `motion.amp` scales the chosen preset and clamps through `set_param`.
-   - There is no **Morph** group: the Rack SIGNAL groups are Shape, Motion and Scan (the
-     Rack graph has no morph node — morph is a Show cue transition). An enabled control
-     that does nothing is a bug.
-   - `▸ 3D transform` disclosure: every row is now enabled.
-     - `xform.rx` / `xform.ry` tilt the flat shape (it goes edge-on near 90°).
-     - `xform.tz` / `xform.sz` do nothing visible or audible while the camera is
-       `ortho` (the default).
-     - `cam.mode` → `persp`, then `cam.yaw` / `cam.pitch` orbit the projection.
-     - `warp.kind` + `warp.amount` deform the shape — try `bend`, `twist`, `taper`
-       and `spherize` with amount ≠ 0 (`amount = 0` is the identity).
-4. **Rack `Reset`** (`#rackReset`): change a handful of rows (e.g. `xform.tx`,
-   `motion.preset` = `spin_z`, `warp.amount`), press `Reset` → every row returns to
-   its registry default and the picture re-renders. `render.raster` / `render.preview_fps`
-   are registry params too, so the `⚙` PLAYBACK values (`#settingsPreviewRes`,
-   `#settingsPreviewFps`) and the Rack `▸ Advanced` `#lookTabs` / `#selProfile` follow the
-   reset; the audio device and `settings.json` are untouched.
-5. **Settings** (`⚙`, `#btnSettings` → `#settingsDialog`):
-   - `Output device` (`#settingsAudioDevice`) lists the host devices returned by
-     `live_devices()` plus `System default` (always present); `Refresh` re-lists the
-     devices. Pick a non-default device where one exists.
-   - `Save` writes `settings.json` (app config dir) and survives an app restart
-     (quit the app, relaunch, reopen `⚙`: the device is still selected).
-   - `Preview raster` (`#settingsPreviewRes`) is the registry `render.raster` list —
-     256 / 384 / 448 / 512 / 640 / 768 — and `Preview fps` (`#settingsPreviewFps`) is a
-     range 1–60; these dialog controls are the only ones for `render.raster` /
-     `render.preview_fps`. Saving applies them through `set_param` and the visible surface
-     re-renders at the new raster/rate.
-   - `Reset to defaults` restores `{System default, 512, 10}` and saves them.
-   - An old `settings.json` with `previewRes: 1024` loads as 768 (the nearest allowed
-     raster).
-   - The workbench live-strip device select (`#wbDevice`, Show `▸ Advanced`) defaults
-     to the saved device on open/refresh.
-6. **Settings — SCREEN.** Open `⚙` Settings → **SCREEN**: `look.exposure`, `look.bloom`,
-   `look.halo`, `look.persistence`: the trace's glow changes; nothing in the audio changes
-   (these are screen-class). `exposure`/`bloom`/`halo` change the paused frame 0;
-   `persistence` does not at frame 0 (multiplying one frame's energy is the same for every
-   value) — compare from frame 1 on (e.g. frame 5: 0.04 / 0.10 / 0.25 give three distinct
-   previews). The Rack rail itself no longer shows a SCREEN block — it is
-   Source / Shape / Motion / Scan plus `▸ Advanced`; the look type (Scope │ Oracle), the
-   profile select and `Reset Look defaults` are in the same SCREEN section.
-7. **Source.** Type in the text box → preview follows. The `Height` row (`#heightRow`,
-   `#pHeight`) is hidden while the Rack graph has a `fit` node (it normalises `source.height`
-   away); load a custom graph without Fit and it shows, clamping 0.01–64 (the `source.height`
-   registry spec). Switch the source tab to File, pick a file → the filename shows and the
-   geometry changes.
-8. **Show surface.** Flip the `Rack │ Show` switch (or press `2`) to Show: 5-column cue table
-   `# / Scene / Start / Len / Transition` (click a row to seek; the `Len` cell is an editable
-   number input — `<= 0` reverts; there is no `+ cue`, reorder or delete button), preview and
-   beat readout line, `SCENE` panel (only the Look rows exist, as preview-only overrides; the
-   signal rows and `▸ Edit scene` were removed), `▸ Triggers` / `▸ Advanced`, transport with
-   `Go live` / `Stop` (`G` toggles them too) and the one-line live status. In `▸ Triggers`,
-   rows the table cannot edit (a `scene`/`param` action, an `osc`/`audio` source, `cc`
-   thresholds, `quantise`, other extra keys) show as read-only `read-only · kept as-is on
-   save` rows and must survive Save verbatim. Change a cue length / bpm / a trigger → the
-   top-bar context label ends in ` •`; leaving Show, opening another `.owb` or loading graph
-   JSON asks before discarding; Go live saves first. Scrub across a cue boundary → the
-   selected cue follows. Switch back to the Rack with `1` (confirm if dirty).
-9. **Live control.** `dry` checked, OSC port 9123, quantise select in Show `▸ Advanced`;
-   `Go live` → the beat advances at the project tempo and the cue follows the beat;
-   `Stop` ends cleanly. Send one OSC verb to the port (`/owb/session/next`) and watch the
-   message counter.
-10. **Save / Export.** Save routes by surface: on Show (or a Show Stage) it writes the `.owb`
-    (bpm, loop, cue lengths, trigger map) — the cue lengths and `Start`/`Transition` cells
-    refresh from the reply; on Rack it writes the graph JSON and refuses an `.owb` path.
-    `Export PNG` (`#btnExport`, `E`) exports what the surface shows: the shown project frame
-    on Show/Show-Stage, the Rack frame on Rack/Rack-Stage.
-11. **Render…** (`#btnRender`, `R`): on Rack with `Audio only (WAV)` and destination
-    `<dir>/clip` → progress walks `Audio · n / total frames`, the summary reads
-    `N frames · clip s · 60 fps · 1024² · ideal-dc`, and `<dir>/clip.wav` plays the loop
-    (24-bit stereo at 60 fps × samples per frame). With `Audio + video` (ffmpeg on PATH) the
-    same run writes `<dir>/clip.mp4`; without ffmpeg the AV option is disabled and the note
-    says so. On Show with a saved `.owb` the SOURCE defaults to `Show timeline (.owb)` and
-    the music bed block appears; `Cancel` mid-video stops within a frame and leaves no
-    partial file (`Cancelled — no files written`). `Render` refuses to start a second job
-    while one runs, and Esc/Close are inert while running.
-12. **Console.** No uncaught JS error, no failed Tauri command in the WebView console
-    during 1–11. Record any that appear, with the step number.
+## 5. Per-surface checks
 
-Human checks:
+### 5.1 Rack (the instrument plate)
 
-- The trace really rotates / scales / shifts for the controls in step 3 (by eye), animates
-  on play with a motion preset, and tilts / orbits / warps under the 3D transform rows.
-- The Offset X / Offset Y controls move the shape without changing its width or height.
-- An imported PNG/SVG file (step 3, file source) appears upright, not vertically mirrored.
-- The Look controls in step 6 change the display only.
-- The live strip in step 9 moves the preview smoothly and the beat readout matches what
-  you see.
-- Stage from Rack (`F`) shows the Rack's frame (not a black screen) and the HUD names the
-  source and frame; from Show it shows the project frame and cue HUD.
-- Window title-bar icon visible on Windows (`docs/images/owb-gui-windows.png`).
+1. **Boot / layout.** Nameplate `OWB 2400 · XY SCOPE · P31`, LCD `FRAME 000 / 119 · 512² ·
+   IDEAL-DC`, panels A SOURCE, B SHAPE, C MOTION, D SCAN, E SCREEN · LOOK, F OUTPUT, G MIXER
+   around the CRT, transport row and flow strip. Status strip reads `READY · LOOP ON · 120 FR`
+   (or `READY · NO SOURCE` with an empty text) and shows the source + `120.0 BPM · 4/4 · 1600
+   SMP/FRAME @ 96 KHZ`. No page scrollbars at 1440×880; every text ≥ 9 px.
+2. **Source.** Click the glyph slot (`TEXT`) → the LCD opens an editor; type `ABCD`, Enter →
+   the preview follows and the glyph readout updates. Switch the `TEXT │ FILE` rocker to FILE,
+   pick an SVG/PNG with an obvious orientation: it renders **upright** (the source passes
+   through `reflect`), the kind badge and path show, and the glyph slot hides. Drop a file on
+   the panel A drop target — same result.
+3. **Shape / 3D.** Drag `FIT MARGIN`, `ROTATE`, `SCALE X/Y`, `OFFSET X/Y`; double-click a knob
+   to type an exact value in the LCD; arrow keys and PageUp/PageDown/Home/End work too. Offset
+   X/Y translate only — width and height unchanged. Open `▸ 3D TRANSFORM`: `xform.rx/ry` tilt,
+   `cam.mode → persp` + yaw/pitch orbit, `warp.kind` + `warp.amount` deform (`amount = 0` is the
+   identity); `xform.tz/sz` stay inert under ortho (expected).
+4. **Motion / Scan.** `motion.preset` → `sway` then `spin_z`, press `Space`: the trace animates
+   and the loop is `motion.loop` frames; `off` is static and disables amp/period/phase.
+   `scan.samples` changes trace resolution; `order` and `budget` change the scan allocation.
+5. **Edit classes / fast seek.** Drag a signal knob (e.g. `ROTATE`): it prints immediately and
+   the `MOD · SEEK` chip appears while the fast-seek frame is on screen; release/wait → the
+   exact frame replaces it and the chip clears. Edit a Look knob (`EXPOSURE`): no fast-seek,
+   one exact frame after the short coalescing window.
+6. **G MIXER.** `SOURCE B` rocker `OFF │ FILE`; pick a stereo WAV bed; `A`/`B` gain knobs and
+   `XFADE` change the readout (`A 1.000 · B 0.000`); `LAW` cycles `Linear · Equal pwr · Smooth`
+   (the full names show in the LCD while editing). The `STREAM` source row is not offered yet —
+   that is known, not a bug. `M`/`MUTE` toggles the monitor mute (badge `MUTED` in the strip).
+7. **Audible Play.** With a real output device and `SOURCE B` off or a bed loaded, press
+   `Space`/Play: the preview plays and the audible play thread starts (`PLAYING · …` in the
+   strip, the audio line shows `audio: <device> · <fps> fps`). Listen for a clean tone; no
+   clicks/dropouts, `underruns` stays 0 in the play-thread status (`rack_play_status`).
+   `M` mutes/unmutes with **no click** (5 ms ramp); `Space` stops; the line returns to
+   `audio: preview only · <fps> fps`.
+8. **Reset.** Change `ROTATE`, `motion.preset`, `warp.amount`; press the plate `RESET` key →
+   every registry control returns to its default and the frame re-renders. `LOOK DEFAULTS`
+   (panel E / Settings) resets only the four `look.*` ids. The audio device and `settings.json`
+   are untouched.
+9. **MIDI CC learn.** Right-click a signal knob (e.g. `ROTATE`) → the value slot shows `LEARN …`,
+   the LCD says `move a CC`, the strip says `<id> · move a CC`. Move a controller knob → the
+   binding completes (`MIDI learn: CC n → id`), the knob gets a `CC n` mark, the `D` drawer's
+   `CC BINDINGS` lists it. Move the controller again: the arc/value follows (the `MOD · SEEK`
+   chip while moving, clears ~300 ms after the last CC); while playing, the audio follows
+   through the 5 ms ramp. Right-click a bound knob → unbind. Try to bind **CC 20–23** → refused
+   with `MIDI refused · CC nn reserved for the mixer` (full message in the developer log);
+   screen-class ids are refused as not signal-class. A second right-click or `Esc` cancels a
+   learn. Save a `.osc` with a binding, reopen it → the binding and mark come back.
+10. **Export PNG.** `E` → pick a path → the current frame is written as PNG; `file` shows the
+    PNG signature and a sensible size. On SEQ/Stage it exports the shown project frame.
+11. **Render.** `R` opens the Render sheet (see §5.4).
+12. **Settings.** `S` opens Settings (see §5.4).
 
-### UI pass
+### 5.2 Sequencer (SEQ)
 
-Run inside the same real WebView (layout, key routing and the drawer scroll are not covered
-by synthetic DOM calls). Record pass/fail per line in §7.
+1. **Open / header.** `OPEN` picks `tests/data/showcase/showcase.owb` → the rocker shows `SEQ`,
+   the header LCD reads `BEAT 0.00 / 68.0 · CUE 01 / 09 · BOOT-TITLE · 120.0 BPM`, the status
+   strip `READY · 9 CUES · 68.0 BEATS · LOOP ON`. The preview shows the lit frame.
+2. **Sequence deck.** Nine modules on the proportional rail (starting 01 BOOT-TITLE `cut`
+   16.0 b, 02 MORPH-MERGE `morph` 4.8 b, 03 SWEEP-OUT `blend` 2.0 b), ruler, scrubber,
+   carriage and `CLOCK INTERNAL · QUANTISE BEAT · OSC OFF` foot. Click a module → selects +
+   seeks; `Digit3`–`Digit9` jump to cues (Digit1/2 switch surfaces); `Space` plays/pauses,
+   `←`/`→` step the beat ±1, `Home` beat 0, `L` loop, `BPM` knob 20–300.
+3. **Cue field.** Edit `KIND` (cut/blend/morph), `EASE`, `BEATS`, `LEN` (double-click/click to
+   type; 0.25–1024, 0.25 step); `+ CUE`, `×`, ◀ ▶ move; each edit saves through `project_save`
+   (one batch per frame) — a refusal shows `ERROR · <message>` and snaps the value back. Dirty
+   shows `•` in the status strip and leaving asks before discarding.
+4. **Scene panels.** Signal knobs `FIT`, `WARP`, `MOTION`, `PERIOD` edit the selected cue's
+   scene override; Look knobs `EXPOSURE`, `BLOOM`, `HALATION`, `PERSISTENCE` are preview-only
+   (the panel says `PREVIEW ONLY · NEVER IN THE AUDIO`). The frame changes; the audio does not
+   change for Look.
+5. **Triggers.** `EDIT` opens the trigger sheet: `On / Value / Action / Target` rows, `+ row`,
+   `SAVE TRIGGERS`, close. A row the table cannot edit stays as a disabled `read-only · kept
+   as-is on save` row with its raw JSON in the title; save it untouched and confirm the file
+   is byte-identical for that row. The jack bay shows up to six summary rows (`+N more rows`).
+6. **Go live / live config.** `DRY`, `CLOCK internal|midi`, MIDI port + refresh, `OSC` port,
+   `QUANTISE now|beat|bar`, `DEVICE`, live readout. `G` / **GO LIVE** starts the live run
+   (status `● LIVE …`, `RUNNING`), `STOP` ends it. `Space` plays the SEQ preview. With an OSC
+   port open, send `/owb/session/next` and watch the message counter.
+7. **Save.** `SAVE` writes the `.owb` (bpm, loop, cue lengths, triggers) and the status flashes
+   `saved <path> — bpm …, N cues, M trigger rows`. Refuses a `.owb` save over a graph JSON path.
+8. **Stage.** `STAGE` or `F` enters Stage; `Esc` returns to SEQ with state intact.
 
-1. **Three surfaces at both viewports.** With the window at 1440×880 and 1120×720, visit
-   Rack (`Rack │ Show` switch on Rack: scope + one 44 px transport, Source / Shape /
-   Scan rail with `▸ 3D transform` and `▸ Advanced` closed, no SCREEN block, one
-   `#scopeStatus` line under the bezel),
-   Show (open `tests/data/showcase/showcase.owb`: cue list, preview + beat readout line,
-   `SCENE` panel — the 3-column grid still holds at 1120×720) and Stage (`F` from either
-   surface: full-bleed canvas + HUD — from Rack it shows the Rack frame, from Show the project
-   frame; an empty Rack / no open `.owb` shows a hint badge; `Esc` returns to the surface it
-   came from). The top bar
-   stays on one row and the status bar shows message, context value and version.
-2. **`?` overlay.** `?` opens it: `Key │ Rack │ Show │ Stage` table, footer
-   `owb-core · deterministic`; `Esc`, the `×` button and a backdrop click close it; while it
-   is open `Space`, arrows and `D` do nothing.
-3. **`D` drawer (closed ⇒ clean).** Closed: nothing developer-only on screen (no timings,
-   profile card, debug canvas, graph JSON or Show facts). `D` opens the 392 px
-   right drawer with the 11 collapsible sections (`Debug trace` and `Show` open, the rest
-   closed); reopening `Debug trace` re-measures and redraws the canvas, reopening `Graph
-   JSON` refreshes the textarea, reopening `Session log` redraws the log; `Esc` and `×` close it.
-4. **Stage keys + HUD fade.** On the showcase in Stage (playing or live): `Space` toggles
-   play/pause, `←` / `→` step cues, `1`–`9` jump to a cue, `G` starts/stops live, `F`
-   toggles browser fullscreen, `H` toggles the HUD; any other key or pointer move brings
-   the HUD back and it fades after ~5 s without input. `Esc` closes an open shell layer
-   first, then exits Stage. From Rack, Stage mirrors the Rack transport (`Space`, `←`/`→`
-   step the frame, `Home` frame 0) and the HUD shows the source + frame; `G` toggles Go
-   live / Stop in Show too.
-5. **`Rack │ Show` switch.** The active half follows the surface and the `1` / `2` keys do the
-   same; the top-bar context label shows the source name in Rack and the open `.owb` name in
-   Show (with ` •` while there are unsaved Show edits); returning from Stage
-   restores the surface it was entered from with its state intact.
-6. **Screenshots.** Capture this six-file set and place it under `docs/images/` with exactly
-   these names (the README and `docs/gui.md` links line up with them):
+### 5.3 Stage
 
-   | File | Surface / state | Viewport |
-   |---|---|---|
-   | `docs/images/owb-gui.png` | Rack, default project (`OWB` text, `ideal-dc`, paused frame; Source / Shape / Motion / Scan rail — no SCREEN block) — refreshes the existing file | 1440×880 |
-   | `docs/images/owb-gui-rack-1120.png` | Rack at the smaller breakpoint | 1120×720 |
-   | `docs/images/owb-gui-show.png` | Show, `tests/data/showcase/showcase.owb` open (cue list, preview, SCENE panel, transport) | 1440×880 |
-   | `docs/images/owb-gui-stage.png` | Stage full-bleed with the HUD visible (play or live on showcase) | 1440×880 |
-   | `docs/images/owb-gui-drawer.png` | Rack with the `D` developer drawer open (Debug trace + Show sections open) | 1440×880 |
-   | `docs/images/owb-gui-show-1120.png` | Show at the smaller breakpoint (optional; covers the 3-column rule) | 1120×720 |
+1. Enter from Rack and from SEQ (`STAGE` key / `F`). Full-window dark ground with the centred
+   590×602 bezel, 512×512 phosphor glass and the bottom-left HUD chip row (`● LIVE · boot-title
+   → morph-merge · BEAT 0.00 · BAR 1.1 / 17 · Q beat · 60 FPS`) and bottom-right key hints
+   (`H HUD · F FULLSCREEN · ESC BACK`).
+2. `H` toggles the HUD; 5 s without input fades it; any other key or pointer move brings it
+   back. `F` toggles fullscreen (the Tauri `set_fullscreen` command; fall back to browser
+   fullscreen if the command is refused); `Esc` exits to the surface it came from. From Rack,
+   `Space`/`←`/`→`/`Home`/`M` mirror the Rack transport; from SEQ, `Space`, cue steps, `G`,
+   `Digit1`–`9`. With the mix muted, the HUD shows `MUTED`.
+3. Error path: a failed render keeps the last frame on the glass and shows the red error
+   badge; the HUD still reads live state.
 
-## 5. Live hardware (needs the human, per platform)
+### 5.4 Sheets and drawer
 
-- **Audio out.** `owb project play tests/data/showcase/showcase.owb --clock internal
-  --seconds 5` (pick the device from `--list-devices`): audible XY stereo, no clicks.
-  On Windows this is WASAPI (`docs/windows.md` §4); on Linux ALSA/PulseAudio.
-- **MIDI.** With a controller or a virtual cable (loopMIDI on Windows):
-  `owb project play --clock midi --list-ports` first, then
-  `owb project play tests/data/showcase/showcase.owb --clock midi --midi-port <name>` and
-  press play on the controller — the project follows the controller's clock. Without a
-  port the expected result is the clean error `cannot follow the MIDI clock: no MIDI
-  input ports …` (exit 1).
-- **Playback in the app** through the same device, if the live strip offers it.
+1. **Render (`R`).** Same eight sections and 36 ids as before, styled on the plate:
+   `SOURCE` (`SEQ timeline (.owb)` / `Rack loop`; SEQ disabled + note when no saved project);
+   `OUTPUT` (`Audio + video (WAV + MP4)` / `Audio only (WAV)`; AV disabled + note when
+   `ffmpeg` is missing on `PATH`); `RASTER` 512² / 1024² / 2048² / 4096²; `FRAME RATE` 30 / 60
+   / 120 fps; Rack `LOOP` repeats 1–8 with readout + motion-off note; read-only `MIXER` line
+   (`B: off`, the live mixer summary, or `mix: per oscillation (document)`); `DESTINATION`
+   (`Choose…` + derived `.wav`/`.mp4` list); `PROGRESS` bar/stage/elapsed/ETA/state tag/result/
+   outputs; `RENDER` / `CANCEL` / `CLOSE` (close disabled while running; Esc/backdrop inert
+   while running).
+   - **Hardware:** run `Audio + video` on the Rack loop at 1024² / 60 fps → `<base>.wav` and
+     `<base>.mp4` appear, `ffprobe` reads the expected duration/size and the WAV is 24-bit
+     stereo at `fps × samples/frame`; repeat at 2048² and 4096² (120 fps for one of them) and
+     for `SEQ timeline` on `showcase.owb`; run `Audio only` and confirm only `.wav` is written;
+     hide `ffmpeg` (rename it / use a PATH without it) → the AV tab disables and the note says
+     so; `CANCEL` mid-video leaves no partial file and shows `Cancelled — no files written`.
+2. **Settings (`S`).** `AUDIO`: output device list + Refresh + note (`live_devices`); `MIDI IN`:
+   enable checkbox, input device, Refresh + note (`midi_ports`), persisted in `settings.json`;
+   `PLAYBACK`: preview raster 256/384/448/512/640/768, preview fps 1–60; `SCREEN`: look rows
+   (`look.exposure/bloom/halo/persistence`), blanking, Look type Scope/Oracle, profile select,
+   `RESET LOOK DEFAULTS`; `VERSION`; `SAVE` / `RESET TO DEFAULTS` / status. Save persists
+   across restart; Reset returns `{System default, 512, 10}`; an old `previewRes: 1024` loads
+   as 768 (nearest allowed raster). Enable MIDI IN with a real controller → `midi_ports` opens
+   the port; after saving, move a bound knob's CC and confirm the arc/value follows in the
+   preview and the audio thread. The SEQ `DEVICE` select defaults to the saved output device.
+3. **`?` key map.** `?` opens `Key │ Rack │ SEQ │ Stage`; `Esc`, the `×` button and a backdrop
+   click close it; while open, transport/global keys are swallowed.
+4. **`D` drawer.** Closed ⇒ nothing developer-only visible. `D` / the plate `DEV` key opens
+   the 420 px right drawer with 12 collapsible sections: Timings, Budget, Client, Metrics,
+   Pipeline, Profile, Session log, Reading guide, Debug trace (scope/split/debug canvas +
+   tooltip + legend), Graph JSON (copy/apply/rebuild + facts), Show cue facts + trigger fire,
+   and `CC BINDINGS`. Reopen `Debug trace` → canvas re-measures/draws; `Graph JSON` →
+   textarea refreshes; `Session log` → log redraws. `×` / `D` / `Esc` closes it.
+5. **Error banner.** A bad `.owb` load, a refused `project_save` or a failed render shows the
+   shared banner over SEQ/Stage and the red panel chip + `ERROR · …` strip text on Rack — never
+   a modal on Rack. `#errorClose` dismisses it.
 
-## 6. What is NOT expected to work yet — do not file these
+### 5.5 Keyboard map (expected)
 
-- Show cue editing is limited: cue lengths are editable (the `Len` cell) and saved with the
-  project, but there is no control in the UI for `+ cue`, `◀ ▶` reorder or `×` delete
-  (`project_save` has no cue add/reorder/delete command). The `SCENE` form shows only the
-  Look rows (preview-only overrides); Show scene signal overrides and `▸ Edit scene`
-  (target/mode/sweep/ease) have no engine command yet and were removed rather than shown
-  disabled. Trigger rows the table cannot edit are read-only pass-through rows (kept as-is on
-  save) — that is not a bug.
-- The Rack has no Morph group: morph is a Show cue transition, not an instrument operator,
-  and the Rack graph has no morph node (`rack_graph` ignores `morph.*` ids).
-- The embedded in-plugin editor windows are deferred (decisions D7/D9): the plugins ship
-  the host-free editor preview core plus `owb scope` as the standalone preview window.
-- Export: `Export PNG` writes the shown preview frame; the **Render…** dialog writes the
-  full-definition WAV (and with ffmpeg on PATH the MP4 of the same frames) for the saved
-  `.owb` or the Rack loop. Without `ffmpeg` on PATH the dialog offers audio only.
-- `--clock midi` together with `--dry` is a usage error by design.
-- Windows with no MIDI interface reports no ports — expected.
-- `owb show --dry` without `--events` writes an empty control log (no triggers fired):
-  zero lines is the right answer, not a bug.
+| key | Rack | SEQ | Stage |
+|---|---|---|---|
+| `1` / `2` | switch surface Rack / SEQ | switch surface Rack / SEQ | SEQ Stage: jump to cue 1 / 2 |
+| `3`–`9` | — | jump to cue 3–9 | jump to cue 3–9 |
+| `Space` | play/pause (preview + audible) | play/pause SEQ preview | Rack Stage: Rack transport; SEQ Stage: SEQ preview |
+| `←` / `→` | step frame | step beat ±1 | Rack Stage: step frame; SEQ Stage: previous/next cue |
+| `Home` | frame 0 | beat 0 | Rack Stage: frame 0; SEQ Stage: beat 0 |
+| `E` | Export PNG | Export PNG | — |
+| `R` | Render sheet | Render sheet | — |
+| `S` | Settings | Settings | — |
+| `D` | drawer | drawer | drawer |
+| `L` | loop | loop | — |
+| `M` | mute | — | Rack Stage mute |
+| `G` | — | Go live / Stop | SEQ Stage Go live / Stop |
+| `F` | enter Stage | enter Stage | fullscreen toggle |
+| `H` | — | — | HUD toggle |
+| `?` | key map | key map | key map |
+| `Esc` | close sheet / open layer | close sheet / open layer | exit Stage (after closing a layer) |
 
-## 7. Run sheet (fill in, one per machine)
+On every surface a focused button/keycap must not swallow `Space`; `Esc` blurs a text field.
+
+## 6. Windows scaling and fullscreen hardware checks
+
+- **WebView2 at 125 %.** Set Windows display scaling to 125 % (or use `WEBVIEW2_ADDITIONAL_
+  BROWSER_ARGUMENTS="--force-device-scale-factor=1.25"`), open the app at the maximum window
+  size: the nameplate keys stay on one row, no surface scrolls sideways, the 30 px status strip
+  stays visible, the Render/Settings sheets fit without an internal scrollbar, and the drawer
+  scrolls only vertically. Repeat at 100 %.
+- **Fullscreen.** `F` in Stage on Windows and Linux: the window fills the monitor (no window
+  title bar), the tube re-centres and the HUD/hints stay inside the screen; `Esc` restores the
+  previous surface at windowed size. If `set_fullscreen` is refused on the platform, the
+  browser `requestFullscreen()` fallback does the same.
+- **125 % font minimum.** Every visible plate string stays readable (≥ 9 px CSS at 100 %,
+  effectively larger at 125 %); no clipped values on the nameplate LCD or status strip.
+
+## 7. Screenshots to capture
+
+Replace the current harness captures (1440×880, mock bridge) with real-window captures at
+**1440×880, device scale 1**, same names so the README and `docs/gui.md` links line up. Keep the
+caption in the docs noting they are real app captures once replaced.
+
+| file | surface / state | viewport |
+|---|---|---|
+| `docs/images/owb-gui.png` | Rack booted, text source `OWB`, `ideal-dc`, paused frame — also the README hero | 1440×880 |
+| `docs/images/owb-gui-rack.png` | Rack, same default state | 1440×880 |
+| `docs/images/owb-gui-sequencer.png` | SEQ, `tests/data/showcase/showcase.owb` open (cue field, scene panels, triggers, live config, three deck modules) | 1440×880 |
+| `docs/images/owb-gui-stage.png` | Stage from SEQ with the HUD visible | 1440×880 |
+| `docs/images/owb-gui-render.png` | Render sheet open over Rack (source Rack loop, AV output, destination/progress visible) | 1440×880 |
+| `docs/images/owb-gui-settings.png` | Settings sheet open (AUDIO, MIDI IN, PLAYBACK, SCREEN, VERSION) | 1440×880 |
+| `docs/images/owb-gui-drawer.png` | Rack with `D` drawer open (Debug trace canvas visible) | 1440×880 |
+
+Every image under `docs/images/` must be referenced by a doc: the set above plus
+`owb-icon.png`, `owb-scope.png`, `owb-rotate.gif` (README) — do not add unreferenced files.
+
+## 8. Live hardware checklist (needs the human, per platform)
+
+| # | check | pass criteria | Windows | Linux |
+|---|---|---|---|---|
+| HW1 | Rack audible play (`Space`), default output | audible stereo trace; `PLAYING · …`; `underruns` 0 in `rack_play_status`; preview follows the play thread | | |
+| HW2 | Rack mute `M` while playing | instant mute, **no click**; unmute no click; `MUTED` badge; frame counter keeps rising | | |
+| HW3 | Rack mixer with a WAV bed (`SOURCE B` + gains/law/xfade) | audible balance changes; no click on gain/xfade/law moves; `A … · B …` readout follows; `MIXER` line in Render matches | | |
+| HW4 | Real MIDI controller → CC learn | right-click knob, move CC → `CC n → id`; knob arc/value follows; `MOD · SEEK` clears ~300 ms after the last CC; audio follows with no zipper; CC 20–23 refused | | |
+| HW5 | Settings → MIDI IN | enable + pick the controller port, Save → survives restart; move a bound CC → knob follows; Disable closes it | | |
+| HW6 | Render sheet `Audio + video` (Rack loop, 1024² / 60 fps) | `<base>.wav` + `<base>.mp4` written and playable (`ffprobe`: 24-bit stereo at `fps × samples`, expected duration); result summary matches | | |
+| HW7 | Render sheet `Audio + video` at 2048² and 4096², 30 / 60 / 120 fps | files valid; progress/ETA advance; no memory blow-up; CPU/GPU not wedged | | |
+| HW8 | Render sheet `SEQ timeline` on `showcase.owb` | `kind:project` job writes both files; `MIXER` line reads `mix: per oscillation (document)` | | |
+| HW9 | Render sheet `Audio only` and ffmpeg missing | audio-only writes `.wav` only; with `ffmpeg` off `PATH` the AV tab disables + note; `CANCEL` leaves no partial file | | |
+| HW10 | Stage `F` fullscreen + `Esc` + `H` | native fullscreen fills the monitor; Esc returns to previous surface; HUD fades ~5 s and `H` toggles | | |
+| HW11 | WebView2 / WebKit at 125 % scaling | no clipping or sideways scroll; sheets fit; status strip visible | | |
+| HW12 | SEQ Go live (dry / internal / MIDI if port / OSC port) | status `● LIVE`, beat advances, cue follows, OSC verb counted, `STOP` clean; MIDI clock follows the controller when a port exists | | |
+| HW13 | SEQ trigger sheet save | edited rows save; read-only pass-through rows stay byte-identical; file reload shows them | | |
+| HW14 | Export PNG (`E`) on Rack and SEQ | file written, correct surface frame, PNG signature; reopens in an image viewer | | |
+| HW15 | Console | no uncaught JS error, no failed Tauri command during HW1–HW14 | | |
+
+## 9. What is NOT expected to work yet — do not file these
+
+- **Stream capture is not built** (`STREAM` source): the mixer offers `OFF │ FILE` only; an
+  `.osc` whose `mix.source` is `"stream"` is refused for offline renders and runs channel B
+  silent in project playback (`docs/mix.md`).
+- **MIDI CC is signal-class only**: screen and verb ids are refused; **CC 20–23** are reserved
+  for the mixer. A loaded `.osc`/custom graph follows a CC on the audible play thread and the
+  knob echo, but the preview frame does not rebuild the custom graph.
+- **One oscillation in Rack**: there is no `morph` node in the Rack graph; morph is a SEQ cue
+  transition. Importing an `.osc` into an open project and opening an embedded oscillation
+  from a SEQ cue module in the Rack editor are not wired.
+- **Paused look edit latency**: the 20 ms UI budget is missed in the headless measurement
+  (47.5 ms: 30 ms look coalescing + exact frame); signal-class fast-seek stays inside 40 ms.
+- **Render hardware** needs `ffmpeg` on `PATH` for the MP4; without it the sheet offers audio
+  only. The mock harness proves the flow; the real encoder is HW6–HW9.
+- **Stage** is the window surface only: NDI/Spout and recording are later work; there are no
+  in-plugin editor windows (the plugins ship the host-free preview core + `owb scope`).
+- `--clock midi` together with `--dry` is a usage error by design; a machine with no MIDI
+  interface reports no ports (expected).
+- `owb show --dry` without `--events` writes an empty control log (zero lines is correct).
+
+## 10. Run sheet (fill in, one per machine)
 
 ```
 machine:            <hostname>
@@ -322,43 +358,49 @@ commit:             <git log -1 --oneline>
 
 | # | check | expected | observed | pass |
 |---|---|---|---|---|
-| 2.1 | `cargo test --workspace` | 1343 passed, 0 failed | | |
+| 2.1 | `cargo test --workspace` | 1,481 passed, 0 failed | | |
 | 2.2 | `owb selftest` | ALL PASS (9/9) | | |
-| 2.3 | `node --check app/web/app.js` | exit 0 | | |
-| 2.4 | `app/src-tauri` `cargo test --no-fail-fast` | all pass, 76 tests | | |
-| 2.5 | `cargo build --release` (app) | `owb-gui` built | | |
+| 2.3 | `node --check app/web/*.js` | exit 0 | | |
+| 2.4 | `perf/gui_profile.py --self-test` | `self-test: ok`, exit 0 | | |
+| 2.5 | `app/src-tauri` `cargo test --no-fail-fast` | all pass (quote count) | | |
+| 2.6 | `cargo build --release` (app) | `owb-gui` built | | |
 | 3.1 | `owb show … --dry` | summary line; 3 files; 2 runs identical | | |
 | 3.2 | `owb project render … --beat 8` | WAV+PNG; 2 runs identical | | |
 | 3.3 | `play --list-devices` | default device named | | |
-| 3.4 | `project play --list-ports` | port or clean "no ports" | | |
-| 4.1 | window opens, trace lit, status leaves BOOTING | ✔ | | |
-| 4.2 | open showcase → 9 cues | ✔ | | |
-| 4.3 | `xform.rz` slider rotates the trace, clamps | ✔ | | |
-| 4.4 | `motion.preset` pick `sway`/`spin_z` + play animates (loop = `motion.loop`); `off` static; `motion.amp` scales | ✔ | | |
-| 4.5 | `▸ 3D transform`: `xform.rx`/`ry` tilt, `tz`/`sz` inert under ortho, `cam.mode = persp` + yaw/pitch orbit, `warp.kind` + `warp.amount` deform | ✔ | | |
-| 4.6 | Offset X/Y (`xform.tx`/`ty`) translate only — width and height unchanged | ✔ | | |
-| 4.7 | `⚙ Settings`: device list + Refresh + `System default`, Save persists to `settings.json` across restart, raster 256/384/448/512/640/768 + fps 1–60 apply (the only controls for `render.raster`/`render.preview_fps`), Reset → `{System default, 512, 10}`, old `previewRes: 1024` loads as 768, live-strip `#wbDevice` defaults to saved device | ✔ | | |
-| 4.8 | Rack `Reset` (`#rackReset`) restores every registry row to its default (incl. `render.raster`/`render.preview_fps`, so the `⚙` PLAYBACK values follow), re-renders, leaves the audio device / `settings.json` untouched | ✔ | | |
-| 4.9 | Look rows change display only | ✔ | | |
-| 4.10 | text source edits update preview | ✔ | | |
-| 4.11 | Show surface: 5-column cue table, cue `Len` editing, scrub, play/pause, Look-only SCENE panel, pass-through trigger rows kept verbatim on Save, ` •` dirty marker + discard confirm, Go live saves first | ✔ | | |
-| 4.12 | live control: Go live/Stop, beat advances, OSC verb counts | ✔ | | |
-| 4.13 | Save routes by surface (`.owb` on Show, graph JSON on Rack) / `Export PNG` exports the shown frame (project frame on Show/Stage, Rack frame on Rack) | ✔ | | |
-| 4.14 | no JS/Tauri errors in console | ✔ | | |
-| 4.15 | UI pass: Rack / Show / Stage at 1440×880 and 1120×720 | layout holds, no clipping | | |
-| 4.16 | UI pass: `?` overlay opens/closes, surface keys swallowed | ✔ | | |
-| 4.17 | UI pass: `D` drawer closed ⇒ no developer panel visible; 11 sections on open | ✔ | | |
-| 4.18 | UI pass: Stage keys (`Esc F G H Space ←/→ 1..9 D ?`; Rack Stage mirrors Rack transport; `G` in Show too) + HUD fade | ✔ | | |
-| 4.19 | UI pass: `Rack │ Show` switch + `1`/`2` keys + context label (` •` when dirty) | ✔ | | |
-| 4.20 | UI pass: six screenshots under `docs/images/` (names per §4) | files present | | |
-| 4.21 | file source (PNG/SVG with obvious orientation) renders upright, not vertically mirrored | ✔ | | |
-| 4.22 | Stage from Rack (`F`): shows the Rack frame, HUD source + frame, empty Rack / no `.owb` shows a hint; `Esc` returns to Rack | ✔ | | |
-| 4.23 | error banner visible over Rack, Show and Stage; a Show/live/trigger/param failure shows it | ✔ | | |
-| 4.24 | top-bar `Open`: picks `.json`/`.owbproj` as graph or routes a picked `.owb` to Show | ✔ | | |
-| 4.25 | Render… (`R`): source Show/Rack, audio-only vs audio+video (ffmpeg probe), raster + fps choices, Rack loop readout, music bed on Show, destination → `.wav`/`.mp4`, progress + ETA + Cancel, summary line, no partial files after Cancel | | | |
-| 4.26 | `⚙ Settings → SCREEN`: Look rows, blanking, Look type, profile, `Reset Look defaults`; the Rack rail has no SCREEN block | | | |
-| 5.1 | audible output (human) | sound, no clicks | | |
-| 5.2 | MIDI clock (human, if a device) | follows the controller | | |
+| 3.4 | `project play --list-ports` | port or clean `no ports` | | |
+| 5.1.1 | Rack boot / layout / status strip | nameplate + A–G, READY, no scroll | | |
+| 5.1.2 | Rack source: LCD text edit + file pick/drop upright | preview follows | | |
+| 5.1.3 | Rack shape/3D: drag, LCD, keys, 3D rows | trace follows, offset no stretch | | |
+| 5.1.4 | Rack motion/scan | preset animates, off static | | |
+| 5.1.5 | Rack fast-seek chip + exact replay | MOD · SEEK then clears | | |
+| 5.1.6 | Rack G MIXER + MUTE | readout/law/mute follow | | |
+| 5.1.7 | Rack audible play (`Space`) | HW1 | | |
+| 5.1.8 | Rack RESET / LOOK DEFAULTS | defaults restored | | |
+| 5.1.9 | Rack MIDI CC learn + echo + unbind + `.osc` round-trip | HW4 | | |
+| 5.1.10 | Export PNG (`E`) | HW14 | | |
+| 5.1.11 | Render sheet (`R`) | HW6–HW9 | | |
+| 5.1.12 | Settings (`S`) | HW5 / persistence | | |
+| 5.2.1 | SEQ open showcase → header + status | 9 cues, 68 beats | | |
+| 5.2.2 | SEQ deck + transport keys | modules, scrub, `Digit3`–`9` | | |
+| 5.2.3 | SEQ cue field edit + save + rollback | `project_save` batch | | |
+| 5.2.4 | SEQ scene signal / Look | preview follows, audio unchanged (Look) | | |
+| 5.2.5 | SEQ trigger sheet + pass-through rows | save verbatim | | |
+| 5.2.6 | SEQ GO LIVE / live config | HW12 | | |
+| 5.2.7 | SEQ SAVE `.owb` | status `saved …` | | |
+| 5.2.8 | SEQ STAGE / Esc return | state intact | | |
+| 5.3.1 | Stage layout from Rack and SEQ | tube + HUD + hints | | |
+| 5.3.2 | Stage `H` fade, `F`, `Esc`, MUTED | HW10 | | |
+| 5.3.3 | Stage error badge keeps last frame | badge + frame | | |
+| 5.4.1 | Render sheet fields + cancel + ffmpeg-missing | HW6–HW9 | | |
+| 5.4.2 | Settings fields + reset + old raster clamp | HW5 | | |
+| 5.4.3 | `?` key map open/close | columns Rack/SEQ/Stage | | |
+| 5.4.4 | `D` drawer: 12 sections, debug/graph/log refresh | all present, scrolls | | |
+| 5.4.5 | Error banner over SEQ/Stage + Rack chip | no modal on Rack | | |
+| 5.5 | Keyboard map (Space/arrows/Home/E/R/S/D/L/M/G/F/H/?/Esc/1–2/3–9) | every row | | |
+| 6.1 | Windows 125 % scaling | HW11 | | |
+| 6.2 | Fullscreen native + fallback | HW10 | | |
+| 7 | Screenshots captured / refreshed | files present, every image referenced | | |
+| 8 | Console clean | HW15 | | |
 
-File one issue per failure: what you ran, the verbatim output (or the DOM state / step
-number and console text), the commit, the OS and rustc version.
+File one issue per failure: what you ran, the verbatim output (or the DOM state / step number
+and console text), the commit, the OS and rustc version.

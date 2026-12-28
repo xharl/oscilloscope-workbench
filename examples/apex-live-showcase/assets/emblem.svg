@@ -1,5 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <circle cx="128" cy="128" r="108" fill="none" stroke="#ffffff" stroke-width="6"/>
-  <path d="M 128.00 16.00 L 152.00 86.43 L 224.99 72.00 L 176.00 128.00 L 224.99 184.00 L 152.00 169.57 L 128.00 240.00 L 104.00 169.57 L 31.01 184.00 L 80.00 128.00 L 31.01 72.00 L 104.00 86.43 Z" fill="none" stroke="#ffffff" stroke-width="6"/>
-  <path d="M 18 128 C 54 56, 94 200, 128 128 S 202 56, 238 128" fill="none" stroke="#ffffff" stroke-width="8"/>
-</svg>

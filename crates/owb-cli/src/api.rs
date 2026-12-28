@@ -438,7 +438,7 @@ mod tests {
 
     fn showcase() -> String {
         format!(
-            "{}/../../examples/apex-live-showcase/apex-live-showcase.owb",
+            "{}/../../tests/data/showcase/showcase.owb",
             env!("CARGO_MANIFEST_DIR")
         )
     }

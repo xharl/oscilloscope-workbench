@@ -161,7 +161,7 @@ First link is slower than the CLI — thin LTO with 4 codegen units over the who
 What the window does (Scope/Debug views, rack, profiles, tube controls, transport, Analyze
 panel, Open/Save JSON + Export PNG): [`../app/README.md`](../app/README.md) and
 [`docs/gui.md`](gui.md). Audio-device playback, MIDI/OSC input and the `Go live` transport are
-wired in the Show surface (§11); the CLI keeps its own `owb play` / `owb project play` paths.
+wired in the SEQ surface (§11); the CLI keeps its own `owb play` / `owb project play` paths.
 
 ## 7. What to expect for speed
 
@@ -258,7 +258,7 @@ rustc 1.101.0 (stable-msvc), `--release` (thin LTO, 1 CGU).
 | WASAPI playback | `owb play hello.wav --loops 1` | opens the speakers at 96000 Hz stereo F32: `3 frames x 1600 samples x 1 pass`, `played 9600/9600 samples in 8 callbacks`, 0.050 s, 0 stream errors |
 | WinMM ports | `owb project play --list-ports` | `no MIDI input ports reported by the host` (no MIDI interface on this laptop) |
 | WinMM MIDI clock | `owb project play showcase.owb --clock midi --frames 30` | exit 1, clean error: `cannot follow the MIDI clock: no MIDI input ports: no MIDI device is connected` |
-| GUI | `app\src-tauri\target\release\owb-gui.exe` | window opens, WebView2 renders the workbench (first frame drawn), title-bar icon visible — `docs/images/owb-gui-windows.png` |
+| GUI | `app\src-tauri\target\release\owb-gui.exe` | window opens, WebView2 renders the workbench (first frame drawn), title-bar icon visible (the original Windows capture was retired; current captures: `docs/images/owb-gui-rack.png`, `owb-gui-sequencer.png`) |
 | crt_profile | `target\release\examples\crt_profile.exe --res 1024 --reps 5` and `--res 512 --reps 5` | numbers measured on this host (see §7) |
 
 Notes:
@@ -274,8 +274,8 @@ Notes:
   callback 173 ms cold, 35–42 ms warm). Filed as issue #44; the fix landed
   and the suite is 846/846 green afterwards.
 - GUI icon: `WM_GETICON(SMALL)` returns a valid HICON and the title-bar icon from
-  `app/src-tauri/icons/icon.ico` (embedded by `tauri-build`) is visible in the screenshot
-  (`docs/images/owb-gui-windows.png`). No taskbar capture: this 1536×864 desktop session shows
+  `app/src-tauri/icons/icon.ico` (embedded by `tauri-build`) was visible in the earlier
+  Windows capture (retired with the old UI). No taskbar capture: this 1536×864 desktop session shows
   no taskbar at all (checked with Win+D), so the taskbar button could not be photographed.
 
 ## 11. Live playback verified on Windows (2026-12-26, issue #31)
@@ -313,7 +313,8 @@ strip was then driven with real DOM input events (`#wbDry`, `#wbOscPort`, `#wbQu
 | UI readout | `PLAYING · device · internal clock · 120.0 bpm · cue 1 boot-title · B1.83 · 56 frames · "Speakers (Realtek(R) Audio)" (wasapi:…)`; OSD `BOOT-TITLE` / `B1.83` (a second run: 56 frames, beat 1.83, cue 1) |
 | stop | `running: false`, 69 frames, `underruns: 0`, `error: null` |
 
-Screenshot of the device run: `docs/images/owb-gui-live-windows.png`.
+The original device-run screenshot was retired with the old UI; the current captures are under
+`docs/images/` (`owb-gui-rack.png`, `owb-gui-sequencer.png`, `owb-gui-stage.png`).
 
 **MIDI**: `live_ports` returns `[]` (no MIDI interface on this laptop). *Go live* with
 `CLOCK = MIDI` is refused cleanly:

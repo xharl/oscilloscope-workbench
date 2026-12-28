@@ -2,7 +2,7 @@
    OWB — plate.css · M1 · TEK 2400 material tokens and components
 
    Scoped component layer for the instrument-plate UI. Every selector is
-   prefixed `.pl-` so this file cannot leak into the legacy stylesheet.
+   prefixed `.pl-` so this file cannot leak into the other surface sheets.
    Wrap any surface root in `.pl-root` (tokens + base font live there).
 
    Material: light anodized aluminium plate, black silk-screen legends,
@@ -43,6 +43,61 @@
   font-weight: 700;
   font-style: normal;
   font-display: block;
+}
+
+/* --------------------------------------------------------------------------
+   Base — one static page, every surface root is `.pl-root`
+   -------------------------------------------------------------------------- */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: #1b1e1d;
+  color: #17191a;
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 13px;
+  line-height: 1.35;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(23, 25, 26, .28);
+  border-radius: 8px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
 
 /* --------------------------------------------------------------------------

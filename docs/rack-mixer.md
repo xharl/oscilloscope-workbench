@@ -29,7 +29,7 @@ arithmetic (`owb_dsp::mix::mix_into`), the bed is their bed
 | piece | state |
 |---|---|
 | Rack generator | `owb_project::rack::rack_graph(req)` → `source → reflect → fit → xform → warp → project → scan`, one `Frame` (interleaved X/Y f32, `frame_samples(req)` samples at `fs` = 96 kHz) per frame index |
-| Rack audio | only `owb_cli::api::render_rack` (the Render dialog's WAV / MP4); the GUI Rack transport (`#btnPlay`) is a **preview** frame player — the Rack has no audible run in the GUI (`live_start` is the Show's) |
+| Rack audio | the Rack's audible play thread (`rack_play_start`/`update`/`mute`/`stop`/`status`, driven by `G MIXER` and the `Space` transport) and `owb_cli::api::render_rack` (Render sheet WAV/MP4); `Space`/`#btnPlay` starts the preview and the play thread together |
 | mixer arithmetic | `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — `X[i] = x[i]·shape[0] + l[i]·music[0]`, `Y[i] = y[i]·shape[1] + r[i]·music[1]` |
 | stereo bed | `owb_audio::music::MusicBed::load(path, fs)` — stereo WAV (16/24 PCM, 32f), resampled once, slice `k·n .. k·n+n` for frame `k` |
 | capture (input) | **none** — `owb-audio` has an output sink only (`cpal_sink`, `output`); no input stream anywhere |
@@ -350,7 +350,7 @@ project — one struct, both files, no sidecar and no app setting.
     their registry ids where one exists. Picking a `.json` keeps today's graph-only load
     (mixer untouched).
 - **The Show honours the document's mixer** (decided): `owb project render`, `owb project
-  play`, the GUI Show preview and live run apply the cue's oscillation `mix` (source
+  play`, the GUI SEQ preview and live run apply the cue's oscillation `mix` (source
   `file`) through the same `mix_gains` rule before the tube — a saved mixer is not dead
   data. A `source = stream` block in a project is **Rack-only** (capture is a live-Rack
   device path): project/offline consumers render channel A only and say so once
@@ -381,7 +381,7 @@ force and only reports it:
   current source, gains, fader and law. The dialog keeps its `DESTINATION` / `RASTER` /
   `FRAME RATE` / `SOURCE` fields; a read-only `MIXER` line shows
   `B: bed.wav (file) · law smooth · A 0.0 dB · B −1.9 dB · xfade 0.25`.
-- **Show timeline job**: the document's per-oscillation `mix` blocks are applied by the
+- **SEQ timeline job**: the document's per-oscillation `mix` blocks are applied by the
   engine (above); the dialog's read-only line says `mix: per oscillation (document)`.
 - **Removed from the dialog**: the Show-only `MUSIC BED` block (`#renderShowBlock`:
   `#renderMusic`, `#renderMusicPick`, `#renderMusicClear`, and the `mixShape`/`mixMusic`
@@ -489,7 +489,7 @@ CaptureStatus { device, rate, channels, bufferedMs, underruns, overruns }`, `clo
 | `crates/owb-project/src/{osc.rs, rack.rs, engine.rs, project.rs}` | `OscMix`/`MixSource`/`MixLaw`, `Oscillation.mix`, validation, `RackMix`, `RackRequest.mix`, `mix_gains`, `frame_at` applies a file mix, `prepare_project` bed check |
 | `crates/owb-cli/src/api.rs` | `render_rack` mixes per frame (bed file; refuses stream) |
 | `app/src-tauri/src/{rack_play.rs (**new**), lib.rs}` | `rack_play_*`, `audio_inputs`, `osc_open`/`osc_save`, `RenderRequest` mix fields, `pick_file_filter` music arm |
-| `app/web/{index.html, app.js, styles.css}` | MIXER group (source/file/stream/3 rows + law), `#btnMute` + `M`, audible Play, `#audioState`, `state.mix` (incl. `muted`), `.osc` open/save on the Rack (default `osc`), preview mix fields, Render dialog: remove `#renderShowBlock` + music fields, add the read-only `MIXER` line, `syncMixRows()` |
+| `app/web/{index.html, app.js, plate.css, rack.css, dialogs.css}` | Rack `G MIXER` panel (source rocker `TEXT │ FILE`, file row, `mix.gain_a/b/xfade/law` rings, `#rackMuteKeyBtn` + `M`), audible Play, `#rackAudioLine`, `state.mix` (incl. `muted`), `.osc` open/save on the Rack, preview mix fields, Render sheet read-only `MIXER` line (`#renderMixerLine`); the `STREAM` source row is hidden until capture lands |
 | `docs/{gui.md, laptop-test.md, mix.md, project.md}`, `CHANGELOG.md` | contract, run sheet, mixer section in mix.md, the `mix` block in the `.osc`/`.owb` schema (project.md), changelog |
 
 ## 9. Tests & parity
@@ -639,7 +639,7 @@ Still open:
 - Recording the live Rack output to disk (the Render dialog already writes WAV/MP4).
 - Stream capture in offline renders and in the Show (Rack-only in v1); stream capture
   while the Rack is paused (no audio thread, no capture).
-- A per-oscillation mixer editor in the Show surface (the `.owb` block is applied and
+- A per-oscillation mixer editor in the SEQ surface (the `.owb` block is applied and
   round-trips; editing it in the GUI is the Rack's job).
 - Instrument (`owb-instrument`) host parameters for `mix.*` — the ids exist in the shared
   registry, but wiring them into the CLAP instrument is a separate change.

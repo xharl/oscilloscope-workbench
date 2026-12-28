@@ -4,7 +4,7 @@
    field, scene signal + look, triggers / go-live / live config), the nine-
    module sequence deck with ruler, rail, carriage and status strip, plus the
    trigger map sheet. Every rule is scoped to the SEQ surface or an .sd- class
-   so styles.css (Stage / dialogs) and the Rack plate stay untouched.
+   so the Rack and Stage sheets stay untouched.
    ========================================================================== */
 
 /* ── surface switch: SEQ is a full-window plate, like the Rack ── */
@@ -14,10 +14,6 @@
   height: 100vh;
   min-height: 0;
   background: #1b1e1d;
-}
-.app.project-view > .topbar,
-.app.project-view > .statusbar {
-  display: none;
 }
 .sd-surface {
   position: absolute;
@@ -170,6 +166,17 @@
 }
 #wbScreen.has-frame .screen-empty {
   display: none;
+}
+#wbScreen .boot-ring {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(127, 214, 194, .25);
+  border-top-color: #7fd6c2;
+  animation: sdSpin 1.1s linear infinite;
+}
+@keyframes sdSpin {
+  to { transform: rotate(360deg); }
 }
 #wbScreen canvas {
   position: absolute;
@@ -1413,6 +1420,21 @@
 }
 .sd-table tr.wb-trig-readonly td {
   background: rgba(23, 25, 26, .04);
+}
+.sd-table .wb-trig-raw {
+  width: 100%;
+  min-width: 140px;
+}
+.sd-table .wb-trig-note {
+  display: block;
+  margin-top: 2px;
+  font: 500 8px/1.3 var(--pl-f-mono);
+  color: var(--pl-ink-4);
+}
+.sd-table .wb-row-actions {
+  display: flex;
+  gap: 3px;
+  justify-content: flex-end;
 }
 .sd-table .sd-tin,
 .sd-table .sd-tsel {

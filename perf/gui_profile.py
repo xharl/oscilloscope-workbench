@@ -34,12 +34,13 @@ DEFAULT_TARGET_FPS = 60.0
 # ---------------------------------------------------------------------------
 # DOM ids the interactive pass drives.
 #
-# The pass was written against the original layout; a renamed control only has
-# to be updated in DOM_IDS and INTERACTIVE_STEPS.  --step-ids prints both tables.
+# The steps drive the TEK-2400 plate surfaces (Rack, SEQ, Stage) and the
+# Render/Settings sheets; a renamed control only has to be updated in DOM_IDS
+# and INTERACTIVE_STEPS.  --step-ids prints both tables.
 # ---------------------------------------------------------------------------
 DOM_IDS = {
     "play": "#btnPlay",
-    "status": "#statusText",
+    "status": "#rackStatus .pl-status-text",
     "frame": "#frameReadout",
     "total": "#mTotalMs",
     "eval": "#mEvalMs",
@@ -52,14 +53,20 @@ DOM_IDS = {
     "budget": "#mBudgetPct",
     "samples": "#mSamples",
     "seam": "#mSeam",
-    "osd_res": "#osdRes",
-    "osd_frame": "#osdFrame",
+    "osd_res": "#rackFactRaster",
+    "osd_frame": "#frameReadout",
     "error": "#errorMsg",
     "error_banner": "#errorBanner",
-    "exposure": "#pExposure",
-    "rotate": "#pRot",
-    "settings": "#btnSettings",
+    "exposure": '#rackLookGrid [data-param="look.exposure"] .pl-knob',
+    "rotate": '#rackShapeGrid [data-param="xform.rz"] .pl-knob',
+    "settings": "#settingsDialog",
 }
+
+# The interactive pass runs on the Rack plate. Knobs are plate knobs (slider
+# divs): double-click opens the LCD editor, Enter commits; switches take
+# ArrowUp/Home/End; Settings opens with `S` and Save/close use the sheet buttons.
+OPEN_SETTINGS_JS = ("window.dispatchEvent(new KeyboardEvent('keydown', "
+                    "{key:'s', code:'KeyS', bubbles:true}));")
 
 # Interactive step table: tag, what the step does, the DOM ids it drives, the
 # expression to evaluate and the settle time.  Kept separate so a UI rename is a
@@ -67,86 +74,132 @@ DOM_IDS = {
 INTERACTIVE_STEPS = [
     {
         "tag": "03_text_edit",
-        "what": "type ABCD into the source text input",
-        "ids": ["#srcText"],
-        "expr": "(() => { const e = document.querySelector('#srcText'); e.value='ABCD'; e.dispatchEvent(new Event('input', {bubbles:true})); })()",
+        "what": "edit the source glyph in the control LCD: type ABCD, Enter",
+        "ids": ["#rackGlyphSlot", "#rackLcd .pl-lcd-in"],
+        "expr": "(() => { document.querySelector('#rackGlyphSlot').click(); const e = document.querySelector('#rackLcd .pl-lcd-in'); e.value='ABCD'; e.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); })()",
         "settle": 1.3,
     },
     {
         "tag": "04_margin_slider",
-        "what": "set the fit margin slider to 0.2",
-        "ids": ["#pMargin"],
-        "expr": "(() => { const e = document.querySelector('#pMargin'); e.value='0.2'; e.dispatchEvent(new Event('input', {bubbles:true})); })()",
+        "what": "edit fit margin to 0.2 through the knob's LCD entry",
+        "ids": ['#rackShapeGrid [data-param="fit.margin"] .pl-knob', "#rackLcd .pl-lcd-in"],
+        "expr": "(() => { const k = document.querySelector('#rackShapeGrid [data-param=\"fit.margin\"] .pl-knob'); k.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); const e = document.querySelector('#rackLcd .pl-lcd-in'); e.value='0.2'; e.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); })()",
         "settle": 1.3,
     },
     {
         "tag": "05_rotate_slider",
-        "what": "set the rotate slider to 45 degrees",
-        "ids": ["#pRot"],
-        "expr": "(() => { const e = document.querySelector('#pRot'); e.value='45'; e.dispatchEvent(new Event('input', {bubbles:true})); })()",
+        "what": "edit rotate to 45 degrees through the knob's LCD entry",
+        "ids": ['#rackShapeGrid [data-param="xform.rz"] .pl-knob', "#rackLcd .pl-lcd-in"],
+        "expr": "(() => { const k = document.querySelector('#rackShapeGrid [data-param=\"xform.rz\"] .pl-knob'); k.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); const e = document.querySelector('#rackLcd .pl-lcd-in'); e.value='45'; e.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); })()",
         "settle": 1.3,
     },
     {
         "tag": "06_warp_bend",
-        "what": "open the Advanced and 3D disclosures and select warp kind 0 (bend)",
-        "ids": ["#rackAdvanced", "#rack3d", "#param-warp-kind"],
-        "expr": "(() => { document.querySelector('#rackAdvanced').open = true; document.querySelector('#rack3d').open = true; const e = document.querySelector('#param-warp-kind'); e.value='0'; e.dispatchEvent(new Event('change', {bubbles:true})); })()",
+        "what": "open the 3D disclosure and select warp kind 0 (bend)",
+        "ids": ["#rack3d", '#rack3d [data-param="warp.kind"] .pl-knob'],
+        "expr": "(() => { document.querySelector('#rack3d').open = true; const e = document.querySelector('#rack3d [data-param=\"warp.kind\"] .pl-knob'); e.dispatchEvent(new KeyboardEvent('keydown', {key:'Home', bubbles:true})); })()",
         "settle": 1.3,
     },
     {
         "tag": "07_motion_spin",
-        "what": "select motion preset 2 (Spin)",
-        "ids": ["#motionPreset"],
-        "expr": "(() => { const e = document.querySelector('#motionPreset'); e.value='2'; e.dispatchEvent(new Event('change', {bubbles:true})); })()",
+        "what": "select motion preset 2 (Spin) on the preset switch",
+        "ids": ["#rackMotionPreset .pl-knob"],
+        "expr": "(() => { const k = document.querySelector('#rackMotionPreset .pl-knob'); k.dispatchEvent(new KeyboardEvent('keydown', {key:'Home', bubbles:true})); k.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowUp', bubbles:true})); k.dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowUp', bubbles:true})); })()",
         "settle": 1.3,
     },
     {
         "tag": "08_look_oracle",
-        "what": "open Settings, switch the look tab to Oracle, close Settings",
-        "ids": ["#btnSettings", "#lookTabs button", "#settingsCloseX"],
-        "expr": "(() => { document.querySelector('#btnSettings').click(); document.querySelectorAll('#lookTabs button')[1].click(); document.querySelector('#settingsCloseX').click(); })()",
+        "what": "open Settings (S), switch the look tab to Oracle, close Settings",
+        "ids": ["#settingsDialog", "#lookTabs button", "#settingsCloseX"],
+        "expr": "(async () => { " + OPEN_SETTINGS_JS + " await new Promise(r => setTimeout(r, 180)); document.querySelectorAll('#lookTabs button')[1].click(); await new Promise(r => setTimeout(r, 180)); document.querySelector('#settingsCloseX').click(); })()",
         "settle": 1.3,
     },
     {
         "tag": "09_profile_tek",
-        "what": "open Settings, select the tek-2205-like profile, close Settings",
-        "ids": ["#btnSettings", "#selProfile", "#settingsCloseX"],
-        "expr": "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#selProfile'); e.value='tek-2205-like'; e.dispatchEvent(new Event('change', {bubbles:true})); document.querySelector('#settingsCloseX').click(); })()",
+        "what": "open Settings (S), select the tek-2205-like profile, close Settings",
+        "ids": ["#settingsDialog", "#selProfile", "#settingsCloseX"],
+        "expr": "(async () => { " + OPEN_SETTINGS_JS + " await new Promise(r => setTimeout(r, 180)); const e = document.querySelector('#selProfile'); e.value='tek-2205-like'; e.dispatchEvent(new Event('change', {bubbles:true})); await new Promise(r => setTimeout(r, 180)); document.querySelector('#settingsCloseX').click(); })()",
         "settle": 1.3,
     },
     {
         "tag": "10_raster_256",
-        "what": "open Settings, set preview raster 256, save, close Settings",
-        "ids": ["#btnSettings", "#settingsPreviewRes", "#settingsSave", "#settingsCloseX"],
-        "expr": "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#settingsPreviewRes'); e.value='256'; document.querySelector('#settingsSave').click(); document.querySelector('#settingsCloseX').click(); })()",
+        "what": "open Settings (S), set preview raster 256, save, close Settings",
+        "ids": ["#settingsDialog", "#settingsPreviewRes", "#settingsSave", "#settingsCloseX"],
+        "expr": "(async () => { " + OPEN_SETTINGS_JS + " await new Promise(r => setTimeout(r, 180)); const e = document.querySelector('#settingsPreviewRes'); e.value='256'; document.querySelector('#settingsSave').click(); await new Promise(r => setTimeout(r, 420)); document.querySelector('#settingsCloseX').click(); })()",
         "settle": 1.6,
     },
     {
         "tag": "11_raster_768",
-        "what": "open Settings, set preview raster 768, save, close Settings",
-        "ids": ["#btnSettings", "#settingsPreviewRes", "#settingsSave", "#settingsCloseX"],
-        "expr": "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#settingsPreviewRes'); e.value='768'; document.querySelector('#settingsSave').click(); document.querySelector('#settingsCloseX').click(); })()",
+        "what": "open Settings (S), set preview raster 768, save, close Settings",
+        "ids": ["#settingsDialog", "#settingsPreviewRes", "#settingsSave", "#settingsCloseX"],
+        "expr": "(async () => { " + OPEN_SETTINGS_JS + " await new Promise(r => setTimeout(r, 180)); const e = document.querySelector('#settingsPreviewRes'); e.value='768'; document.querySelector('#settingsSave').click(); await new Promise(r => setTimeout(r, 420)); document.querySelector('#settingsCloseX').click(); })()",
         "settle": 2.6,
+    },
+    {
+        "tag": "12_mixer_mute",
+        "what": "toggle the G MIXER monitor mute key twice and read the audio line back",
+        "ids": ["#rackMuteKey", "#rackAudioLine"],
+        "expr": "(() => { const k = document.querySelector('#rackMuteKey'); k.click(); setTimeout(() => k.click(), 260); })()",
+        "settle": 0.9,
+    },
+    {
+        "tag": "13_render_open_close",
+        "what": "open the Render sheet with R and close it with its close key",
+        "ids": ["#renderDialog", "#renderRes", "#renderFps", "#renderCloseX"],
+        "expr": "(() => { window.dispatchEvent(new KeyboardEvent('keydown', {key:'r', code:'KeyR', bubbles:true})); setTimeout(() => document.querySelector('#renderCloseX').click(), 260); })()",
+        "settle": 0.9,
+    },
+    {
+        "tag": "14_drawer_cc_list",
+        "what": "open the developer drawer with D, open the CC BINDINGS section, close with its × key",
+        "ids": ["#devDrawer", "#devSecCc", "#devClose"],
+        "expr": "(() => { window.dispatchEvent(new KeyboardEvent('keydown', {key:'d', code:'KeyD', bubbles:true})); const s = document.querySelector('#devSecCc'); if (s) s.open = true; setTimeout(() => document.querySelector('#devClose').click(), 280); })()",
+        "settle": 0.9,
+    },
+    {
+        "tag": "15_seq_surface_switch",
+        "what": "switch to the SEQ surface with 2 and back to Rack with 1",
+        "ids": ["#seqSurface", "#seqRocker", "#seqStatus"],
+        "expr": "(() => { window.dispatchEvent(new KeyboardEvent('keydown', {key:'2', code:'Digit2', bubbles:true})); setTimeout(() => window.dispatchEvent(new KeyboardEvent('keydown', {key:'1', code:'Digit1', bubbles:true})), 320); })()",
+        "settle": 1.0,
+    },
+    {
+        "tag": "16_stage_enter_exit",
+        "what": "enter Stage with F from the Rack and leave it with Esc",
+        "ids": ["#stageView", "#stageHud", "#stageCanvas"],
+        "expr": "(() => { window.dispatchEvent(new KeyboardEvent('keydown', {key:'f', code:'KeyF', bubbles:true})); setTimeout(() => window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true})), 380); })()",
+        "settle": 1.1,
+    },
+    {
+        "tag": "17_cc_learn_cancel",
+        "what": "right-click a Rack signal knob to arm MIDI CC learn and cancel with Esc",
+        "ids": ['#rackShapeGrid [data-param="xform.rz"] .pl-knob', "#rackStatus .pl-status-text"],
+        "expr": "(() => { const k = document.querySelector('#rackShapeGrid [data-param=\\\"xform.rz\\\"] .pl-knob'); k.dispatchEvent(new MouseEvent('contextmenu', {bubbles:true, cancelable:true})); setTimeout(() => window.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape', code:'Escape', bubbles:true})), 260); })()",
+        "settle": 0.9,
     },
 ]
 
 RESTORE_RASTER_EXPR = (
-    "(() => { document.querySelector('#btnSettings').click(); const e = document.querySelector('#settingsPreviewRes'); "
-    "e.value='512'; document.querySelector('#settingsSave').click(); document.querySelector('#settingsCloseX').click(); })()"
+    "(async () => { " + OPEN_SETTINGS_JS + " await new Promise(r => setTimeout(r, 180)); "
+    "const e = document.querySelector('#settingsPreviewRes'); e.value='512'; "
+    "document.querySelector('#settingsSave').click(); await new Promise(r => setTimeout(r, 420)); "
+    "document.querySelector('#settingsCloseX').click(); })()"
 )
 
-# Paused-edit probe: parameter id, the control ids/selectors to drive (the old
-# layout first, then generic registry-row selectors) and the readouts whose text
-# changes when the next frame is applied.  The probe falls back to a direct
-# set_param invoke when no control element exists.
+# Paused-edit probe: parameter id, the control ids/selectors to drive (plate
+# knob first, then the older registry-row selectors) and the readouts whose text
+# changes when the next frame is applied.  Plate knobs are driven with a pointer
+# drag; the probe falls back to a direct set_param invoke when no control exists.
 PAUSED_EDIT_SELECTORS = {
     "look.exposure": {
-        "control": ["#pExposure", '[data-param-id="look.exposure"]', '[data-param="look.exposure"]', "#param-look-exposure"],
+        "control": ['#rackLookGrid [data-param="look.exposure"] .pl-knob',
+                    '[data-param-id="look.exposure"]', '[data-param="look.exposure"]', "#param-look-exposure"],
         "readout": ["#mTotalMs", "#mCrtMs", "#mAdvanceMs", "#mApplyMs", "#mIpcMs"],
         "value": 5.2,
     },
     "xform.rz": {
-        "control": ["#pRot", '[data-param-id="xform.rz"]', '[data-param="xform.rz"]', "#param-xform-rz"],
+        "control": ['#rackShapeGrid [data-param="xform.rz"] .pl-knob',
+                    '[data-param-id="xform.rz"]', '[data-param="xform.rz"]', "#param-xform-rz"],
         "readout": ["#mTotalMs", "#mCrtMs", "#mAdvanceMs", "#mApplyMs", "#mIpcMs"],
         "value": 32.0,
     },
@@ -707,10 +760,18 @@ def paused_edit_expr(param_id, value, control_selectors, readout_selectors, time
     }
     (async () => {
       try {
-        if (control) {
+        if (control && (control.tagName === 'INPUT' || control.tagName === 'SELECT' || control.tagName === 'TEXTAREA')) {
           const evType = control.tagName === 'SELECT' ? 'change' : 'input';
           control.value = String(cfg.value);
           control.dispatchEvent(new Event(evType, { bubbles: true }));
+        } else if (control && control.classList && control.classList.contains('pl-knob')) {
+          const r = control.getBoundingClientRect();
+          const x = r.left + r.width / 2;
+          const y = r.top + r.height / 2;
+          const pid = 7;
+          control.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: pid, pointerType: 'mouse', button: 0, clientX: x, clientY: y }));
+          control.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, pointerId: pid, pointerType: 'mouse', button: 0, clientX: x, clientY: y - 30 }));
+          control.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: pid, pointerType: 'mouse', button: 0, clientX: x, clientY: y - 30 }));
         } else {
           await window.__TAURI__.core.invoke('set_param', { id: cfg.param, value: cfg.value });
         }
@@ -730,7 +791,10 @@ async def measure_paused_edit(c, param_id, value):
     current = None
     try:
         current = await c.ev(
-            "(() => { const e = document.querySelector(%s); return e ? e.value : null; })()" % json.dumps(ctrl_sel))
+            "(() => { const e = document.querySelector(%s); if (!e) return null; "
+            "if (e.tagName === 'INPUT' || e.tagName === 'SELECT' || e.tagName === 'TEXTAREA') return e.value; "
+            "const a = e.getAttribute && e.getAttribute('aria-valuenow'); return (a !== null && a !== '') ? a : null; })()"
+            % json.dumps(ctrl_sel))
     except Exception:
         current = None
     started = time.time()
@@ -744,9 +808,16 @@ async def measure_paused_edit(c, param_id, value):
     if current is not None:
         try:
             await c.ev(
-                "(() => { const e = document.querySelector(%s); if (!e) return; e.value = %s; "
-                "e.dispatchEvent(new Event(e.tagName === 'SELECT' ? 'change' : 'input', {bubbles:true})); })()"
-                % (json.dumps(ctrl_sel), json.dumps(str(current))))
+                "(() => { const e = document.querySelector(%s); if (!e) return; "
+                "if (e.tagName === 'INPUT' || e.tagName === 'SELECT' || e.tagName === 'TEXTAREA') { "
+                "  e.value = %s; e.dispatchEvent(new Event(e.tagName === 'SELECT' ? 'change' : 'input', {bubbles:true})); return; "
+                "} "
+                "if (e.classList && e.classList.contains('pl-knob')) { "
+                "  e.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); "
+                "  const inp = document.querySelector('#rackLcd .pl-lcd-in'); "
+                "  if (inp) { inp.value = %s; inp.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); } "
+                "} })()"
+                % (json.dumps(ctrl_sel), json.dumps(str(current)), json.dumps(str(current))))
         except Exception:
             pass
     if isinstance(res.get("ms"), (int, float)):
@@ -764,14 +835,16 @@ CC_PROBE_MODES = {
     "echo": {
         "inject_names": ["injectCcEcho", "injectCCEcho", "injectEcho", "pushCcEcho"],
         "skip_no_hook": "no CC echo injection hook",
-        "knob_selectors": ["#pRot", '[data-param-id="xform.rz"]', '[data-param="xform.rz"]',
+        "knob_selectors": ['#rackShapeGrid [data-param="xform.rz"] .pl-knob',
+                           '[data-param-id="xform.rz"]', '[data-param="xform.rz"]',
                            "#param-xform-rz", '[data-cc-param="xform.rz"]'],
         "param": "xform.rz",
     },
     "midi": {
         "inject_names": ["injectCC", "injectCc", "sendCC", "sendCc", "midiCC", "sendMidiCC"],
         "skip_no_hook": "no CC injection hook",
-        "knob_selectors": ["#pRot", '[data-param-id="xform.rz"]', '[data-param="xform.rz"]',
+        "knob_selectors": ['#rackShapeGrid [data-param="xform.rz"] .pl-knob',
+                           '[data-param-id="xform.rz"]', '[data-param="xform.rz"]',
                            "#param-xform-rz", '[data-cc-param="xform.rz"]'],
         "param": "xform.rz",
     },
@@ -1063,7 +1136,12 @@ async def run_profile(args, outdir):
         await c.call("Tracing.start", categories="devtools.timeline,v8,blink.user_timing,disabled-by-default-devtools.timeline",
                      options="record-as-much-as-possible")
         t0 = time.time()
-        await c.ev(f"(() => {{ const el = {qjs(DOM_IDS['exposure'])}; el.value = '5.0'; el.dispatchEvent(new Event('input', {{bubbles:true}})); return el.value; }})()")
+        await c.ev(
+            f"(() => {{ const el = {qjs(DOM_IDS['exposure'])}; "
+            "el.dispatchEvent(new MouseEvent('dblclick', {bubbles:true})); "
+            "const inp = document.querySelector('#rackLcd .pl-lcd-in'); "
+            "inp.value = '5.0'; inp.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', bubbles:true})); "
+            "return inp.value; })()")
         await asyncio.sleep(1.5)
         await c.call("Tracing.end")
         # drain until complete

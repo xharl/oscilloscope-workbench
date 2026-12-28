@@ -125,12 +125,12 @@
     profileLog: false,
     perf: {
       ipcMs: 0, applyMs: 0, decodeMs: 0, drawMs: 0, liveFps: 0,
-      arrivals: [], pipelineKey: '', pending: [], flushTimer: null, uiTick: 0,
+      pipelineKey: '', pending: [], flushTimer: null, uiTick: 0,
     },
     projectPath: null,
     projectName: 'untitled.owbproj',
     lastResp: null,
-    // Last response drawn on the scope, preview meta included: the status/footer
+    // Last response drawn on the scope, preview meta included: the status strip
     // readouts follow this while playing (J9); `lastResp` stays the full paused payload
     // for debug/export consumers.
     lastShown: null,
@@ -224,29 +224,8 @@
 
   // ────────────────────── registry-driven Rack ──────────────────────
   // The Rack does not carry parameter ranges or defaults: `param_registry()` is the
-  // table and `get_params()` / `set_param()` are the values. This layout only says
-  // which registry ids live in which visible group, and in what order; legacy DOM
-  // ids are kept for controls other code (and perf/gui_profile.py) still addresses.
-  const RACK_LAYOUT = [
-    {
-      block: 'signal',
-      groups: [
-        {
-          title: 'Shape',
-          ids: ['fit.margin', 'xform.rz', 'xform.sx', 'xform.sy', 'xform.tx', 'xform.ty'],
-          disclosure: '3d',
-        },
-        {
-          title: 'Motion',
-          ids: ['motion.preset', 'motion.amp'],
-        },
-        {
-          title: 'Scan',
-          ids: ['scan.samples', 'scan.order'],
-        },
-      ],
-    },
-  ];
+  // table and `get_params()` / `set_param()` are the values. The visible plate
+  // markup names the registry ids per group; every control is built from the spec.
 
   // The screen class is preview only (never in the audio) and not part of the
   // instrument, so its groups live in the ⚙ Settings dialog, not the Rack column.
@@ -257,23 +236,11 @@
     },
   ];
 
-  // The closed `▸ 3D transform` disclosure: every row is signal-class and comes from
-  // the registry; the backend graph consumes all of them (`xform.*`, `warp.*`, `cam.*`).
-  // `xform.rz` stays in Shape, mirroring `live-design.md` §4.2.
-  const RACK_3D_IDS = [
-    'xform.rx', 'xform.ry', 'xform.tz', 'xform.sz', 'xform.sh_xy', 'xform.sh_xz',
-    'xform.sh_yz', 'warp.kind', 'warp.amount', 'warp.axis',
-    'cam.mode', 'cam.yaw', 'cam.pitch', 'cam.dist', 'cam.fov', 'cam.ortho_h',
-  ];
+  // `▸ Advanced` registry rows: scan-class blanking lives beside the screen-class Look rows.
+  const RACK_ADVANCED_SCREEN_IDS = ['scan.blanking'];
 
-  // `▸ Advanced` registry rows: signal first, then the screen-class blanking row.
-  const RACK_ADVANCED_IDS = {
-    signal: ['motion.period_beats', 'motion.phase', 'motion.loop', 'scan.blank_samples', 'scan.budget'],
-    screen: ['scan.blanking'],
-  };
-
-  // Registry id → the legacy control id other code/tools still use. New rows get a
-  // generated `param-<id>` id. The output id is `v` + the legacy id's suffix.
+  // Registry id → stable control id used by the harness and perf scripts. New
+  // rows get a generated `param-<id>` id. The output id is `v` + the suffix.
   const PARAM_DOM_ID = {
     'fit.margin': 'pMargin',
     'xform.rz': 'pRot',
@@ -295,19 +262,6 @@
     'look.persistence': 'pPersist',
   };
 
-  // Scene panel layout (Show): the selected cue's preview parameters, rendered by the same
-  // registry row builder as the Rack. Only the screen-class Look rows have an engine
-  // command (they re-render the preview for the cue the playhead is in); the signal rows
-  // were removed from the form until a cue-local override command exists.
-  const SCENE_LAYOUT = [
-    {
-      block: 'screen',
-      title: 'Look',
-      note: 'preview only · never in the audio',
-      ids: ['look.exposure', 'look.bloom', 'look.halo', 'look.persistence'],
-    },
-  ];
-
   // Short Rack labels where the registry label is the long-form spec name.
   const RACK_LABELS = {
     'xform.rz': 'Rotate',
@@ -323,7 +277,6 @@
   const paramSpecs = new Map();      // registry id -> ParamView
   const paramControls = new Map();   // registry id -> [{ spec, el, out }]
   const paramSeq = new Map();        // registry id -> last write sequence
-  const sceneControls = new Map();   // registry id -> { spec, el, out } (Show scene form)
 
   let renderTimer = null;
   let renderMicrotask = false;
@@ -931,7 +884,6 @@
     editState.fastSeekShown = false;
     updateRackSeekTag();
     state.playing = true;
-    state.perf.arrivals = [];
     state.perf.liveFps = 0;
     setRunState('busy', 'RENDERING');
     updateTransport();
@@ -944,7 +896,6 @@
     if (!state.playing) return;
     state.playing = false;
     stopRackPlayAudio();
-    state.perf.arrivals = [];
     state.perf.liveFps = 0;
     flushPerfNotes();
     // Space-stop always sends one exact replay (fastSeek = false): cancel a pending
@@ -1236,7 +1187,6 @@
         state.bootInfo = info;
         state.profileLog = Boolean(info.profileLog);
         fillProfiles(info.profiles || []);
-        $('#footVersion').textContent = `OWB GUI v${info.version || '0'}`;
         setText('#settingsVersion', `OWB GUI v${info.version || '0'}`);
         setText('#devVersion', `OWB GUI v${info.version || '0'}`);
         // Build the registry-driven Rack and seed the render state before the first
@@ -1244,7 +1194,7 @@
         // `booted` stays false until both finish: an early edit can never hit a null
         // `state.tube` (J17).
         await initParamRack();
-        const settingsOk = await loadSettings();
+        await loadSettings();
         state.booted = true;
         updateRackResetButton();
         setProjectMode();
@@ -1254,13 +1204,11 @@
         updateRackEmptyState();
         updateRackFacts();
         setRunState('ready', 'READY');
-        setFootMsg(settingsOk ? 'Core ready · rendering first frame' : 'Core ready · settings unavailable');
         await renderNow();
         await waitForRackIdle();
       } catch (err) {
         const msg = (err && err.message) || String(err);
         setRunState('error', 'OFFLINE');
-        setFootMsg(msg);
         showError(msg);
       }
     })();
@@ -1639,8 +1587,6 @@
       fill.classList.toggle('over', pct >200);
     }
     updateTransport(meta);
-    updateStatusContext();
-    setFootMsg(`Frame ${state.frame} rendered in ${r(header.totalMs, 1)} ms · ${header.frameN} samples @ ${r(header.scopeFps, 2)} Hz`);
     if ($('#errorBanner').hidden && !state.rackUiError) setRunState('ready', 'READY');
     if (debugTraceWanted()) refreshDebugTrace();
     else drawDebug();
@@ -1682,7 +1628,6 @@
     if (state.stage.active) hideStageError();
     const slider = $('#wbBeat');
     if (slider && document.activeElement !== slider && doc) slider.value = String(beat);
-    updateStatusContext();
     updateStageHud();
   }
 
@@ -1866,20 +1811,6 @@
     }
   }
 
-  function recordArrival() {
-    if (!state.playing) return;
-    const now = performance.now();
-    const arr = state.perf.arrivals;
-    arr.push(now);
-    while (arr.length > 24) arr.shift();
-    const cutoff = now - 2000;
-    while (arr.length > 2 && arr[0] < cutoff) arr.shift();
-    if (arr.length >= 2) {
-      const span = arr[arr.length - 1] - arr[0];
-      state.perf.liveFps = span > 0 ? ((arr.length - 1) * 1000) / span : 0;
-    }
-  }
-
   function updatePerfUi() {
     const p = state.perf;
     setText('#mIpcMs', p.ipcMs ? `${p.ipcMs.toFixed(1)} ms` : '—');
@@ -1944,14 +1875,6 @@
     p.pending.push(JSON.stringify(entry));
     if (p.pending.length >= 20) flushPerfNotes();
     else if (!p.flushTimer) p.flushTimer = setTimeout(flushPerfNotes, 1000);
-  }
-
-  function pushLog(resp) {
-    const t = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    const line = `f${String(resp.frameIndex).padStart(3, '0')} · ${resp.totalMs.toFixed(1)} ms · ${resp.frameN} smp · ${resp.resolution}²`;
-    state.logs.unshift({ t, line, err: false });
-    state.logs = state.logs.slice(0, 8);
-    renderLogs();
   }
 
   function pushLogError(msg) {
@@ -2341,24 +2264,7 @@
   function setRunState(kind, label) {
     state.runKind = kind;
     state.runLabel = label;
-    const pill = $('#statusPill');
-    if (pill) {
-      pill.classList.toggle('busy', kind === 'busy');
-      pill.classList.toggle('error', kind === 'error');
-      pill.classList.toggle('live', kind === 'live');
-    }
-    setText('#statusText', label);
-    const dot = $('#footDot');
-    if (dot) {
-      dot.classList.toggle('busy', kind === 'busy');
-      dot.classList.toggle('error', kind === 'error');
-      dot.classList.toggle('live', kind === 'live');
-    }
     refreshRackStatus();
-  }
-
-  function setFootMsg(msg) {
-    setText('#footMsg', msg);
   }
 
   // Rack status strip text: the error message wins, then a transient note, then
@@ -2397,17 +2303,9 @@
     refreshRackStatus();
   }
 
-  // The footer carries the error text while a banner is up; remember it so hiding the
-  // banner puts the normal status line back instead of leaving the error stale (#97).
-  let errorFoot = null;
-
-  function editorStatusLine() {
-    return `Frame ${state.frame} · ${state.preview.profile} · ${state.preview.look}`;
-  }
-
   // Rack errors are a red chip on the affected panel head plus the status strip
-  // message — never a modal. The shared banner stays for SEQ/Stage until their own
-  // surfaces take over.
+  // message — never a modal on the Rack. The shared banner is the SEQ/Stage error
+  // path until those surfaces take over.
   function showError(msg, idOrPanel) {
     const text = String(msg);
     state.lastError = text;
@@ -2427,8 +2325,6 @@
     $('#errorBanner').hidden = false;
     $('#errorMsg').textContent = text;
     setRunState('error', 'ERROR');
-    errorFoot = text;
-    setFootMsg(text);
     refreshRackStatus();
   }
 
@@ -2445,20 +2341,15 @@
       }
       rackUi.lastNote = null;
     }
-    if (errorFoot !== null && $('#footMsg') && $('#footMsg').textContent === errorFoot) {
-      setFootMsg(editorStatusLine());
-    }
-    errorFoot = null;
     refreshRackStatus();
   }
 
   function logUi(msg) {
-    setFootMsg(msg);
     setRackNote(msg);
   }
 
   // ───────────────────────────── shell chrome ─────────────────────────────
-  // Top bar: one context label — the source name in Rack, the `.owb` name in Show.
+  // Context cell: the source name in Rack, the `.owb` name in SEQ.
   function sourceLabel() {
     if (state.sourceMode === 'file') {
       return state.filePath ? state.filePath.split(/[\\/]/).pop() : 'import file';
@@ -2466,28 +2357,6 @@
     const text = String(state.text || '').replace(/\s+/g, ' ').trim();
     if (!text) return 'text';
     return `text — "${text.length > 24 ? `${text.slice(0, 23)}…` : text}"`;
-  }
-
-  function updateContextLabel() {
-    const el = $('#contextLabel');
-    if (el) {
-      if (state.workbench) {
-        const doc = wbp().doc;
-        const dirty = Boolean(wbp().dirty);
-        const name = doc ? (doc.name || 'untitled.owb') : 'no project open';
-        const shown = dirty ? `${name} •` : name;
-        const title = doc
-          ? `${doc.path || name} · ${doc.cues.length} cues · ${doc.totalBeats} beats · ${doc.samplesPerFrame} samples/frame · ${doc.clock} clock`
-          : 'Open a .owb to list its cues, transitions and trigger map';
-        if (el.textContent !== shown) el.textContent = shown;
-        el.title = dirty ? 'unsaved changes' : title;
-      } else {
-        const label = sourceLabel();
-        if (el.textContent !== label) el.textContent = label;
-        el.title = state.sourceMode === 'file' ? (state.filePath || 'No file selected') : 'Text source';
-      }
-    }
-    updateRackContext();
   }
 
   // Rack status strip file/context cell: the source name (plus the project name when
@@ -2507,23 +2376,6 @@
     st.setFile(truncateText(file, 44));
     const samples = sampleBudget();
     st.setTempo(`120.0 BPM · 4/4 · ${samples} SMP/FRAME @ 96 KHZ`);
-  }
-
-  // Status bar: the one context value that matters (`512² · ideal-dc` in Rack,
-  // `beat 5.25 · cue 2` in Show), formatted like the scope OSD and the beat readout.
-  function updateStatusContext() {
-    if (state.workbench) {
-      const meta = wbp().meta;
-      const beat = Number(meta ? meta.beat : wbp().beat);
-      const cue = Number(meta ? meta.cueIndex : wbp().cue) + 1;
-      const b = Number.isFinite(beat) ? beat.toFixed(2) : '0.00';
-      const c = Number.isFinite(cue) ? cue : 1;
-      setText('#ctxValue', `beat ${b} · cue ${c}`);
-    } else {
-      const resp = state.lastShown || state.lastResp;
-      const res = resp ? resp.resolution : state.preview.res;
-      setText('#ctxValue', `${res}² · ${state.preview.profile}`);
-    }
   }
 
   // `?` overlay: the keys that work today plus `?` / `D` / `Esc`, and the tagline.
@@ -2549,8 +2401,6 @@
     if (!drawer) return;
     drawerOpen = Boolean(open);
     drawer.hidden = !drawerOpen;
-    const btn = $('#devToggle');
-    if (btn) btn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
     for (const sel of ['#rackDevToggle', '#seqDevToggle']) {
       const el = $(sel);
       if (!el) continue;
@@ -2592,8 +2442,7 @@
 
   function setProjectMode() {
     const custom = Boolean(state.customGraph);
-    // The RACK/CUSTOM chip is gone from the top bar; the mode still shows in the
-    // developer drawer's PROJECT FILE section.
+    // The RACK/CUSTOM tag lives in the developer drawer's PROJECT FILE section.
     const tag = $('#projectModeTag');
     if (tag) tag.textContent = custom ? 'CUSTOM' : 'RACK';
     const side = $('#projectNameSide');
@@ -2602,8 +2451,7 @@
     if (fact) fact.textContent = state.projectPath || 'not saved';
     updateJsonPreview(true);
     syncHeightControl();
-    updateContextLabel();
-    updateStatusContext();
+    updateRackContext();
     updateRackFacts();
   }
 
@@ -2661,7 +2509,7 @@
   // ─────────────────── registry-driven Rack ───────────────────
   // `param_registry()` supplies id/label/unit/min/max/default/step/class/discrete;
   // `get_params()` fills the rows and `set_param(id, value)` writes them. The values
-  // that still drive the legacy render path are mirrored into `state` so loading a
+  // that drive the render path are mirrored into `state` so loading a
   // `.owb`, the preview loop and export keep working exactly as before.
 
   // `scan.samples = 0` means "take the frame budget" (owb-graph's scan module), so the
@@ -2676,8 +2524,8 @@
       const slug = spec.id.replace(/\./g, '-');
       return { input: `${prefix}Param-${slug}`, output: `${prefix}Param-${slug}-value` };
     }
-    const legacy = PARAM_DOM_ID[spec.id];
-    if (legacy) return { input: legacy, output: `v${legacy.slice(1)}` };
+    const stable = PARAM_DOM_ID[spec.id];
+    if (stable) return { input: stable, output: `v${stable.slice(1)}` };
     const slug = spec.id.replace(/\./g, '-');
     return { input: `param-${slug}`, output: `param-${slug}-value` };
   }
@@ -2754,7 +2602,7 @@
   }
 
   // Static Rack/Settings controls for the four registry screen params (`look.kind`,
-  // `profile.kind`, `render.raster`, `render.preview_fps`) plus the legacy Warp aliases:
+  // `profile.kind`, `render.raster`, `render.preview_fps`) plus the Warp aliases:
   // they are views over the parameter store, never a side channel (C4/C5/J6/J7).
   const RASTER_TAGS = { '256': ' · fast', '384': ' · live', '512': ' · fine', '768': ' · max' };
 
@@ -2786,7 +2634,6 @@
         setText('#lookTag', name.toUpperCase());
         setText('#factComposite', name === 'oracle' ? 'grayscale oracle' : 'photoreal RGB');
         updateScopeStatus();
-        updateStatusContext();
         break;
       }
       case 'profile.kind': {
@@ -2796,7 +2643,6 @@
         setSelectOption($('#selProfile'), name);
         updateProfileCard();
         updateScopeStatus();
-        updateStatusContext();
         break;
       }
       case 'render.raster': {
@@ -2806,7 +2652,6 @@
         state.preview.res = res;
         setSelectValue($('#settingsPreviewRes'), String(res));
         updateScopeStatus();
-        updateStatusContext();
         break;
       }
       case 'render.preview_fps': {
@@ -3694,8 +3539,8 @@
       resetKey.el.title = 'Reset all parameters to their defaults';
       headR.appendChild(resetKey.el);
       rackUi.resetKey = resetKey;
-      // Developer drawer toggle on the plate (the `D` key is the primary path; the
-      // old footer toggle is hidden with the legacy status bar).
+      // Developer drawer toggle on the plate (`D` is the primary path; the plate key
+      // mirrors it).
       const devKey = P.keycap({ id: 'dev', label: 'DEV', onClick: () => setDevDrawer(!drawerOpen) });
       devKey.el.id = 'rackDevToggle';
       devKey.el.title = 'Developer drawer (D)';
@@ -3841,7 +3686,7 @@
     const advScreen = $('#rackAdvancedScreen');
     if (advScreen) {
       advScreen.innerHTML = '';
-      for (const id of RACK_ADVANCED_IDS.screen) {
+      for (const id of RACK_ADVANCED_SCREEN_IDS) {
         const spec = byId.get(id);
         if (!spec) {
           console.warn(`rack: registry has no ${id}`);
@@ -3963,7 +3808,7 @@
       });
       crt.glass.id = 'wbScreen';
       crtSlot.appendChild(crt.el);
-      // Rebuild the two chin lines with the legacy OSD ids (cue, beat, res, profile, Hz).
+      // Rebuild the two chin lines with the SEQ OSD ids (cue, beat, res, profile, Hz).
       crt.chin.innerHTML = '';
       const line1 = seqEl('span');
       const cueEl = seqEl('b', null, 'SCENE —');
@@ -4242,8 +4087,8 @@
       }
       if (spec.id === 'look.kind' || spec.id === 'profile.kind' || spec.id === 'render.raster') {
         // Static Rack controls over registry params: a tube/re-plan edit on the visible
-        // surface. Saving Settings on Show/Stage must not schedule a hidden Rack render
-        // that overwrites the footer/pill (J15).
+        // surface. Saving Settings on SEQ/Stage must not schedule a hidden Rack render
+        // that overwrites the Rack status strip (J15).
         if (rackSurfaceVisible()) {
           scheduleRender(20);
         } else {
@@ -4283,7 +4128,7 @@
     return true;
   }
 
-  // Re-render the visible Show/Stage frame after a registry change (e.g. raster).
+  // Re-render the visible SEQ/Stage frame after a registry change (e.g. raster).
   function refreshShowPreview(reset) {
     if (!wbp().doc) return;
     if (state.workbench || (state.stage.active && state.stage.prev === 'show')) {
@@ -4475,7 +4320,6 @@
     }
     syncSettingsControls();
     updateScopeStatus();
-    updateStatusContext();
     // `rerender` is superseded by `writeParam`'s surface-aware scheduling: a Settings
     // save on Show/Stage must not schedule a hidden Rack render (J15).
     return rerender;
@@ -4654,10 +4498,6 @@
     return (state.ccBindings || []).find((b) => b.param_id === id) || null;
   }
 
-  function ccBindingForCc(cc) {
-    return (state.ccBindings || []).find((b) => b.cc === cc) || null;
-  }
-
   // Mirror the bindings to the backend CC runtime; the reply is the validated list.
   async function syncBackendCcBindings() {
     try {
@@ -4820,7 +4660,7 @@
   }
 
   // The status strip truncates around 46 characters: a refusal keeps its point in the
-  // strip and the full document message lands in the footer.
+  // strip and the full document message lands in the developer log.
   function shortCcRefusal(full, id, spec) {
     if (/reserved for the mixer/.test(full)) {
       return 'MIDI refused · that CC is reserved for the mixer';
@@ -4851,7 +4691,7 @@
     }
     const refused = ccValidationMessage(spec, id);
     if (refused) {
-      setFootMsg(refused);
+      pushLogError(refused);
       setRackNote(shortCcRefusal(refused, id, spec));
       return;
     }
@@ -4936,7 +4776,7 @@
       } else if (/only signal-class/.test(raw)) {
         short = `MIDI refused · ${id} not signal-class`;
       }
-      setFootMsg(raw);
+      pushLogError(raw);
       setRackNote(short);
       return;
     }
@@ -5643,8 +5483,6 @@
   }
 
   function wireRender() {
-    const btn = $('#btnRender');
-    if (btn) btn.addEventListener('click', () => openRender());
     $('#renderCloseX').addEventListener('click', closeRender);
     $('#renderClose').addEventListener('click', closeRender);
     $('#renderDialog').addEventListener('click', (e) => {
@@ -5739,7 +5577,7 @@
 
   function wireControls() {
     // Source type is the plate rocker in panel A (`rackSourceRocker`); the text source
-    // is edited through the LCD / Glyph slot. No legacy source tabs or textarea remain.
+    // is edited through the LCD / Glyph slot. No source tabs or textarea remain.
 
     // Static screen controls: views over the registry params (`look.kind`,
     // `profile.kind`) — every edit goes through `writeParam`, and their displays are
@@ -5796,12 +5634,8 @@
       scheduleRender(15);
     });
 
-    // Top actions
-    $('#btnOpen').addEventListener('click', openProject);
-    $('#btnSave').addEventListener('click', saveProject);
-
-    // Export PNG: the one export the backend exposes today (`save_rendered_png`).
-    $('#btnExport').addEventListener('click', () => exportPng());
+    // Open / Save / Export PNG / Render / Settings all live on the plate nameplate
+    // keys and the keyboard map (`?`); the old header buttons are gone.
 
     // `?` overlay: Esc / × / click outside close it.
     $('#helpClose').addEventListener('click', () => setHelpOverlay(false));
@@ -5809,8 +5643,7 @@
       if (e.target === $('#helpOverlay')) setHelpOverlay(false);
     });
 
-    // Settings dialog: gear button, Save / Reset, × / Escape and backdrop click.
-    $('#btnSettings').addEventListener('click', openSettings);
+    // Settings dialog: Save / Reset, × / Escape and backdrop click; opened by `S`.
     const settingsCloseX = $('#settingsCloseX');
     if (settingsCloseX) settingsCloseX.addEventListener('click', closeSettings);
     $('#settingsDialog').addEventListener('click', (e) => {
@@ -5824,8 +5657,7 @@
     $('#settingsReset').addEventListener('click', resetSettingsToDefaults);
     // #rackReset is a plate keycap wired in buildRackShell (onClick -> resetRackParams).
 
-    // `D` developer drawer: the status-bar toggle and its × close it.
-    $('#devToggle').addEventListener('click', () => setDevDrawer(!drawerOpen));
+    // `D` developer drawer: the plate DEV key and its × close it.
     $('#devClose').addEventListener('click', () => setDevDrawer(false));
 
     // Drawer sections are collapsible `<details>`: the debug canvas re-measures
@@ -6185,7 +6017,7 @@
       pathEl.textContent = truncateText(base, 22);
       pathEl.title = state.filePath || '';
     }
-    updateContextLabel();
+    updateRackContext();
     updateRackFacts();
   }
 
@@ -6509,7 +6341,7 @@
       if (!path) return;
       ext = sourceExt(path);
       if (ext === 'owb') {
-        showError('Refusing to save graph JSON over an .owb — use Show → Save for a project');
+        showError('Refusing to save graph JSON over an .owb — use SEQ → Save for a project');
         return;
       }
       if (ext === 'osc') {
@@ -6539,7 +6371,7 @@
     let frame;
     let defaultName;
     if (showSurface) {
-      // Show/Stage (C3): `project_frame_raw` records each project frame in the export
+      // SEQ/Stage (C3): `project_frame_raw` records each project frame in the export
       // slots, keyed by the scanner's `frameIndex` (the same number the meta carries).
       const meta = wbp().meta;
       if (!meta || !Number.isFinite(Number(meta.frameIndex))) {
@@ -6612,8 +6444,8 @@
   const wbp = () => state.project;
   const errText = (err) => (err && err.message) || String(err);
 
-  // Show feedback rides the status bar (`#footMsg`); failures also go to the shared
-  // error banner and the Stage badge (C9).
+  // SEQ feedback rides the SEQ status strip; failures also go to the shared error
+  // banner and the Stage badge (C9).
   function wbMsg(msg) {
     logUi(msg);
     // Success/status feedback flashes on the SEQ status strip, then returns to the
@@ -6643,7 +6475,7 @@
 
   function wbMarkDirty() {
     wbp().dirty = true;
-    updateContextLabel();
+    updateRackContext();
     refreshSeqStatus();
   }
 
@@ -6675,22 +6507,11 @@
     if (seqSurface) seqSurface.hidden = !state.workbench;
     if (rackUi.rocker) rackUi.rocker.setValue(state.workbench ? 'SEQ' : 'RACK');
     if (seqUi.rocker) seqUi.rocker.setValue(state.workbench ? 'SEQ' : 'RACK');
-    const modeBtn = $('#btnProjectView');
-    if (modeBtn) {
-      modeBtn.classList.toggle('show', state.workbench);
-      modeBtn.setAttribute('aria-checked', state.workbench ? 'true' : 'false');
-    }
-    updateContextLabel();
-    updateStatusContext();
+    updateRackContext();
     if (state.workbench) {
       // Do not keep the editor's playback loop rendering behind the workbench.
       if (state.playing) stopPlay(false);
       if (liveActive()) wbLiveStop(false);
-      setFootMsg(
-        wbp().doc
-          ? `Project ${wbp().doc.name} · ${wbp().doc.cues.length} cues · ${wbp().doc.totalBeats} beats`
-          : 'Project workbench — open a .owb'
-      );
       if (wbp().doc) {
         updateSeqDoc();
         renderProjectFrame(true);
@@ -6710,7 +6531,6 @@
       editState.fastSeekShown = false;
       updateRackSeekTag();
       setProjectMode();
-      setFootMsg(editorStatusLine());
       return renderNow();
     }
   }
@@ -6828,7 +6648,6 @@
     if (cue && wbp().selCue !== cue.index) {
       updateSeqSelection(cue.index);
     }
-    updateStatusContext();
     updateWbTransport();
     updateStageHud();
   }
@@ -7751,7 +7570,7 @@
 
   function updateSeqDoc() {
     if (!seqUi.built) return;
-    updateContextLabel();
+    updateRackContext();
     const doc = wbp().doc;
     const hint = $('#wbHint');
     if (!doc) {
@@ -8479,7 +8298,6 @@
     updateSeqDoc();
     updateWbLiveUi();
     wbMsg(`opened ${doc.path} — ${doc.cues.length} cues, ${doc.totalBeats} beats`);
-    setFootMsg(`Project ${doc.name} · ${doc.cues.length} cues · ${doc.totalBeats} beats`);
     await renderProjectFrame(true);
     wbRefreshLiveInputs();
     return true;
@@ -8525,7 +8343,6 @@
       };
       const next = await invoke('project_save', { path: target, edits });
       applyProjectDoc(next, { cueIndex: wbp().cue });
-      setFootMsg(`Saved ${next.path}`);
       wbMsg(`saved ${next.path} — bpm ${next.bpm}, ${next.cues.length} cues, ${next.triggers.length} trigger rows`);
       return true;
     } catch (err) {
@@ -8797,15 +8614,6 @@
   }
 
   function wireWorkbench() {
-    $('#btnProjectView').addEventListener('click', () => {
-      if (state.workbench) {
-        // Leaving the SEQ surface with unsaved edits asks first (J5).
-        if (!confirmDiscard()) return;
-        setWorkbench(false);
-      } else {
-        setWorkbench(true);
-      }
-    });
     $('#wbStage').addEventListener('click', () => enterStage('show'));
     $('#stageView').addEventListener('mousemove', () => {
       if (state.stage.active) noteStageInput();

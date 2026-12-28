@@ -661,3 +661,46 @@ RT-LOOPBACK {"blocks":4000,"samples":512,"min_us":0,"mean_us":8.091,"p95_us":16,
 The callback cost is the same with the show loaded as with no show at all (≈8 µs mean
 per 512-frame block, p95 16 µs): the audio thread copies and pushes, and the show never
 runs on it.
+
+---
+
+## GUI plate — live preview and interaction budgets (Linux host, 2026-12-27)
+
+Measured in headless Chromium at 1440×880 against the static `app/web` UI with a mock
+Tauri bridge (synthetic preview frames). Backend timings are mock-stamped; transport,
+draw and DOM timings are the real front-end path. 256² preview / 512² sim, scope look,
+60 fps target, 4 s playback window.
+
+**Live preview — 256² preview / 512² sim, scope look**
+
+| metric | budget | measured | ok |
+|---|---|---:|---|
+| frame period p50 / p95 | 16.7 ms / ≤ 20.8 ms (1.25× target) | **16.7 ms / 17.1 ms** (max 19.3 ms) | yes |
+| achieved fps | 60 fps | **59.90 sent, 60.15 drawn** | yes |
+| backend ms (mean) | ≤ 9 ms | 8.4 ms (mock backend) | mock |
+| transport/IPC ms (mean / median / p95) | ≤ 5 ms at 256² RGBA (262 KB) | **0.088 / 0.088 / 0.2 ms** | yes |
+| draw ms (mean / median / p95) | ≤ 2 ms | **0.097 / 0.10 / 0.2 ms** | yes |
+| bytes per frame | 262 144 (256² RGBA) | **262 144** | yes |
+| layouts / style recalcs | 0 / 0 per second | **0.0 / 0.0** | yes |
+| TaskDuration | ≤ 10 % of a core at 60 fps | **3.44 %** (137.7 ms / 4.0 s) | yes |
+| paused exposure edit → frame | ≤ 20 ms | 47.5 ms (LCD-entry / pointer edit; 30 ms look coalescing + exact frame) | **over** |
+| paused rotate edit → frame | ≤ 40 ms (fast seek) | **28.0 ms** (pointer drag, fast seek) | yes |
+
+Signal-class drag latency measured separately on `fit.margin` (24 single-move drags, all
+`fastSeek: true`): medians **19.1 / 18.9 / 20.6 ms**, max **35.3 ms** — inside the ≤ 40 ms
+fast-seek budget.
+
+**CC-modulated Rack (`--cc-probe`)**
+
+| metric | budget | measured | ok |
+|---|---|---:|---|
+| MIDI CC → visual change | ≤ 2 frames (33 ms) | echo path verified in the headless harness (arc/value follow, `MOD · SEEK` clears 300 ms after the last echo); numeric latency not timed — no MIDI input port in the headless environment | n/a |
+| MIDI CC → audible change | ≤ 1 audio block + 5 ms ramp | dry-run play thread only; hardware MIDI + audio check pending | n/a |
+
+**Reading.** The one over-budget row is the paused look edit: `writeParam` coalesces
+`look.*` edits for 30 ms before the exact frame, and the frame itself adds the mock's
+8 ms plus paint (47.5 ms total in this run). Signal-class edits take the fast-seek path
+and stay inside 40 ms (28 ms here, 14.0–22.0 ms per drag in the 24-sample run). The
+real backend, cpal output, MIDI input and a 512²-preview cadence are hardware checks for
+the laptop run; the per-frame budgets above are the front-end measurements the UI
+controls.

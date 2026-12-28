@@ -3,7 +3,7 @@
    Restyles the Render sheet, the Settings sheet, the `?` key map overlay, the
    `D` developer drawer and the shared error banner onto the light anodized
    plate material (plate.css tokens). Behaviour, ids and fields are unchanged:
-   this sheet is presentation only, loaded after styles.css.
+   this sheet is presentation only.
    ========================================================================== */
 
 /* ---- overlay backdrop + plate card --------------------------------------- */
@@ -404,6 +404,11 @@
 
 .dl-card .segmented button:hover {
   color: #0d1b31;
+}
+
+.dl-card .segmented.compact button {
+  padding: 4px 7px;
+  font-size: 9.5px;
 }
 
 .dl-card .segmented button.active {
@@ -1359,6 +1364,13 @@
 .devdrawer .guide-dot.amber { background: #b06a00; }
 
 /* debug trace */
+.devdrawer .pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
 .devdrawer .pane-debug {
   flex: none;
   min-height: 0;
@@ -1395,6 +1407,7 @@
 }
 
 .devdrawer .debug-wrap {
+  position: relative;
   flex: none;
   height: 280px;
   min-height: 280px;
@@ -1403,6 +1416,7 @@
   background: radial-gradient(circle at 50% 50%, #1c2429 0%, #0c1012 74%, #070a0b 100%);
   box-shadow: inset 0 0 30px rgba(0, 0, 0, .65), 0 1px 0 rgba(255, 255, 255, .4);
   overflow: hidden;
+  cursor: crosshair;
 }
 
 .devdrawer .debug-wrap canvas {
