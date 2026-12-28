@@ -7234,7 +7234,7 @@ mod tests {
         assert_eq!(look.halo, crystal.halo, "unpatched field seeded from the oscillation");
         assert_eq!(look.slow_frac, crystal.slow_frac);
         assert_eq!(look.slow_tau_ms, crystal.slow_tau_ms);
-        let motion = scene.motion.expect("scene motion is carried");
+        let motion = scene.motion.clone().expect("scene motion is carried");
         assert_eq!(motion.mode, "spin");
         assert_eq!(motion.period_beats, 6.0);
         assert_eq!(motion.amp, crystal.motion_amp, "unpatched field seeded from the oscillation");
@@ -7276,7 +7276,7 @@ mod tests {
         assert_eq!(look.exposure, 4.5, "unpatched exposure kept");
         assert_eq!(look.bloom, 0.4);
         assert_eq!(look.halo, 0.12);
-        let motion = saved.scenes[0].motion.expect("motion");
+        let motion = saved.scenes[0].motion.clone().expect("motion");
         assert_eq!(motion.mode, "spin", "unpatched mode kept");
         assert_eq!(motion.period_beats, 6.0);
         assert_eq!(motion.amp, 0.25);
@@ -7571,7 +7571,7 @@ mod tests {
         assert_eq!(look.slow_frac, 0.06);
         assert_eq!(look.slow_tau_ms, doc.oscillations[0].slow_tau_ms);
         assert_eq!(look.bloom, doc.oscillations[0].bloom);
-        let motion = scene.motion.expect("motion");
+        let motion = scene.motion.clone().expect("motion");
         assert_eq!(motion.mode, "sway");
         assert_eq!(motion.period_beats, 3.0);
         assert_eq!(motion.amp, 0.3);
