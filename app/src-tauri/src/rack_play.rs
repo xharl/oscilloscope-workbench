@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -146,7 +146,9 @@ pub struct RackPlayStatus {
     pub dropouts: u64,
     /// Device underrun samples since the run started (`0` in dry mode).
     pub underruns: u64,
-    /// A run that ended by itself leaves its error here; `None` while healthy.
+    /// A run that ended by itself leaves its error here; a `rack_play_update` snapshot
+    /// the runner refused (a bad bed path, a `stream` source) is reported here too while
+    /// the last good request keeps playing. `None` while healthy.
     pub error: Option<String>,
     /// The mixer state in force for the run.
     pub mix: RackPlayMix,
@@ -175,6 +177,16 @@ impl Default for RackPlayStatus {
 
 // ---------------------------------------------------------------------------
 // Pure helpers
+
+/// Lock `mutex`, recovering from a poisoned lock instead of treating it as absent: a
+/// panicked holder leaves a valid snapshot behind, and reporting a stopped run on a live
+/// player (or silently dropping a `rack_play_update`) is worse than reading it.
+fn lock_slot<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
 
 #[inline]
 fn finite(v: f32) -> f32 {
@@ -270,8 +282,10 @@ pub(crate) struct RackRunner {
     mix_file: Option<String>,
     /// Channel B input device of the current snapshot (`source = stream`).
     mix_device: Option<String>,
-    /// The loaded stereo WAV bed and the path it was loaded from.
-    bed: Option<(String, MusicBed)>,
+    /// The loaded stereo WAV bed with the path and stream rate it was loaded for
+    /// (`(path, fs bits, bed)`): a rate change reloads it, like the project engine's
+    /// `mix_bed_for`.
+    bed: Option<(String, u64, MusicBed)>,
     /// The 5 ms gain ramp.
     gains: RampedGains,
     /// The compiled plan and the graph JSON it was compiled from.
@@ -379,11 +393,15 @@ impl RackRunner {
                 if path.is_empty() {
                     return Err("rack: mix file path is empty".to_string());
                 }
-                let cached = matches!(&self.bed, Some((cached, _)) if cached == path);
+                let cached = matches!(
+                    &self.bed,
+                    Some((cached_path, cached_fs, _))
+                        if cached_path == path && *cached_fs == fs.to_bits()
+                );
                 if !cached {
                     let bed = MusicBed::load(Path::new(path), fs)
                         .map_err(|err| format!("rack: mix file {err}"))?;
-                    self.bed = Some((path.to_string(), bed));
+                    self.bed = Some((path.to_string(), fs.to_bits(), bed));
                 }
             }
         }
@@ -449,7 +467,7 @@ impl RackRunner {
             self.gains.set(target);
         }
         let music: &[f32] = match (&self.source, self.bed.as_ref()) {
-            (MixSource::File, Some((_, bed))) => bed.frame(k, frame.n),
+            (MixSource::File, Some((_, _, bed))) => bed.frame(k, frame.n),
             _ => &[],
         };
         mix_ramped(&mut frame.xy, music, &mut self.gains);
@@ -741,26 +759,47 @@ fn rack_play_thread(
 
     // The frame grid: frame n (0-based from the start) is due at max(0, n - lead) . dt.
     // The lead prefills the device ring; the ring wait paces a slower device.
-    let dt = f64::from(runner.n) / runner.fs;
-    let lead_frames: u64 = if dry {
+    let mut dt = f64::from(runner.n) / runner.fs;
+    let mut lead_frames: u64 = if dry {
         0
     } else {
         (LEAD_S / dt).round().max(0.0) as u64
     };
-    let start = Instant::now();
+    let mut start = Instant::now();
     let mut k = from_frame;
     let mut written = 0u64;
     let mut error: Option<String> = None;
+    // A snapshot the runner refused (a bad bed path typed mid-run, a `stream` source) is
+    // reported in the status; the last good request keeps playing.
+    let mut update_error: Option<String> = None;
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             break;
         }
         // Snapshot swap at the frame boundary.
-        let pending = shared.pending.lock().ok().and_then(|mut slot| slot.take());
+        let pending = {
+            let mut slot = lock_slot(&shared.pending);
+            slot.take()
+        };
         if let Some(request) = pending {
-            if let Err(err) = runner.update(request) {
-                error = Some(err);
-                break;
+            match runner.update(request) {
+                Ok(()) => {
+                    update_error = None;
+                    // The frame length / rate may have changed: pace the new grid and
+                    // rebase the origin so the frames already written keep their time.
+                    let new_dt = f64::from(runner.n) / runner.fs;
+                    if (new_dt - dt).abs() > f64::EPSILON {
+                        dt = new_dt;
+                        lead_frames = if dry {
+                            0
+                        } else {
+                            (LEAD_S / dt).round().max(0.0) as u64
+                        };
+                        let due = (written as f64 - 1.0 - lead_frames as f64).max(0.0);
+                        start = Instant::now() - Duration::from_secs_f64(due * dt);
+                    }
+                }
+                Err(err) => update_error = Some(err),
             }
         }
         runner.set_muted(shared.muted.load(Ordering::Relaxed));
@@ -789,7 +828,7 @@ fn rack_play_thread(
             sink.buffered_ms(),
             sink.dropouts(),
             sink.underruns(),
-            None,
+            update_error.clone(),
         );
         status.muted = shared.muted.load(Ordering::Relaxed);
         publish_status(&shared, status);
@@ -870,10 +909,7 @@ impl RackPlayHandle {
             .spawn(move || rack_play_thread(request, options, thread_shared, ready_tx, thread_cc))
             .map_err(|err| format!("rack: cannot spawn the play thread: {err}"))?;
         {
-            let mut slot = self
-                .slot
-                .lock()
-                .map_err(|_| "rack player unavailable".to_string())?;
+            let mut slot = lock_slot(&self.slot);
             slot.shared = Some(Arc::clone(&shared));
             slot.thread = Some(thread);
         }
@@ -893,10 +929,14 @@ impl RackPlayHandle {
     /// Replace the request snapshot; the thread adopts it at the next frame boundary.
     /// A no-op when no run is active.
     fn update(&self, request: RackRequest) -> RackPlayStatus {
-        let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
+        let shared = lock_slot(&self.slot).shared.clone();
         if let Some(shared) = shared {
-            if let Ok(mut pending) = shared.pending.lock() {
-                *pending = Some(request);
+            // Only a live run can consume a snapshot: a stopped slot keeps its last
+            // snapshot for `status`, and a pending request written into it would never
+            // be read (or worse, read by a later run as an update).
+            let running = lock_slot(&shared.status).running;
+            if running {
+                *lock_slot(&shared.pending) = Some(request);
             }
         }
         self.status()
@@ -905,13 +945,11 @@ impl RackPlayHandle {
     /// Set the live mute flag (the loop zeros the output through the 5 ms ramp and keeps
     /// the frame counter running) and return the status.
     fn set_muted(&self, muted: bool) -> RackPlayStatus {
-        let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
+        let shared = lock_slot(&self.slot).shared.clone();
         match shared {
             Some(shared) => {
                 shared.muted.store(muted, Ordering::Release);
-                if let Ok(mut status) = shared.status.lock() {
-                    status.muted = muted;
-                }
+                lock_slot(&shared.status).muted = muted;
                 self.status()
             }
             None => {
@@ -924,9 +962,9 @@ impl RackPlayHandle {
 
     /// Stop the run (if any), join its thread and return the last snapshot.
     fn stop(&self) -> RackPlayStatus {
-        let (shared, thread) = match self.slot.lock() {
-            Ok(mut slot) => (slot.shared.clone(), slot.thread.take()),
-            Err(_) => (None, None),
+        let (shared, thread) = {
+            let mut slot = lock_slot(&self.slot);
+            (slot.shared.clone(), slot.thread.take())
         };
         if let Some(shared) = &shared {
             shared.stop.store(true, Ordering::Relaxed);
@@ -937,22 +975,16 @@ impl RackPlayHandle {
         if let Some(shared) = &shared {
             // After the join no thread can publish again: a snapshot still claiming
             // `running: true` (a panic in the backend) must not outlive the run.
-            if let Ok(mut status) = shared.status.lock() {
-                status.running = false;
-            }
+            lock_slot(&shared.status).running = false;
         }
         self.status()
     }
 
     /// The last snapshot; `running: false` once the thread has ended.
     fn status(&self) -> RackPlayStatus {
-        let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
+        let shared = lock_slot(&self.slot).shared.clone();
         match shared {
-            Some(shared) => shared
-                .status
-                .lock()
-                .map(|status| status.clone())
-                .unwrap_or_default(),
+            Some(shared) => lock_slot(&shared.status).clone(),
             None => RackPlayStatus::default(),
         }
     }

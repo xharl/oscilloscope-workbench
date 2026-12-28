@@ -130,7 +130,7 @@ Channel B is silent; the mixer is a straight wire from the generator. UI: `B gai
 
 ### 2.2 `file`
 A stereo WAV **bed**, the Show/`--music` semantics: `MusicBed::load(path, 96 kHz)` once per
-path (cached by path in the worker, like the Show's `music_bed_for`), frame `k` takes
+`(path, sample rate)` in the worker (the Show's `mix_bed_for` rule), frame `k` takes
 samples `k·n .. k·n+n`.
 
 - The bed is indexed by the **absolute frame counter** `k` of the run / render; it does
@@ -496,8 +496,9 @@ CaptureStatus { device, rate, channels, bufferedMs, underruns, overruns }`, `clo
 
 - `owb-dsp::mix`: each law's table in §1, endpoints (1,0)/(0,1) for all laws,
   `db_to_gain` (0 dB → 1.0, −6.0206 dB → 0.5, +6.0206 dB → 2.0, −60 dB → 0.0, −80 → 0.0,
-  NaN → 0.0), `rack_gains` identity at 0 dB / xfade 0 for every law, `has_b = false` ⇒
-  `SHAPE_ONLY` for any fader, per-channel mapping (B left → X), law switch as a ramp
+  NaN → 0.0), `rack_gains` identity at 0 dB / xfade 0 for every law, `has_b = false`
+  ignores the fader (`a = 1`, `b = 0`: channel A keeps its own gain for any law and any
+  fader position), per-channel mapping (B left → X), law switch as a ramp
   target.
 - `owb-project::osc`: `.osc` round-trip without `mix` writes no key and keeps old files
   byte-identical; with `mix` round-trips all eight fields (incl. `mute`); a `mix` block

@@ -289,6 +289,7 @@
     var knobEl = el('div', 'pl-knob pl-knob--' + size);
     knobEl.setAttribute('role', 'slider');
     knobEl.setAttribute('tabindex', '0');
+    knobEl.setAttribute('aria-orientation', 'vertical');
     knobEl.setAttribute('aria-valuemin', String(min));
     knobEl.setAttribute('aria-valuemax', String(max));
     knobEl.setAttribute('aria-label', String(desc.label || desc.id || 'value'));
@@ -880,8 +881,13 @@
     var lastRight = null;
     var editing = false;
     var inputEl = null;
-    var commitHandler = typeof desc.onCommit === 'function' ? desc.onCommit : null;
-    var cancelHandler = typeof desc.onCancel === 'function' ? desc.onCancel : null;
+    var defaultCommit = typeof desc.onCommit === 'function' ? desc.onCommit : null;
+    var defaultCancel = typeof desc.onCancel === 'function' ? desc.onCancel : null;
+    // Handlers of the current entry session. `typeValue` may override them for one
+    // session; the reset at the end of `finishEdit` keeps a session's callback from
+    // becoming the click-to-edit handler of every later edit.
+    var commitHandler = defaultCommit;
+    var cancelHandler = defaultCancel;
     var editable = desc.editable !== false;
 
     function setKey(text) {
@@ -987,6 +993,8 @@
       } else if (cancelHandler) {
         cancelHandler();
       }
+      commitHandler = defaultCommit;
+      cancelHandler = defaultCancel;
     }
 
     root.addEventListener('click', function () {
@@ -999,8 +1007,11 @@
       if (editing) finishEdit(false);
       if (typeof opts.onCommit === 'function') commitHandler = opts.onCommit;
       else if (opts.onCommit === null) commitHandler = null;
+      else commitHandler = defaultCommit;
       if (opts.onCancel !== undefined) {
         cancelHandler = typeof opts.onCancel === 'function' ? opts.onCancel : null;
+      } else {
+        cancelHandler = defaultCancel;
       }
       startEdit(opts.initial !== undefined ? opts.initial : curValue);
       return handle;
@@ -1060,6 +1071,7 @@
     var h2 = null;
     var titleText = null;
     var chipEl = null;
+    var errorChip = false;
 
     function buildHeader() {
       header = el('header', 'pl-ph');
@@ -1099,6 +1111,7 @@
         var next = makeChip(chip);
         if (chipEl) chipEl.remove();
         chipEl = next;
+        errorChip = false;
         if (chipEl) header.appendChild(chipEl);
         return handle;
       },
@@ -1106,8 +1119,15 @@
         var on = !!b;
         toggleClass(sec, 'is-error', on);
         if (on && !chipEl) {
+          ensureHeader();
           chipEl = makeChip('ERROR');
-          if (chipEl && header) header.appendChild(chipEl);
+          errorChip = Boolean(chipEl);
+          if (chipEl) header.appendChild(chipEl);
+        } else if (!on && chipEl && errorChip) {
+          // Clearing the error removes the chip it added (a descriptor chip stays).
+          chipEl.remove();
+          chipEl = null;
+          errorChip = false;
         }
         return handle;
       }
@@ -1241,7 +1261,6 @@
       return handle;
     }
 
-    setChin(leftText, rightText);
     var handle = {
       el: root,
       bezel: bezel,
@@ -1249,6 +1268,7 @@
       chin: chin,
       setChin: setChin
     };
+    setChin(leftText, rightText);
     return handle;
   }
 

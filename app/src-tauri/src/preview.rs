@@ -59,6 +59,9 @@ const MAX_FPS: f64 = 240.0;
 const ACK_TIMEOUT: Duration = Duration::from_millis(750);
 /// Upper bound of one condvar wait slice (keeps the stop flag responsive).
 const MAX_WAIT: Duration = Duration::from_millis(250);
+/// Cool-down before a halted loop (a failed preview job) retries on its own, so one
+/// transient failure cannot freeze the preview until the next snapshot edit.
+const HALT_RETRY: Duration = Duration::from_millis(1000);
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -99,6 +102,11 @@ pub struct PreviewRequest {
     /// ticks at `fps`. `false`: one frame per snapshot update, on demand.
     #[serde(default)]
     pub playing: bool,
+    /// Transport loop for the Rack surface: `true` (the default, and what an older
+    /// payload means) wraps the frame counter at `loopFrames`; `false` stops after the
+    /// last frame (`LOOP` off). The project surface carries its loop in the document.
+    #[serde(default = "default_true")]
+    pub loop_play: bool,
     /// Composite raster of the preview frame.
     #[serde(default = "default_res")]
     pub preview_res: u32,
@@ -128,6 +136,10 @@ pub struct PreviewRequest {
 
 fn default_fps() -> f64 {
     DEFAULT_FPS
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_res() -> u32 {
@@ -210,6 +222,10 @@ pub struct PreviewFrame {
     pub bpm: f64,
     pub total_beats: f64,
     pub looping: bool,
+    /// Document mixer gains the frame carries (`[shape_x, shape_y, music_l, music_r]`),
+    /// when the surface knows them (a `.owb` frame through the document mixer); `None`
+    /// lets the header fall back to the snapshot-derived echo.
+    pub gains: Option<[f32; 4]>,
 }
 
 /// One preview render job for the engine worker.
@@ -264,16 +280,25 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(FrameHeader, &[u8]), String> {
     Ok((header, pixels))
 }
 
+/// Convert an RGB8 buffer to RGBA8 (`a = 255`) into `out`, reusing its allocation (the
+/// preview thread converts one frame per tick, so a fresh buffer per frame was pure
+/// churn). A trailing partial pixel is ignored.
+pub fn rgb8_to_rgba8_into(rgb: &[u8], out: &mut Vec<u8>) {
+    let px = rgb.len() / 3;
+    out.clear();
+    out.resize(px * 4, 255);
+    for (i, chunk) in rgb.chunks_exact(3).enumerate() {
+        let o = i * 4;
+        out[o] = chunk[0];
+        out[o + 1] = chunk[1];
+        out[o + 2] = chunk[2];
+    }
+}
+
 /// Convert an RGB8 buffer to RGBA8 (`a = 255`). A trailing partial pixel is ignored.
 pub fn rgb8_to_rgba8(rgb: &[u8]) -> Vec<u8> {
-    let px = rgb.len() / 3;
-    let mut out = Vec::with_capacity(px * 4);
-    for chunk in rgb.chunks_exact(3) {
-        out.push(chunk[0]);
-        out.push(chunk[1]);
-        out.push(chunk[2]);
-        out.push(255);
-    }
+    let mut out = Vec::new();
+    rgb8_to_rgba8_into(rgb, &mut out);
     out
 }
 
@@ -461,6 +486,8 @@ fn advance_beat(beat: f64, dt: Duration, clock: (f64, f64, bool)) -> (f64, bool)
     } else {
         120.0
     };
+    // A stalled preview (window hidden, debugger) clamps its catch-up at 0.5 s: the beat
+    // silently loses the excess instead of leaping ahead.
     let dt = dt.as_secs_f64().clamp(0.0, 0.5);
     let mut next = beat + dt * bpm / 60.0;
     let mut ended = false;
@@ -527,6 +554,7 @@ impl Engine {
                     bpm,
                     total_beats: 0.0,
                     looping: true,
+                    gains: None,
                 })
             }
             PreviewJob::Project { path, req } => {
@@ -558,6 +586,7 @@ impl Engine {
                     bpm: meta.bpm,
                     total_beats: meta.total_beats,
                     looping: meta.looping,
+                    gains: meta.gains,
                 })
             }
         }
@@ -739,6 +768,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
     let mut last_playing = false;
     let mut pending_paused = false;
     let mut halted = false;
+    let mut halted_until: Option<Instant> = None;
 
     let mut next_frame = 0u64;
     let mut next_beat = 0.0f64;
@@ -747,9 +777,17 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
     let mut last_project_beat: Option<f64> = None;
     let mut last_beat_at = Instant::now();
     let mut proj_clock = (120.0f64, 0.0f64, true);
+    // One RGBA scratch buffer for the whole loop (the RGB8→RGBA8 conversion reuses it).
+    let mut rgba_buf: Vec<u8> = Vec::new();
 
     loop {
         let now = Instant::now();
+        // A halted loop (a failed job) retries after its cool-down, so a transient failure
+        // cannot freeze the preview until the next snapshot edit.
+        if halted && halted_until.is_some_and(|at| now >= at) {
+            halted = false;
+            halted_until = None;
+        }
         let mut action: Option<Action> = None;
         {
             let mut st = lock(&inner.state);
@@ -766,13 +804,14 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                     in_flight = None;
                 }
             }
-            let mut wait = Duration::from_millis(250);
+            let mut wait = MAX_WAIT;
             if let Some(snap) = st.snapshot.clone() {
                 let updated = st.revision != revision_seen;
                 let playing_snapshot = snap.playing;
                 if updated {
                     revision_seen = st.revision;
                     halted = false;
+                    halted_until = None;
                     period = target_period(snap.fps);
                     let was_playing = last_playing;
                     let jumped = match snap.surface {
@@ -823,11 +862,19 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                     } else {
                         match snap.surface {
                             PreviewSurface::Rack => {
+                                // LOOP off holds the last frame: the thread stops ticking
+                                // itself instead of wrapping behind the front end's back.
+                                let loop_frames = snap
+                                    .rack
+                                    .as_ref()
+                                    .map(|r| r.loop_frames.max(1))
+                                    .unwrap_or(120);
+                                let end_after = !snap.loop_play && next_frame + 1 >= loop_frames;
                                 action = Some(Action {
                                     snap,
                                     frame: next_frame,
                                     beat: 0.0,
-                                    end_after: false,
+                                    end_after,
                                 });
                             }
                             PreviewSurface::Project => {
@@ -879,6 +926,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                     "render worker unavailable",
                 )));
                 halted = true;
+                halted_until = Some(now + HALT_RETRY);
                 last_playing = false;
                 pending_paused = false;
                 continue;
@@ -904,6 +952,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                         "preview: rack snapshot carries no rack request",
                     )));
                     halted = true;
+                    halted_until = Some(now + HALT_RETRY);
                     last_playing = false;
                     pending_paused = false;
                     continue;
@@ -933,6 +982,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                         "preview: project snapshot carries no project request",
                     )));
                     halted = true;
+                    halted_until = Some(now + HALT_RETRY);
                     last_playing = false;
                     pending_paused = false;
                     continue;
@@ -948,25 +998,32 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
             Err(msg) => {
                 let _ = channel.send(InvokeResponseBody::Json(error_note(&msg)));
                 halted = true;
+                halted_until = Some(now + HALT_RETRY);
                 last_playing = false;
                 pending_paused = false;
                 continue;
             }
         };
-        let (width, rgba) = if frame.rgb {
-            (frame.width, rgb8_to_rgba8(&frame.bytes))
+        let width = if frame.rgb {
+            rgb8_to_rgba8_into(&frame.bytes, &mut rgba_buf);
+            frame.width
         } else {
             match png_to_rgba(&frame.bytes) {
-                Ok((w, rgba)) => (w, rgba),
+                Ok((w, rgba)) => {
+                    rgba_buf = rgba;
+                    w
+                }
                 Err(msg) => {
                     let _ = channel.send(InvokeResponseBody::Json(error_note(&msg)));
                     halted = true;
+                    halted_until = Some(now + HALT_RETRY);
                     last_playing = false;
                     pending_paused = false;
                     continue;
                 }
             }
         };
+        let rgba: &[u8] = &rgba_buf;
         let sent_at = Instant::now();
         meter.record(started.elapsed());
         let header = FrameHeader {
@@ -978,7 +1035,17 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
             sim_res: frame.sim_res,
             preview_res: width,
             image_bytes: rgba.len().min(u32::MAX as usize) as u32,
-            gains: header_gains(&action.snap),
+            gains: frame
+                .gains
+                .map(|g| {
+                    [
+                        f64::from(g[0]),
+                        f64::from(g[1]),
+                        f64::from(g[2]),
+                        f64::from(g[3]),
+                    ]
+                })
+                .unwrap_or_else(|| header_gains(&action.snap)),
             mute: action.snap.mute,
             cc: Vec::new(),
             playing: action.snap.playing && !action.end_after && !halted,
@@ -992,11 +1059,12 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
             bpm: frame.bpm,
             looping: frame.looping,
         };
-        let payload = match encode_frame(&header, &rgba) {
+        let payload = match encode_frame(&header, rgba) {
             Ok(payload) => payload,
             Err(msg) => {
                 let _ = channel.send(InvokeResponseBody::Json(error_note(&msg)));
                 halted = true;
+                halted_until = Some(now + HALT_RETRY);
                 last_playing = false;
                 pending_paused = false;
                 continue;
@@ -1021,7 +1089,10 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 proj_clock = (frame.bpm, frame.total_beats, frame.looping);
                 last_project_beat = Some(action.beat);
                 next_beat = action.beat;
-                last_beat_at = sent_at;
+                // The beat was computed for the tick time `now` (see `advance_beat` above);
+                // anchoring it at `sent_at` (after the render) lost the render time from
+                // every frame and made the preview transport run slow.
+                last_beat_at = now;
                 fresh_beat = false;
             }
         }

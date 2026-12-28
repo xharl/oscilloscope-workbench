@@ -733,8 +733,11 @@
       previewRes,
       simRes,
       values: { ...state.paramValues },
-      hasB: state.mix.source === 'file' || state.mix.source === 'stream',
+      hasB: state.mix.source === 'file',
       mute: Boolean(state.mix.mute),
+      // LOOP off: the preview thread stops on the last frame instead of wrapping it
+      // behind the front end's back (the project surface loops from its document).
+      loopPlay: surface === 'rack' ? Boolean(state.loop) : true,
     };
     if (surface === 'rack') {
       const custom = Boolean(state.customGraph);
@@ -961,7 +964,10 @@
       text = `audio: preview only \u00b7 ${Math.round(Number(state.preview.playFps) || 10)} fps`;
     }
     if (el.textContent !== text) el.textContent = text;
-    const title = rp.error ? rp.error : (rp.status && rp.status.device ? String(rp.status.device) : '');
+    // A rejected `rack_play_update` (a bad bed path typed mid-run) rides in the status
+    // error while the run keeps playing; show it in the line's title as the tooltip.
+    const statusErr = rp.error || (rp.status && rp.status.error) || '';
+    const title = statusErr || (rp.status && rp.status.device ? String(rp.status.device) : '');
     if (el.title !== title) el.title = title;
     el.classList.toggle('is-muted', text === 'muted');
   }
@@ -2583,13 +2589,19 @@
   }
 
   function setParamUiValue(spec, value) {
-    syncStaticControl(spec, value);
+    // A live CC echo owns the displayed value while its controller is moving: the
+    // registry store (`state.paramValues`) keeps the document value, so nothing here
+    // bakes the transient CC value in (an unbind, or any later edit request, sees the
+    // document value again).
+    const echo = ccUi.echo[spec.id];
+    const shown = echo != null && Number.isFinite(Number(echo)) ? Number(echo) : value;
+    syncStaticControl(spec, shown);
     const controls = paramControls.get(spec.id);
-    if (controls) for (const { el, out } of controls) setControlValue(spec, el, out, value);
+    if (controls) for (const { el, out } of controls) setControlValue(spec, el, out, shown);
     const pc = plateControls.get(spec.id);
     if (pc) {
-      if (pc.kind === 'knob') pc.handle.setValue(Number(value));
-      else if (pc.kind === 'switch') pc.handle.setIndex(discreteIndex(spec, value));
+      if (pc.kind === 'knob') pc.handle.setValue(Number(shown));
+      else if (pc.kind === 'switch') pc.handle.setIndex(discreteIndex(spec, shown));
     }
     updateRackFacts();
   }
@@ -2876,7 +2888,10 @@
   }
 
   function paramValueOf(spec) {
-    const raw = state.paramValues[spec.id];
+    // The live CC echo wins for display (see `applyCcEcho`); the store keeps the
+    // document value.
+    const echo = ccUi.echo[spec.id];
+    const raw = echo != null && Number.isFinite(Number(echo)) ? echo : state.paramValues[spec.id];
     return Number.isFinite(Number(raw)) ? Number(raw) : Number(spec.default);
   }
 
@@ -3202,19 +3217,25 @@
   }
 
   // The `RenderRequest` mixer fields for the Rack preview/render snapshot: channel A's
-  // gain pair (`mixShape`), channel B's (`mixMusic`) and the bed path (`music`). `null`
-  // means generator-only (a stream source is not mixed in v1). `mixFrame` stays unset so
-  // the engine reads the bed at the request's own frame and a playing loop advances in
-  // step; mute sends zero pairs and no bed, which the tube draws as the flat trace.
+  // gain pair (`mixShape`), channel B's (`mixMusic`) and the bed path (`music`). A stream
+  // source carries channel A's gain with no bed (the bed is the play thread's, and
+  // channel B of a stream is not mixed in v1). `mixFrame` stays unset so the engine
+  // reads the bed at the request's own frame and a playing loop advances in step; mute
+  // sends zero pairs and no bed, which the tube draws as the flat trace.
   function mixPreviewFields() {
     const mix = state.mix || { source: 'none', path: '', device: '', mute: false };
-    if (mix.source === 'stream' && !mix.mute) return null;
+    // Channel B is a file bed (or a stream, in the play thread): the preview carries
+    // channel A's gain for every source, and channel B only when a bed is attached.
+    const hasB = mix.source === 'file';
     const pair = mixFaderPair(mixLawName(), paramNumber('mix.xfade', 0));
     const gA = mixDbToGain(paramNumber('mix.gain_a', 0));
     const gB = mixDbToGain(paramNumber('mix.gain_b', 0));
-    const hasBed = !mix.mute && mix.source === 'file' && Boolean(mix.path);
+    const hasBed = !mix.mute && hasB && Boolean(mix.path);
+    // With no channel B the fader has nothing to cross to: channel A plays at its own
+    // gain, exactly as `owb_dsp::mix::rack_gains` computes it.
+    const a = hasB ? pair.a : 1;
     const fields = {
-      mixShape: mix.mute ? [0, 0] : [gA * pair.a, gA * pair.a],
+      mixShape: mix.mute ? [0, 0] : [gA * a, gA * a],
       mixMusic: mix.mute || !hasBed ? [0, 0] : [gB * pair.b, gB * pair.b],
     };
     if (hasBed) fields.music = mix.path;
@@ -4075,6 +4096,9 @@
       const clamped = await invoke('set_param', { id: spec.id, value: raw });
       if (paramSeq.get(spec.id) !== seq) return null;
       state.paramValues[spec.id] = clamped;
+      // A manual edit takes the knob back from a live CC echo (the next CC message
+      // echoes again); an unbind has already cleared it.
+      delete ccUi.echo[spec.id];
       setParamUiValue(spec, clamped);
       applyParamToRenderState(spec.id, clamped);
       // CC edits are moving edits too: fastSeek while the CC stream is live.
@@ -4622,7 +4646,6 @@
       if (ccUi.echo[id] === value) continue;
       ccUi.echo[id] = value;
       changed = true;
-      state.paramValues[id] = value;
       const pc = plateControls.get(id);
       if (pc && pc.kind === 'knob' && pc.handle && typeof pc.handle.setValue === 'function') {
         pc.handle.setValue(value, { raw: true });
@@ -6682,7 +6705,7 @@
     if (seqUi.loopKey) seqUi.loopKey.setDisabled(disabled || !wbp().doc);
     if (seqUi.quantKey) seqUi.quantKey.setDisabled(disabled || !wbp().doc);
     // Cue-field writes are refused while a live run owns the transport.
-    seqSetCueControlsDisabled(disabled || !wbp().doc, disabled);
+    seqSetCueControlsDisabled(disabled || !wbp().doc);
     const start = $('#wbLiveStart');
     const stop = $('#wbLiveStop');
     if (start) start.disabled = disabled || !wbp().doc;
@@ -7793,6 +7816,8 @@
       ops = item.build();
     } catch (err) {
       wbShowError(errText(err));
+      // The build threw for this item only: keep draining what is queued behind it.
+      if (seqEdits.pending.size) flushSeqEdits();
       return;
     }
     if (!ops || !ops.length) {

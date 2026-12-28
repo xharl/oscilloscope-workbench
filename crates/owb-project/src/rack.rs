@@ -947,12 +947,13 @@ mod tests {
                 owb_dsp::mix::rack_gains(0.0, 0.0, 0.5, law, true, false),
                 "law index {idx} selects {law:?}"
             );
-            // Channel B absent forces the music gains to 0 whatever the fader says.
+            // Channel B absent ignores the fader: the shape gain is channel A's alone.
             let gains = mix_gains(&values, false);
             assert_eq!(gains.music, [0.0, 0.0], "has_b = false: {law:?}");
             assert_eq!(
-                gains.shape[0],
-                owb_dsp::mix::rack_gains(0.0, 0.0, 0.5, law, true, false).shape[0]
+                gains.shape,
+                [1.0, 1.0],
+                "has_b = false ignores xfade at 0 dB: {law:?}"
             );
         }
 

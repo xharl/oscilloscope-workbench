@@ -298,6 +298,9 @@ fn cue_scene_variant(
                     )
                 })?;
             }
+            // Motion ids are applied through `SceneState::motion_spec` below; an id with no
+            // graph or motion home, or one whose node this graph lacks, is a deliberate
+            // no-op (see the type docs) rather than an error.
             Some(crate::targets::ParamTarget::Motion(_)) | None => {}
         }
     }
@@ -884,6 +887,9 @@ struct MorphCache {
     plan: MorphPlan,
 }
 
+/// `[shape_x, shape_y, music_l, music_r]` of the identity gains (`MixGains::SHAPE_ONLY`).
+const SHAPE_ONLY_GAINS: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+
 /// One project, compiled: the engine behind `frame_at`.
 #[derive(Debug)]
 pub struct ProjectEngine {
@@ -906,6 +912,11 @@ pub struct ProjectEngine {
     /// The document mixer notes (`stream` is Rack-only; `mute` silences the output), one
     /// line per oscillation for the caller to print once per project.
     mix_notes: Vec<String>,
+    /// The mixer gains applied to the last frame [`ProjectEngine::frame_at`] rendered,
+    /// `[shape_x, shape_y, music_l, music_r]` — the identity gains when the cue's
+    /// oscillation has no mix block (or a mute/idle one). The editor echoes it in the
+    /// frame header so the HUD shows what the document mixer actually applied.
+    last_mix: [f32; 4],
 }
 
 impl ProjectEngine {
@@ -979,7 +990,15 @@ impl ProjectEngine {
             morph_plan_builds: 0,
             mix_bed: None,
             mix_notes,
+            last_mix: SHAPE_ONLY_GAINS,
         })
+    }
+
+    /// The mixer gains applied to the last frame [`ProjectEngine::frame_at`] rendered,
+    /// `[shape_x, shape_y, music_l, music_r]`: the identity gains `[1, 1, 0, 0]` when the
+    /// cue's oscillation carries no mixer block (or one that leaves the signal untouched).
+    pub fn last_mix_gains(&self) -> [f32; 4] {
+        self.last_mix
     }
 
     /// The project the engine was built from.
@@ -1144,8 +1163,9 @@ impl ProjectEngine {
     /// `k·n .. k·n+n` at the oscillation's local frame index `k` (and `&[]` for `none` /
     /// `stream`, which carries no channel B offline); the four registry rules become the
     /// gains through `owb_dsp::mix::rack_gains` (`has_b` tells it whether channel B exists,
-    /// `mute` zeroes all four gains) and `mix_into` writes the sum. The channel-A gain and
-    /// the crossfade law therefore apply even with no channel B, exactly as in the Rack.
+    /// `mute` zeroes all four gains) and `mix_into` writes the sum. With no channel B the
+    /// crossfade pair is ignored (`has_b = false` ⇒ `a = 1`, `b = 0`) while the channel-A
+    /// gain still applies, exactly as in the Rack.
     /// `source = stream` is Rack-only and renders channel A only (noted at
     /// [`ProjectEngine::mix_notes`]).
     fn apply_osc_mix(
@@ -1163,9 +1183,11 @@ impl ProjectEngine {
             .oscillation(&name)
             .and_then(|osc| osc.mix.clone())
         else {
+            self.last_mix = SHAPE_ONLY_GAINS;
             return Ok(());
         };
         if mix.is_identity() {
+            self.last_mix = SHAPE_ONLY_GAINS;
             return Ok(());
         }
         let has_b = mix.source == MixSource::File;
@@ -1177,6 +1199,12 @@ impl ProjectEngine {
             has_b,
             mix.mute,
         );
+        self.last_mix = [
+            gains.shape[0],
+            gains.shape[1],
+            gains.music[0],
+            gains.music[1],
+        ];
         if mix.mute || !has_b {
             // No channel B (or muted): the frame alone through the same gains. The identity
             // gains leave the frame untouched, so a stream mix at defaults is bit-identical
@@ -3564,27 +3592,36 @@ mod tests {
     }
 
     #[test]
-    fn frame_at_applies_the_channel_a_gain_and_crossfade_without_channel_b() {
+    fn frame_at_applies_the_channel_a_gain_and_ignores_the_fader_without_channel_b() {
+        // (mix, the frame must differ from the plain one)
         let mixes = [
-            OscMix {
-                source: MixSource::None,
-                gain_a: -6.0,
-                gain_b: 6.0,
-                xfade: 0.0,
-                mute: false,
-                ..OscMix::default()
-            },
-            OscMix {
-                source: MixSource::None,
-                gain_a: 0.0,
-                gain_b: 0.0,
-                xfade: 0.5,
-                mute: false,
-                ..OscMix::default()
-            },
+            (
+                OscMix {
+                    source: MixSource::None,
+                    gain_a: -6.0,
+                    gain_b: 6.0,
+                    xfade: 0.0,
+                    mute: false,
+                    ..OscMix::default()
+                },
+                true,
+            ),
+            // Channel B absent: the fader has nothing to cross to, so its position is
+            // ignored (a = 1) and the frame stays the plain one.
+            (
+                OscMix {
+                    source: MixSource::None,
+                    gain_a: 0.0,
+                    gain_b: 0.0,
+                    xfade: 0.5,
+                    mute: false,
+                    ..OscMix::default()
+                },
+                false,
+            ),
         ];
         let fader_law = owb_dsp::mix::FaderLaw::Smooth;
-        for mix in mixes {
+        for (mix, changes) in mixes {
             let gains = owb_dsp::mix::rack_gains(
                 mix.gain_a as f32,
                 mix.gain_b as f32,
@@ -3608,11 +3645,19 @@ mod tests {
                     &expected,
                     &format!("channel A through {:?} with no channel B", mix),
                 );
-                assert_ne!(
-                    frame.xy, plain_frame.xy,
-                    "{:?}: the channel-A gain / law must change the frame",
-                    mix
-                );
+                if changes {
+                    assert_ne!(
+                        frame.xy, plain_frame.xy,
+                        "{:?}: the channel-A gain / law must change the frame",
+                        mix
+                    );
+                } else {
+                    assert_eq!(
+                        frame.xy, plain_frame.xy,
+                        "{:?}: the fader is ignored with channel B absent",
+                        mix
+                    );
+                }
             }
         }
     }

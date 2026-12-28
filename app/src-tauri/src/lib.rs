@@ -46,9 +46,9 @@ use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Re
 use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, check_imports, parse_project, prepare_project, resolve_import_paths,
-    to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease, MixLaw, MotionMode,
-    OscLook, OscMix, OscMotion, Project, ProjectEngine, Quantise, Session, Transition,
-    TransitionKind, Trigger, TriggerAction,
+    resolve_mix_paths, to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease,
+    MixLaw, MixSource, MotionMode, OscLook, OscMix, OscMotion, Project, ProjectEngine, Quantise,
+    Session, Transition, TransitionKind, Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -1159,6 +1159,11 @@ pub struct ProjectFrameMeta {
     pub transition_amount: f64,
     /// The cue being faded out during a transition window.
     pub outgoing_cue: Option<usize>,
+    /// The document mixer gains the frame carries (`[shape_x, shape_y, music_l, music_r]`
+    /// from the cue's oscillation `mix` block); `None` when the frame skipped the
+    /// document mixer (a request-carried show bed is applied instead and the header uses
+    /// its own pairs).
+    pub gains: Option<[f32; 4]>,
 }
 
 /// What a trigger does to the playhead (`project_trigger`, the #31 wiring point).
@@ -1341,6 +1346,14 @@ impl ProjectSession {
 
     fn parse(path: &str, text: &str) -> Result<Self, String> {
         let project = parse_project(text)?;
+        Self::from_project(path.to_string(), project)
+    }
+
+    /// Build a session from an already-validated project: resolve its asset paths against
+    /// the document's directory, read every import once, bound the sample budget and
+    /// compile the project engine. This is the tail of [`ProjectSession::parse`] without
+    /// the file read/parse, so `project_save` can rebuild the open session in memory.
+    fn from_project(path: String, project: Project) -> Result<Self, String> {
         // Import paths are the document's, not the process CWD's (issue #90): opened from
         // the workbench, `assets/logo.svg` used to be read against whatever directory the
         // app was launched from, so the badge cue compiled to empty geometry and the scope
@@ -1350,8 +1363,11 @@ impl ProjectSession {
         // parsed, because `project_save` writes this one back and must not pin absolute
         // paths into the document.
         let mut resolved = project.clone();
-        let base = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        let base = Path::new(&path).parent().unwrap_or_else(|| Path::new(""));
         resolve_import_paths(&mut resolved, base);
+        // The oscillation mixer beds follow the same asset rule: a relative `mix.path`
+        // (`assets/bed.wav` in the showcase) is the document's, not the CWD's.
+        resolve_mix_paths(&mut resolved, base);
         let import_error = check_imports(&resolved).err();
         // Issue #74: a cue's scan node may pin `n` (up to the spec's 65 536) and
         // `settings.resolution` is the budget the rest inherit; both are bounded by the
@@ -1361,7 +1377,7 @@ impl ProjectSession {
         // (`ProjectEngine::new`), so a beat renders the same pixels here and in the CLI.
         let engine = ProjectEngine::new(&resolved)?;
         Ok(Self {
-            path: path.to_string(),
+            path,
             project,
             engine,
             import_error,
@@ -2290,6 +2306,25 @@ impl Engine {
                 out.motion_phase = Some(*v);
             }
         }
+        // The mixer's gains come from the same registry values the graph does: a CC bound
+        // to `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law` must move the frame the
+        // way it moves the play thread (`rack_play::RackRunner::target_gains`), not just
+        // the header echo. Same rule: `has_b` = a file bed is attached; `mute` zeroes all
+        // four gains.
+        if out.mix_shape.is_some() || out.mix_music.is_some() || out.music.is_some() {
+            let mute = req.cc_mix.as_ref().is_some_and(|m| m.mute);
+            let has_b = req
+                .cc_mix
+                .as_ref()
+                .is_some_and(|m| m.source == MixSource::File);
+            let gains = if mute {
+                owb_dsp::mix::MixGains::new([0.0, 0.0], [0.0, 0.0])
+            } else {
+                owb_project::rack::mix_gains(&values, has_b)
+            };
+            out.mix_shape = Some(gains.shape);
+            out.mix_music = Some(gains.music);
+        }
         out.fast_seek = req.fast_seek || cc.is_moving(Duration::from_millis(300));
         Some(out)
     }
@@ -2998,7 +3033,18 @@ impl Engine {
         }
         let text = to_project_json(&project)?;
         write_atomic(path, text.as_bytes())?;
-        let reopened = ProjectSession::open(path)?;
+        // The open session's own file: rebuild the session from the project already in
+        // memory (no disk re-read, no JSON re-parse). A save-as to another path still
+        // re-opens the written file.
+        let same_path = self
+            .project
+            .as_ref()
+            .is_some_and(|session| session.path == path);
+        let reopened = if same_path {
+            ProjectSession::from_project(path.to_string(), project)?
+        } else {
+            ProjectSession::open(path)?
+        };
         let doc = project_doc(&reopened)?;
         self.project = Some(reopened);
         Ok(doc)
@@ -3241,6 +3287,13 @@ impl Engine {
             transition_progress: pos.transition_progress,
             transition_amount: pos.amount(cue.transition.ease),
             outgoing_cue: pos.outgoing,
+            // The document mixer gains the cue's oscillation applied (the request-carried
+            // show bed path is reported from its own pairs instead).
+            gains: if req.music.is_some() {
+                None
+            } else {
+                Some(session.engine.last_mix_gains())
+            },
         };
         Ok((image, meta))
     }
@@ -5194,7 +5247,8 @@ fn spawn_cc_reader(
             };
             while !thread_stop.load(Ordering::Acquire) {
                 let msgs = source.drain_messages();
-                if !msgs.is_empty() {
+                let busy = !msgs.is_empty();
+                if busy {
                     let before = thread_inner.tap.sequence();
                     thread_inner.tap.absorb_messages(&msgs);
                     let clockish: Vec<MidiMsg> = msgs
@@ -5223,7 +5277,10 @@ fn spawn_cc_reader(
                         runtime.on_cc();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                // Idle backoff: 2 ms while messages are arriving (twitchy CC streams),
+                // 10 ms once the port is quiet — the thread no longer wakes 500×/s
+                // forever on a laptop.
+                std::thread::sleep(Duration::from_millis(if busy { 2 } else { 10 }));
             }
         })
         .map_err(|err| format!("cannot spawn the MIDI reader thread: {err}"))?;
@@ -5262,6 +5319,15 @@ fn patch_preview_header(bytes: Vec<u8>, cc: &CcRuntime) -> Vec<u8> {
         return bytes;
     };
     if bytes.len() < end {
+        return bytes;
+    }
+    // Cheap surface gate before the JSON parse: `encode_frame` writes the header with
+    // serde_json (compact, `"surface":"rack"`), so a project frame is skipped without
+    // deserialising its header on every tick.
+    if !bytes[4..end]
+        .windows(b"\"surface\":\"rack\"".len())
+        .any(|w| w == b"\"surface\":\"rack\"")
+    {
         return bytes;
     }
     let mut header: serde_json::Value = match serde_json::from_slice(&bytes[4..end]) {
@@ -9565,6 +9631,7 @@ mod tests {
             surface: preview::PreviewSurface::Rack,
             fps: 60.0,
             playing: false,
+            loop_play: true,
             preview_res: 256,
             sim_res: 512,
             values,
@@ -9696,6 +9763,56 @@ mod tests {
         let mut engine = Engine::new();
         engine.cc = Some(empty);
         assert!(engine.cc_override_request(&req).is_none());
+    }
+
+    /// A CC bound to a mixer row moves the preview frame the way it moves the play
+    /// thread: `cc_override_request` recomputes `mix_shape` / `mix_music` from the
+    /// overridden registry values instead of forwarding the snapshot's stale pairs.
+    #[test]
+    fn cc_override_request_recomputes_the_mix_gains_from_the_overridden_values() {
+        let cc = CcRuntime::new();
+        let bindings = vec![CcBinding::new(74, "mix.gain_a")];
+        cc.set_bindings(bindings.clone()).expect("valid bindings");
+        cc.tap().absorb(&cc_msg(0, 74, 64));
+        let base_values: BTreeMap<String, f64> = params::default_values().into_iter().collect();
+        // The value the override resolves, computed independently.
+        let mut overridden = base_values.clone();
+        apply_cc_overrides(&mut overridden, &bindings, cc.tap());
+        assert_ne!(
+            overridden.get("mix.gain_a"),
+            base_values.get("mix.gain_a"),
+            "the CC must move mix.gain_a for this test to bite"
+        );
+        let want = owb_project::rack::mix_gains(&overridden, false);
+
+        let mut engine = Engine::new();
+        engine.cc = Some(cc);
+        let mut req = req(test_graph("text", "HI"));
+        req.cc_apply = true;
+        req.cc_values = Some(base_values);
+        req.cc_source = Some(RackSource::Text {
+            text: "OWB".to_string(),
+            height: 1.0,
+        });
+        req.cc_mix = Some(owb_project::rack::RackMix {
+            source: MixSource::None,
+            path: None,
+            device: None,
+            mute: false,
+        });
+        req.mix_shape = Some([1.0, 1.0]);
+        req.mix_music = Some([0.0, 0.0]);
+
+        let out = engine
+            .cc_override_request(&req)
+            .expect("the override applies once a CC was seen");
+        assert_eq!(out.mix_shape, Some(want.shape));
+        assert_eq!(out.mix_music, Some(want.music));
+        assert_ne!(
+            out.mix_shape,
+            Some([1.0, 1.0]),
+            "the stale snapshot pair must not be forwarded"
+        );
     }
 
     /// A `.json` Rack save still writes the bare graph (nodes + edges only, no `.osc`

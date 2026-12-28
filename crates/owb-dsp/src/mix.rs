@@ -272,8 +272,10 @@ pub fn db_to_gain(db: f32) -> f32 {
 ///
 /// `shape` is `[g(db_a)·a, g(db_a)·a]` on both deflection channels and `music` is
 /// `[g(db_b)·b, g(db_b)·b]` (channel B's left lands on X and its right on Y through
-/// [`mix_into`]). `has_b == false` forces both music gains to `0` whatever the fader
-/// says; `mute == true` makes all four gains `0` (silence everywhere).
+/// [`mix_into`]). With `has_b == false` channel B is absent, so the fader has nothing
+/// to cross to: the crossfade pair is ignored on both sides (`a = 1`, `b = 0`) and the
+/// result is `[g(db_a), g(db_a)]` / `[0, 0]` whatever the fader says; `mute == true`
+/// makes all four gains `0` (silence everywhere).
 pub fn rack_gains(
     db_a: f32,
     db_b: f32,
@@ -286,7 +288,7 @@ pub fn rack_gains(
         return MixGains::new([0.0, 0.0], [0.0, 0.0]);
     }
     let (a, b) = fader(law, x);
-    let shape = db_to_gain(db_a) * a;
+    let shape = db_to_gain(db_a) * if has_b { a } else { 1.0 };
     let music = if has_b { db_to_gain(db_b) * b } else { 0.0 };
     MixGains::new([shape, shape], [music, music]).sanitised()
 }
@@ -526,13 +528,22 @@ mod tests {
 
     #[test]
     fn rack_gains_absent_b_forces_music_zero() {
+        // With channel B absent the fader has nothing to cross to: the shape gain is
+        // the channel-A gain alone (a = 1), for every law and every fader position.
         for law in LAWS {
             for x in [0.0, 0.25, 0.5, 0.75, 1.0] {
                 let g = rack_gains(0.0, 12.0, x, law, false, false);
                 assert_eq!(g.music, [0.0, 0.0], "{law:?} at x={x}");
-                let (a, _) = fader(law, x);
-                assert!((g.shape[0] - a).abs() < 1e-6, "{law:?} at x={x}: {g:?}");
+                assert!(
+                    (g.shape[0] - 1.0).abs() < 1e-6,
+                    "{law:?} at x={x}: fader ignored with B absent: {g:?}"
+                );
                 assert_eq!(g.shape[1], g.shape[0], "both deflection channels");
+                let g = rack_gains(-6.0206, 12.0, x, law, false, false);
+                assert!(
+                    (g.shape[0] - 0.5).abs() < 1e-4,
+                    "{law:?} at x={x}: A gain alone: {g:?}"
+                );
             }
         }
     }

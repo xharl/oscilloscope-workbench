@@ -146,7 +146,8 @@ pub fn resolve_mix_paths(project: &mut Project, base_dir: &Path) {
 ///
 /// The bed is checked when the document is prepared — the same open-time rule imports
 /// follow — so a missing, unreadable or non-stereo bed is a load error instead of a silent
-/// channel B.
+/// channel B. The probe reads the WAV header only ([`owb_audio::music::check_stereo`]): a
+/// long bed is decoded once, when a frame actually mixes it, not on every open/save.
 pub fn check_mix_beds(project: &Project) -> Result<(), String> {
     for osc in &project.oscillations {
         let Some(mix) = &osc.mix else {
@@ -161,7 +162,7 @@ pub fn check_mix_beds(project: &Project) -> Result<(), String> {
                 osc.name
             ));
         };
-        owb_audio::music::read_stereo(Path::new(path)).map_err(|err| {
+        owb_audio::music::check_stereo(Path::new(path)).map_err(|err| {
             format!(
                 "oscillation {:?}: mix file {path:?}: cannot read: {err}",
                 osc.name
