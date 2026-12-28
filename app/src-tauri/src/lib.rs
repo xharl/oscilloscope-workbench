@@ -46,8 +46,8 @@ use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Re
 use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, check_imports, parse_project, prepare_project, resolve_import_paths,
-    to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease, MotionMode, OscLook,
-    OscMix, OscMotion, Project, ProjectEngine, Quantise, Session, Transition,
+    to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease, MixLaw, MotionMode,
+    OscLook, OscMix, OscMotion, Project, ProjectEngine, Quantise, Session, Transition,
     TransitionKind, Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
@@ -644,7 +644,7 @@ impl LookInfo {
 }
 
 /// A beat-driven motion override (the `OscMotion` fields, camelCase).
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MotionInfo {
     pub mode: String,
