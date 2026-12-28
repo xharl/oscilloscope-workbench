@@ -15,7 +15,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::osc::{OscLook, OscMotion};
+use crate::osc::{OscLook, OscMotion, Oscillation};
 use crate::project::{Cue, Ease, Project, Scene, Transition, TransitionKind, TriggerAction};
 
 /// The index of the scene called `name`, or an error naming the scene.
@@ -152,6 +152,48 @@ impl Project {
         let mut next = self.clone();
         next.cues[index].scene = scene.map(str::to_string);
         commit(self, next)
+    }
+
+    // ----------------------------------------------------------------- oscillations
+
+    /// A name derived from `base` that the project does not use yet for an oscillation.
+    ///
+    /// Returns the trimmed `base` itself when it is free (`"osc"` when `base` is blank),
+    /// otherwise `base-2`, `base-3`, … until a free name is found.
+    pub fn unique_oscillation_name(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "osc" } else { base };
+        if self.oscillation(base).is_none() {
+            return base.to_string();
+        }
+        let mut n = 2usize;
+        loop {
+            let candidate = format!("{base}-{n}");
+            if self.oscillation(&candidate).is_none() {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// Add `oscillation` to the project's table (the SEQ `+ OSC` / `IMPORT .osc`) and
+    /// return its index.
+    ///
+    /// The whole document is re-validated: a name the project already uses, a blank
+    /// name, an unknown profile, an invalid look/motion/mix or a morph target naming an
+    /// oscillation the project does not hold is refused and nothing changes. A cue may
+    /// name the new oscillation from the next edit on.
+    pub fn add_oscillation(&mut self, oscillation: Oscillation) -> Result<usize, String> {
+        if self.oscillation(&oscillation.name).is_some() {
+            return Err(format!(
+                "oscillation {:?}: this project already has an oscillation by that name",
+                oscillation.name
+            ));
+        }
+        let mut next = self.clone();
+        next.oscillations.push(oscillation);
+        commit(self, next)?;
+        Ok(self.oscillations.len() - 1)
     }
 
     // ---------------------------------------------------------------------- scenes
@@ -807,5 +849,48 @@ mod tests {
             json.contains("\"quantise\": \"next_bar\""),
             "the trigger quantise survives: {json}"
         );
+    }
+
+    #[test]
+    fn add_oscillation_refuses_duplicates_and_keeps_the_table_on_error() {
+        let mut p = demo();
+        let before = p.clone();
+
+        // A fresh name lands at the end; every other field of the document is untouched.
+        let d = osc("d", "D");
+        let at = p.add_oscillation(d.clone()).expect("add a new oscillation");
+        assert_eq!(at, 3);
+        assert_eq!(p.oscillations[3], d);
+        assert_eq!(p.cues, before.cues);
+        assert_eq!(p.scenes, before.scenes);
+        assert_eq!(p.triggers, before.triggers);
+        assert!(p.validate().is_ok());
+
+        // A duplicate name is refused naming the oscillation; a blank one too.
+        let err = p.add_oscillation(osc("a", "X")).unwrap_err();
+        assert!(
+            err.contains("oscillation \"a\"") && err.contains("already has"),
+            "{err}"
+        );
+        let err = p.add_oscillation(osc("   ", "X")).unwrap_err();
+        assert!(err.contains("name") && err.contains("empty"), "{err}");
+
+        // Document rules still apply: an unknown profile and a bad look are refused.
+        let mut bad = osc("e", "E");
+        bad.profile = "nope".into();
+        let err = p.add_oscillation(bad).unwrap_err();
+        assert!(err.contains("unknown profile"), "{err}");
+        let mut bad = osc("f", "F");
+        bad.look.exposure = -1.0;
+        let err = p.add_oscillation(bad).unwrap_err();
+        assert!(err.contains("look.exposure"), "{err}");
+        assert_eq!(p.oscillations.len(), 4);
+
+        // Unique names follow the scene rule: base, base-2, base-3…
+        assert_eq!(p.unique_oscillation_name("a"), "a-2");
+        assert_eq!(p.unique_oscillation_name("fresh"), "fresh");
+        assert_eq!(p.unique_oscillation_name("  "), "osc");
+        p.add_oscillation(osc("a-2", "Z")).unwrap();
+        assert_eq!(p.unique_oscillation_name("a"), "a-3");
     }
 }

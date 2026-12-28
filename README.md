@@ -265,7 +265,7 @@ The Tauri v2 app is a zero-build static frontend (`app/web/`) over a Rust engine
 (`app/src-tauri/`). Three surfaces share the M1 TEK-2400 plate design (`plate.css` /
 `plate.js`, `rack.css`, `show.css`, `stage.css`, `dialogs.css`): there is no top bar or bottom
 status bar — the nameplate carries the surface rocker, `RACK │ SEQ`, and the `OPEN`, `SAVE`,
-`RENDER`, `STAGE`, `DEV` (plus `RESET` on the Rack) keys, and each surface has its own 30 px
+`RENDER`, `STAGE`, `DEV` (plus `RESET` on the Rack) keys, and each surface has its own 26 px
 status strip. `S` opens Settings, `?` the key map, `D` the developer drawer.
 
 ![Rack surface — the instrument plate](docs/images/owb-gui-rack.png)
@@ -293,9 +293,10 @@ and flow strip. Harness capture at 1440×880 with the mock bridge (synthetic fra
   warp → camera → scan with motion evaluated at the frame's beat.
 - **Sequencer (SEQ)** (the `.owb` workbench / timeline) — `OPEN` an `.owb` (or switch the rocker
   to `SEQ`): the SEQ deck shows up to nine cue modules on a proportional rail with ruler,
-  scrubber, carriage, beat/BPM/loop/quantise transport and a 30 px status strip. The cue field
+  scrubber, carriage, beat/BPM/loop/quantise transport and a 26 px status strip. The cue field
   edits the selected cue's kind (cut/blend/morph), ease, beats and length, adds, deletes and
-  reorders cues through one coalesced `project_save` batch per frame; the scene panels edit
+  reorders cues through one coalesced `project_save` batch per frame, and `+ OSC` / `IMPORT .osc`
+  add a new oscillation to the project with a cue that plays it; the scene panels edit
   the cue's signal (`FIT`, `WARP`, `MOTION`, `PERIOD`) and Look rows (preview-only); the
   Triggers panel shows the jack bay and opens the trigger-map sheet (On / Value / Action /
   Target, read-only pass-through rows kept verbatim, `project_save`). **Live Config** carries

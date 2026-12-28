@@ -109,7 +109,7 @@ Linux: `app/src-tauri/target/release/owb-gui`; Windows:
 `app\src-tauri\target\release\owb-gui.exe`. Give the first WebView2 paint a few seconds on
 Windows. The window is 1440×880 by default; check once at 100 % and once with Windows display
 scaling at **125 %** (see §5). There is no top bar and no bottom status bar — the nameplate
-carries `RACK │ SEQ` and the keys, and each surface has its own 30 px status strip.
+carries `RACK │ SEQ` and the keys, and each surface has its own 26 px status strip.
 
 Open `tests/data/showcase/showcase.owb` with the nameplate **OPEN** key (or switch the rocker to
 `SEQ` and open it there). The showcase is 9 cues / 68 beats, so the SEQ deck fills with cue
@@ -278,7 +278,7 @@ On every surface a focused button/keycap must not swallow `Space`; `Esc` blurs a
 
 - **WebView2 at 125 %.** Set Windows display scaling to 125 % (or use `WEBVIEW2_ADDITIONAL_
   BROWSER_ARGUMENTS="--force-device-scale-factor=1.25"`), open the app at the maximum window
-  size: the nameplate keys stay on one row, no surface scrolls sideways, the 30 px status strip
+  size: the nameplate keys stay on one row, no surface scrolls sideways, the 26 px status strip
   stays visible, the Render/Settings sheets fit without an internal scrollbar, and the drawer
   scrolls only vertically. Repeat at 100 %.
 - **Fullscreen.** `F` in Stage on Windows and Linux: the window fills the monitor (no window
