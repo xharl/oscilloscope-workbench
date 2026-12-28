@@ -2404,14 +2404,52 @@
     return Boolean(ov && !ov.hidden);
   }
 
+  // A modal sheet owns Tab while it is open (B19): focus moves into the sheet when it
+  // opens, Tab/Shift+Tab wrap inside it, and the opener regains focus when it closes.
+  const sheetReturnFocus = new WeakMap();
+
+  function sheetFocusables(root) {
+    return $$('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])', root)
+      .filter((el) => !el.disabled && !el.hidden && !el.closest('[hidden]'));
+  }
+
+  function trapSheet(root) {
+    if (!root || root.__sheetTrap) return;
+    sheetReturnFocus.set(root, document.activeElement);
+    const onKey = (e) => {
+      if (e.key !== 'Tab') return;
+      const items = sheetFocusables(root);
+      if (!items.length) { e.preventDefault(); return; }
+      const i = items.indexOf(document.activeElement);
+      const next = e.shiftKey
+        ? (i <= 0 ? items.length - 1 : i - 1)
+        : (i < 0 || i >= items.length - 1 ? 0 : i + 1);
+      e.preventDefault();
+      items[next].focus();
+    };
+    root.__sheetTrap = onKey;
+    root.addEventListener('keydown', onKey);
+    const first = sheetFocusables(root)[0];
+    if (first) first.focus();
+  }
+
+  function untrapSheet(root) {
+    if (!root) return;
+    if (root.__sheetTrap) {
+      root.removeEventListener('keydown', root.__sheetTrap);
+      root.__sheetTrap = null;
+    }
+    const back = sheetReturnFocus.get(root);
+    sheetReturnFocus.delete(root);
+    if (back && typeof back.focus === 'function' && document.contains(back)) back.focus();
+  }
+
   function setHelpOverlay(open) {
     const ov = $('#helpOverlay');
     if (!ov) return;
+    if (!open) untrapSheet(ov);
     ov.hidden = !open;
-    if (open) {
-      const close = $('#helpClose');
-      if (close) close.focus();
-    }
+    if (open) trapSheet(ov);
   }
 
   // `D` drawer: every dev-only panel lives behind `D` as a collapsible section
@@ -3545,6 +3583,9 @@
         if (e.key === 'Enter' || e.key === ' ') {
           if (lcd.isEditing()) return;
           e.preventDefault();
+          // Space/Enter on the LCD opens the editor only: do not also hit the global
+          // transport shortcut (B16).
+          e.stopPropagation();
           openLcdEditor();
         }
       });
@@ -3703,6 +3744,7 @@
       glyph.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
+          e.stopPropagation();
           openSourceTextEditor();
         }
       });
@@ -4386,7 +4428,9 @@
 
   function closeSettings() {
     const dlg = $('#settingsDialog');
-    if (dlg) dlg.hidden = true;
+    if (!dlg) return;
+    untrapSheet(dlg);
+    dlg.hidden = true;
   }
 
   async function refreshSettingsAudioDevices() {
@@ -4428,6 +4472,7 @@
     setText('#settingsAudioNote', '');
     setText('#settingsMidiNote', '');
     dlg.hidden = false;
+    trapSheet(dlg);
     refreshSettingsAudioDevices();
     refreshSettingsMidiPorts();
   }
@@ -5487,6 +5532,7 @@
       clearTimeout(renderUi.timer);
       renderUi.timer = null;
     }
+    untrapSheet(dlg);
     dlg.hidden = true;
   }
 
@@ -5503,6 +5549,7 @@
     setRenderResult('', '');
     setRenderOutputs([]);
     dlg.hidden = false;
+    trapSheet(dlg);
     try {
       const caps = await invoke('render_capabilities');
       renderUi.ffmpeg = Boolean(caps && caps.ffmpeg);
@@ -5837,7 +5884,11 @@
         else if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') e.target.blur();
         return;
       }
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
+      // Range sliders are not typing fields: shortcuts keep working while one is focused
+      // (B15). Text inputs, selects and modifiers still guard typing.
+      const isRange = tag === 'INPUT' && e.target && e.target.type === 'range';
+      if (!isRange && (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT')) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       // Space is the transport key on every surface: a focused button/keycap/role=button
       // must not swallow it (the native Space activation is prevented below). Text
       // fields keep Space for typing; Esc blurs them.
@@ -5847,11 +5898,14 @@
       // `?` opens the keyboard map; `D` the developer drawer; `E` the Export menu.
       if (e.key === '?' || (e.code === 'Slash' && e.shiftKey)) {
         e.preventDefault();
+        // Key Map opens from the base layer only: stacking it over Settings/Render left
+        // Esc closing the wrong sheet (B07).
+        if (!helpOpen() && (settingsOpen() || renderOpen() || trigSheetOpen())) return;
         setHelpOverlay(!helpOpen());
         return;
       }
       // The modal overlay owns the keyboard while it is up (`?` / `Esc` close it above).
-      if (helpOpen() || settingsOpen() || renderOpen()) return;
+      if (helpOpen() || settingsOpen() || renderOpen() || trigSheetOpen()) return;
       // Stage owns the keyboard while it is up: none of these fall through to the
       // Show/Rack branches below (no double-fire).
       if (state.stage.active) {
@@ -6008,6 +6062,12 @@
       if (!confirmDiscard()) return;
       setWorkbench(false);
     }
+    // The rocker that asked for the switch lives on the surface that just hid: move
+    // focus to the new surface's rocker so the keyboard path stays on the control (B39).
+    requestAnimationFrame(() => {
+      const next = surface === 'show' ? seqUi.rocker : rackUi.rocker;
+      if (next && typeof next.focus === 'function') next.focus();
+    });
   }
 
   function updateTransport(scopeResp = state.lastShown || state.lastResp || null) {
@@ -7786,12 +7846,12 @@
   function setTrigSheet(open) {
     const el = $('#wbTriggers');
     if (!el) return;
+    if (!open) untrapSheet(el);
     el.hidden = !open;
     if (open) {
       renderTriggerRows();
       renderSeqJackBay();
-      const close = $('#seqTrigClose');
-      if (close) close.focus();
+      trapSheet(el);
     }
   }
 

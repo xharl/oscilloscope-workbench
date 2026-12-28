@@ -757,7 +757,9 @@
           e.stopPropagation();
           next = ((next % opts.length) + opts.length) % opts.length;
           if (!select(next, true)) return;
-          buttons[next].focus();
+          // A handler that switched surfaces hid this rocker: never focus a button that
+          // is no longer visible (the surface switch moves focus to the new rocker).
+          if (buttons[next].offsetParent !== null) buttons[next].focus();
         });
       })(i);
       buttons.push(b);
