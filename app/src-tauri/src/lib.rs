@@ -6769,6 +6769,27 @@ mod tests {
             .join("../../tests/data/showcase/showcase.owb")
     }
 
+    /// Copy the showcase into its own scratch directory together with every asset its
+    /// import nodes name (imports resolve against the document's directory), so the
+    /// project opens and renders its frames from anywhere.
+    fn scratch_showcase(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("owb-gui-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("tests/data/showcase/assets");
+        fs::create_dir_all(&assets).expect("create the asset tree");
+        let src_assets = showcase_path()
+            .parent()
+            .expect("showcase dir")
+            .join("assets");
+        for entry in fs::read_dir(&src_assets).expect("read the showcase assets") {
+            let entry = entry.expect("asset entry");
+            fs::copy(entry.path(), assets.join(entry.file_name())).expect("copy the asset");
+        }
+        let path = dir.join("showcase.owb");
+        fs::copy(showcase_path(), &path).expect("copy the showcase");
+        path
+    }
+
     fn project_req(beat: f64) -> ProjectRenderRequest {
         ProjectRenderRequest {
             beat,
@@ -7087,9 +7108,7 @@ mod tests {
     /// through one atomic write + re-open, and `ProjectDoc` carries the new fields.
     #[test]
     fn project_save_cue_and_scene_ops_round_trip() {
-        let path = std::env::temp_dir().join(format!("owb-gui-test-ops-{}.owb", std::process::id()));
-        let _ = fs::remove_file(&path);
-        fs::copy(showcase_path(), &path).expect("copy the showcase");
+        let path = scratch_showcase("test-ops");
         let mut e = Engine::new();
         let doc = e.project_open(path.to_str().unwrap()).expect("the showcase opens");
         assert_eq!(doc.cues.len(), 9);
@@ -7385,9 +7404,7 @@ mod tests {
     /// previously open document in memory.
     #[test]
     fn project_save_invalid_ops_write_nothing() {
-        let path = std::env::temp_dir().join(format!("owb-gui-test-badops-{}.owb", std::process::id()));
-        let _ = fs::remove_file(&path);
-        fs::copy(showcase_path(), &path).expect("copy the showcase");
+        let path = scratch_showcase("test-badops");
         let mut e = Engine::new();
         let doc = e.project_open(path.to_str().unwrap()).expect("the showcase opens");
         let opened = fs::read_to_string(&path).expect("readable");
@@ -7482,8 +7499,7 @@ mod tests {
     /// look patches its oscillation's look, and the frame renders through the scene.
     #[test]
     fn project_doc_carries_scene_cue_and_mix_fields() {
-        let path = std::env::temp_dir().join(format!("owb-gui-test-doc-{}.owb", std::process::id()));
-        let _ = fs::remove_file(&path);
+        let path = scratch_showcase("test-doc");
         let text = fs::read_to_string(showcase_path()).expect("the showcase is readable");
         let mut project = parse_project(&text).expect("the showcase parses");
         project.oscillations[0].mix = Some(OscMix {
