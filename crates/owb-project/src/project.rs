@@ -2512,4 +2512,54 @@ mod tests {
         empty.cues.clear();
         assert_eq!(empty.appearance_at(0.0), (None, ""));
     }
+
+    #[test]
+    fn project_inline_oscillations_carry_cc_bindings() {
+        use crate::cc::CcBinding;
+
+        // No bindings: the project serialises without any `cc_bindings` key.
+        let project = demo();
+        let json = to_project_json(&project).expect("the project serialises");
+        assert!(
+            !json.contains("\"cc_bindings\""),
+            "a project without CC bindings writes no key: {json}"
+        );
+        assert_eq!(
+            to_project_json(&parse_project(&json).unwrap()).unwrap(),
+            json
+        );
+
+        // An inline oscillation carries the same binding array as a standalone `.osc`.
+        let mut project = demo();
+        project.oscillations[0].cc_bindings = vec![
+            CcBinding::new(74, "xform.tx"),
+            CcBinding::new(1, "mix.xfade"),
+        ];
+        let json = to_project_json(&project).expect("the bound project serialises");
+        assert!(json.contains("\"cc_bindings\""), "{json}");
+        assert!(json.contains("\"cc\": 74"), "{json}");
+        assert!(json.contains("\"param_id\": \"xform.tx\""), "{json}");
+        let back = parse_project(&json).expect("its own output parses");
+        assert_eq!(
+            back.oscillations[0].cc_bindings,
+            project.oscillations[0].cc_bindings
+        );
+        assert_eq!(back, project);
+        assert_eq!(to_project_json(&back).unwrap(), json);
+
+        // Validation reaches the inline bindings and names the oscillation.
+        let mut bad = project.clone();
+        bad.oscillations[0]
+            .cc_bindings
+            .push(CcBinding::new(21, "xform.ty"));
+        let err = bad
+            .validate()
+            .expect_err("a mixer-reserved CC must fail project validation");
+        assert!(
+            err.contains(&format!("oscillation {:?}", bad.oscillations[0].name)),
+            "{err}"
+        );
+        assert!(err.contains("reserved"), "{err}");
+        assert!(err.contains("mixer"), "{err}");
+    }
 }

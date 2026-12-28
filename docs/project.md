@@ -49,6 +49,7 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06, "slow_frac": 0.04, "slow_tau_ms": 50.0 },
   "mix":   { "source": "file", "path": "bed.wav", "law": "smooth",
              "gain_a": 0.0, "gain_b": -1.9, "xfade": 0.25, "mute": false },
+  "cc_bindings": [ { "cc": 74, "param_id": "xform.tx" } ],
   "notes": "optional text"
 }
 ```
@@ -72,6 +73,21 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   `-60..=12`, `xfade` finite in `0…1`, `source = file` needs a non-empty `path`; the bed
   itself is resolved and checked when the document is prepared (a missing or non-stereo
   bed is a load error naming the oscillation, the same asset rule imports follow).
+- `cc_bindings` is the oscillation's live MIDI CC map (`owb-project::cc`): an array of
+  `{ "cc": <0..127>, "param_id": "<registry id>" }` entries — the same flat snake_case
+  schema as the instrument's CC-learn binding (`cc`, `param_id`, unknown fields refused).
+  Each entry binds one CC number to one **signal-class** registry parameter (`xform.tx`,
+  `motion.preset`, `mix.xfade`, …); validation refuses `cc > 127`, **CC 20–23** (reserved
+  for the mixer — the instrument's reservation), screen/look/verb ids (preview-only /
+  actions, never values) and a duplicate `cc` inside one oscillation (one CC → one
+  param). Bindings ignore the MIDI channel: the latest value seen on any channel 0–15
+  wins. **Absent = no bindings**, so an existing document writes no `cc_bindings` key
+  and round-trips byte-identical; an inline `.owb` oscillation carries the same array.
+  Live scaling (`owb_project::apply_cc_overrides(values, bindings, tap)`): each binding's
+  latest 7-bit value maps linearly onto the registry spec's `min..=max` (`0` → min, `127`
+  → max, `64` ≈ mid; a stepped selector rounds to the nearest index) and resolves through
+  `owb_params::resolve`; only ids whose value changed are reported and `values` is left
+  untouched when a CC has not been seen.
 - `profile` names a `ScopeProfile` (`ideal-dc`, `ac-soundcard-15.9hz`, `tek-2205-like`,
   `vectrex-like`, `dso-xy-like`); absent = `ideal-dc`.
 - Everything needed to recreate the oscillation is inside the file: no external references.
@@ -114,8 +130,9 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
 
 - **oscillations are embedded** (array, referenced by `name`); importing an `.osc` copies it in.
   Names are unique; every cue's `oscillation` must resolve; the project is self-contained.
-  Each inline oscillation carries the same optional `mix` block as a standalone `.osc`
-  (§1): one struct, both files, and a project with no mixer writes no `mix` key.
+  Each inline oscillation carries the same optional `mix` block and `cc_bindings` array
+  as a standalone `.osc` (§1): one struct, both files, a project with no mixer writes no
+  `mix` key, and a project without bindings writes no `cc_bindings` key.
 - **timing**: cues are contiguous, `length_beats` in beats, in the meter the UI displays as
   bars/beats (`meter: [4,4]` → 4 beats per bar). Cue *i* starts at `Σ_{j<i} length_beats`.
   `loop: true` wraps from the end of the last cue back to cue 0 (its transition applies); `false`

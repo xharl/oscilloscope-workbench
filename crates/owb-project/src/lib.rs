@@ -15,6 +15,7 @@
 //! [`check_imports`] on open, so a missing asset is an error rather than a blank beat
 //! (issue #90).
 
+pub mod cc;
 pub mod cue_edit;
 pub mod engine;
 pub mod motion;
@@ -30,6 +31,9 @@ pub mod trigger;
 
 use std::path::Path;
 
+pub use cc::{
+    apply_cc_overrides, is_reserved_cc, validate_cc_bindings, CcBinding, RESERVED_MIXER_CCS,
+};
 pub use engine::{blend_frames, ProjectEngine};
 pub use motion::{MotionPreset, MotionSpec, MotionTrack, TrackMode, TrackSource};
 pub use osc::{

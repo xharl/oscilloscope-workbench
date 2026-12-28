@@ -6,6 +6,28 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **MIDI CC control path (engine)** (`owb-control::midi_live`, `owb-project::cc`):
+  - `CcTap` — a lock-free, allocation-free CC tap: an `[AtomicU16; 2048]` latest-value
+    table (16 channels × 128 CC numbers, `u16::MAX` = never seen) plus a global sequence
+    counter and per-slot sequence numbers. `absorb(&MidiMsg)` records only
+    `ControlChange`; `absorb_messages(&[MidiMsg])` and `drain_from(&mut impl MidiPump)`
+    feed a drained `MidirSource` / `ByteSource`; `latest(channel, cc)`, `latest_any(cc)`
+    (most recent channel wins), `sequence()` and `last_sequence(channel, cc)` sample it
+    from the render/audio tick with no lock.
+  - `Oscillation.cc_bindings: Vec<CcBinding>` (`CcBinding { cc, param_id }`, the same
+    flat snake_case schema as the instrument's CC-learn entry, `deny_unknown_fields`) in
+    `.osc` and inline `.owb` oscillations; `#[serde(default, skip_serializing_if =
+    "Vec::is_empty")]` so old documents round-trip byte-identical. Validation refuses
+    `cc > 127`, CC 20–23 (reserved for the mixer), non-signal ids (screen/look ids are
+    preview-only; `show.*` verbs are actions), unknown ids and duplicate `cc` in one
+    oscillation.
+  - `owb_project::apply_cc_overrides(values, bindings, tap) -> Vec<String>` maps each
+    binding's latest 7-bit value (any channel 0–15) linearly onto the registry spec's
+    `min..=max` (stepped ids round to the nearest index), resolves through
+    `owb_params::resolve`, writes `values` and reports only the ids that changed; no
+    bindings leaves `values` untouched.
+  - `docs/project.md` §1–§2.
+
 - **Cue and scene edits, scene overrides in the engine** (`owb-project`):
   - `Project` edit API (module `cue_edit`): `add_cue`, `remove_cue` (never the last cue; a
     removal that would dangle a trigger is refused), `move_cue`, `set_cue_length`,
