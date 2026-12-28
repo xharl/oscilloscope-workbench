@@ -15,6 +15,7 @@
 //! [`check_imports`] on open, so a missing asset is an error rather than a blank beat
 //! (issue #90).
 
+pub mod cue_edit;
 pub mod engine;
 pub mod motion;
 pub mod osc;

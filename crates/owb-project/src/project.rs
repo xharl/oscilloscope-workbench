@@ -278,7 +278,7 @@ impl Cue {
     }
 
     /// The name a message about this cue should use: its oscillation, else its scene.
-    fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         if self.oscillation.is_empty() {
             self.scene.as_deref().unwrap_or("")
         } else {
@@ -876,6 +876,33 @@ impl Project {
             cue.oscillation.as_str()
         };
         self.oscillation(name)
+    }
+
+    /// The tube look and oscillation a beat belongs to, for screen-class consumers.
+    ///
+    /// [`Project::locate`] picks the cue that owns the beat — the incoming cue during a
+    /// transition. The first element is that cue's scene `look` override when the cue names
+    /// a scene and the scene sets one (`None` when the cue has no scene, or when its scene
+    /// leaves `look` to the oscillation; the caller then reads the oscillation's own look).
+    /// The second is the name of the oscillation the cue resolves to: the cue's own, or the
+    /// one its scene supplies when the cue names none (`""` for a project with no cue, or
+    /// a cue that resolves to nothing). The engine never composites the look — it is
+    /// screen-class — so this getter is how a preview or a CLI render reads it.
+    pub fn appearance_at(&self, beat: f64) -> (Option<&OscLook>, &str) {
+        let pos = self.locate(beat);
+        let Some(cue) = self.cues.get(pos.cue_index) else {
+            return (None, "");
+        };
+        let scene = cue.scene.as_deref().and_then(|name| self.scene(name));
+        let look = scene.and_then(|scene| scene.look.as_ref());
+        let oscillation = if cue.oscillation.is_empty() {
+            scene
+                .and_then(|scene| scene.oscillation.as_deref())
+                .unwrap_or("")
+        } else {
+            cue.oscillation.as_str()
+        };
+        (look, oscillation)
     }
 
     /// Resolve a [`CueRef`] to a cue index.
@@ -2413,5 +2440,76 @@ mod tests {
             demo().mix_notes().is_empty(),
             "an unmixed project has no notes"
         );
+    }
+
+    #[test]
+    fn project_appearance_at_returns_the_scene_look_of_the_cue_that_owns_the_beat() {
+        // `scene_project()`: cue 0 is `intro` (16 beats, cut, no scene); cue 1 is `verse`
+        // (32 beats, 4-beat morph in) carrying scene `intro`, whose look sets exposure 2.0
+        // and whose oscillation is `intro` (the cue's own `verse` wins).
+        let p = scene_project();
+        let intro_look = p.scenes[0].look.expect("the fixture scene sets a look");
+
+        // Cue 0 has no scene: no override, the cue's own oscillation.
+        let (look, osc) = p.appearance_at(0.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+        let (look, osc) = p.appearance_at(15.9);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+
+        // Cue 1 owns beats 16..48, including its 4-beat morph window (incoming cue).
+        for beat in [16.0, 17.0, 18.0, 47.999] {
+            let (look, osc) = p.appearance_at(beat);
+            assert_eq!(
+                look.map(|l| l.exposure),
+                Some(intro_look.exposure),
+                "{beat}"
+            );
+            assert_eq!(osc, "verse", "beat {beat}: the cue's own oscillation wins");
+        }
+        // A beat past the end (loop off) holds the last cue.
+        let mut held = scene_project();
+        held.looping = false;
+        let (look, osc) = held.appearance_at(100.0);
+        assert_eq!(look.map(|l| l.exposure), Some(intro_look.exposure));
+        assert_eq!(osc, "verse");
+        // A garbage beat clamps to the start like `locate`.
+        let (look, osc) = p.appearance_at(f64::NAN);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+        let (look, osc) = p.appearance_at(-4.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+
+        // A cue that names only a scene takes the scene's oscillation and look.
+        let mut p = scene_project();
+        p.cues[1] = Cue::new("", 32.0, morph(4.0)).with_scene("intro");
+        p.triggers.retain(
+            |t| !matches!(&t.action, TriggerAction::Goto(CueRef::Name(name)) if name == "verse"),
+        );
+        assert!(p.validate().is_ok(), "{:?}", p.validate());
+        let (look, osc) = p.appearance_at(20.0);
+        assert_eq!(look.map(|l| l.exposure), Some(intro_look.exposure));
+        assert_eq!(osc, "intro", "the scene supplies the oscillation");
+
+        // A scene with no look (and a cue with no scene at all) answer `None`.
+        let mut p = scene_project();
+        p.scenes[0].look = None;
+        let (look, osc) = p.appearance_at(20.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "verse");
+        let demo = demo();
+        let (look, osc) = demo.appearance_at(1.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+        let (look, osc) = demo.appearance_at(20.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "verse");
+
+        // A project with no cues is total: (None, "").
+        let mut empty = Project::new("empty");
+        empty.cues.clear();
+        assert_eq!(empty.appearance_at(0.0), (None, ""));
     }
 }
