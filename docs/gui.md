@@ -702,7 +702,7 @@ for the current UI.
   exit 0; selector audit over `index.html` + `app.js`: **321 ids, 0 duplicate, 0 missing**
   (`$('#…')`/`$$('#…')`/`setText('#…')` selectors all resolve; the only hex-like false positives
   are colours such as `#d7fff0`); 349 functions, 0 dead functions/constants; `styles.css`
-  absent and unreferenced in code; `grep apex-live-showcase` returns 0 hits.
+  absent and unreferenced in code; the old demo directory name appears nowhere in code or docs.
 - **Headless Chromium harness (mock bridge, 1440×880).** Six captures in `docs/images/`
   (`rack`, `sequencer`, `stage`, `render`, `settings`, `drawer`); boot probe `topbar:false`,
   `statusbar:false`, five stylesheets, body/scroll == viewport, `bodyBg rgb(27, 30, 29)`;

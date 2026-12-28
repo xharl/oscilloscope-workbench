@@ -156,14 +156,14 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 - `app/web/styles.css` (1,253 lines) and the top-bar/status-bar DOM, dead JS helpers and dead
   constants it served.
-- `examples/apex-live-showcase/` — the old demo project and its assets; its old-document fixture
-  is kept as `examples/legacy-opener.osc` for the round-trip tests, and the two render tests now
-  point at `tests/data/showcase/showcase.owb` (1600 samples/frame; the `30 fps × 1600 = 48 kHz`
+- The old live-showcase demo directory under `examples/` (its `.owb`, `.osc`, assets, bed and
+  event scripts); its old-document fixture is kept as `examples/legacy-opener.osc` for the
+  round-trip tests, and the two render tests now point at
+  `tests/data/showcase/showcase.owb` (1600 samples/frame; the `30 fps × 1600 = 48 kHz`
   assertion is unchanged).
 - Old UI screenshots and design mockups in `docs/images/` (`mockup-*.png`,
   `owb-gui-rack-1120.png`, `owb-gui-show*.png`, `owb-gui-windows.png`,
   `owb-gui-live-windows.png`, `owb-social.png`); every remaining image is referenced by a doc.
-- `grep apex-live-showcase` returns 0 hits.
 
 ### Performance
 
