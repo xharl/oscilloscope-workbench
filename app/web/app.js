@@ -27,35 +27,44 @@
     return invokeRaw(cmd, args);
   }
 
-  // ── binary preview payload (issue #29) ──────────────────────────────
-  // `render_raw` replies with [u32 LE meta_len][meta JSON, UTF-8][frame bytes]
-  // (payload documented at `RawMeta` in src-tauri/src/lib.rs). Tauri hands an
-  // `ipc::Response` body to the webview as an ArrayBuffer (octet-stream → the IPC
-  // protocol's `response.arrayBuffer()`), so the pixels never pass through base64:
-  // the profile's `WTF::base64DecodeToString` hot spot is gone from this path.
+  // ── preview frame payload ───────────────────────────────────────────
+  // Preview frames arrive on the Tauri channel `preview_start` was handed:
+  // `[u32 LE header_len][header JSON, UTF-8][RGBA8 pixels]` (see `preview.rs`).
+  // Tauri hands a raw body to the channel callback as an ArrayBuffer, so the pixels
+  // never pass through base64. The header is decoded here; the pixel buffer is
+  // transferred to `preview-worker.js` untouched.
   const META_DECODER = new TextDecoder('utf-8');
 
-  function parseRawPayload(buf) {
-    let bytes;
-    if (buf instanceof ArrayBuffer) {
-      bytes = new Uint8Array(buf);
-    } else if (ArrayBuffer.isView(buf)) {
-      bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
-    } else {
-      throw new Error('render_raw: expected a binary payload');
-    }
-    if (bytes.byteLength < 4) throw new Error('render_raw: payload shorter than its header');
-    const metaLen = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, true);
-    if (bytes.byteLength < 4 + metaLen) {
-      throw new Error(`render_raw: meta length ${metaLen} runs past the ${bytes.byteLength} byte payload`);
-    }
-    const meta = JSON.parse(META_DECODER.decode(bytes.subarray(4, 4 + metaLen)));
-    const pixels = bytes.subarray(4 + metaLen);
-    if (meta.imageBytes !== pixels.length) {
-      throw new Error(`render_raw: ${pixels.length} frame bytes, meta says ${meta.imageBytes}`);
-    }
-    return { meta, pixels };
-  }
+  // ───────────────────────── preview transport ─────────────────────────
+  // The Rust preview thread renders the visible surface and pushes RGBA8 frames
+  // over a Tauri Channel (`[u32 LE header_len][header JSON][RGBA8]`, see
+  // preview.rs). This page never polls for frames: it hands each payload to the
+  // draw worker (zero-copy ArrayBuffer transfer), acknowledges it so the thread
+  // can send the next one, and touches the DOM only on paused/on-demand frames so
+  // live playback costs zero layouts.
+  const pv = {
+    gen: 0,              // bumps on every preview_start; stale channel messages drop
+    active: false,
+    surface: null,       // 'rack' | 'project' currently previewed
+    channel: null,
+    snapshot: null,      // last snapshot handed to preview_start / preview_update
+    pendingSnapshot: null,
+    flushRaf: 0,
+    worker: null,
+    noWorker: false,
+    registered: new Set(),
+    stageActive: false,
+    pending: null,       // fallback (main-thread) undrawn frame
+    drawRaf: 0,
+    framesRx: 0,
+    framesDrawn: 0,
+    lastHeader: null,
+    lastRxAt: 0,
+    periods: [],
+    periodMs: 0,
+    lastSendMs: 0,
+    lastDrawMs: 0,
+  };
 
   // ───────────────────────────── state ─────────────────────────────
   const state = {
@@ -75,6 +84,11 @@
     rackKey: '',        // JSON key of the Rack graph request the graph was built for
     rackDirty: true,    // force the next `refreshRackGraph()` to rebuild
     rackError: null,    // last `rack_graph` failure message; cleared by a matching success
+    // Static Rack graph for the preview transport (motion preset off; the engine
+    // applies the motion tracks per frame from the request's motion fields).
+    previewGraph: '',
+    previewGraphKey: '',
+    previewGraphError: null,
     motion: { loop: 120 },
     // Derived from the registry params (`look.kind`, `profile.kind`, `render.raster`,
     // `render.preview_fps`) by `syncStaticControl`; the backend store is the one source
@@ -115,7 +129,6 @@
       raf: 0,
       frameTimes: [],     // arrival timestamps of drawn stage frames (1 s window)
       fps: 0,
-      surface: null,      // output surface (createCanvasSurface) while active
     },
     project: {
       doc: null,
@@ -140,6 +153,7 @@
       // exposure/bloom/halo/persistence override fields.
       sceneOverrides: {},
       sceneUiCue: -1, // cue index the scene form currently shows (refresh guard)
+      metaCue: -1,    // cue index the readouts were last refreshed for
       // ── live playback (#31): the backend transport snapshot, polled ──
       live: null,       // last live_status reply; kept after Stop so the strip shows the final snapshot (#110)
       liveTimer: null,  // poll timer
@@ -277,7 +291,6 @@
   const sceneControls = new Map();   // registry id -> { spec, el, out } (Show scene form)
 
   let renderTimer = null;
-  let playTimer = null;
   let lastRenderAt = 0;
   let bootPromise = null;
   // Issue #46: the next render is a live edit (a control/tube/graph change while paused),
@@ -388,39 +401,61 @@
   }
 
   // ───────────────────────────── rendering ─────────────────────────────
-  function makeRequest(fastSeek = false) {
-    // Optimization: the simulator beam/analog state always runs at the chosen
-    // raster, while live playback composites only the CRT look at a capped
-    // preview raster (256²). Pausing then needs no simulation replay.
+  // Which surface currently shows frames: the workbench (Show) or a Show-Stage on
+  // top of it, otherwise the Rack.
+  function activeSurface() {
+    if (state.workbench) return 'project';
+    if (state.stage.active && state.stage.prev === 'show') return 'project';
+    return 'rack';
+  }
+
+  // The Rack's preview graph: the same source and registry values the JSON view uses,
+  // with `motion.preset` forced off so the graph is frame-independent — the preview
+  // request carries the motion fields and the engine evaluates the tracks per frame
+  // (no per-frame graph rebuild, no plan recompile, no simulator replay).
+  function previewRackGraphRequest() {
+    const base = rackGraphRequest();
     return {
-      graph: graphString(),
-      frame: state.frame,
-      profile: state.preview.profile,
-      resolution: state.preview.res,
-      look: state.preview.look,
-      streamFs: 96000,
-      samples: sampleBudget(),
-      exposure: state.tube.exposure,
-      bloom: state.tube.bloom,
-      halo: state.tube.halo,
-      persistence: state.tube.persistence,
-      animate: 'off',
-      loopFrames: state.motion.loop,
-      // Only a loaded/applied document seeds the parameter store from its compiled
-      // graph: the Rack graph is rebuilt from the store every frame (motion included).
-      seedParams: Boolean(state.customGraph),
-      reset: false,
-      // The debug trace (1600 samples → ~26 kB of JSON) and the energy stats are
-      // developer-drawer reads: a paused render only asks for them while the drawer's
-      // debug section is open (opening it requests one refresh render).
-      debug: debugTraceWanted(),
-      preview: state.playing,
-      previewResolution: state.playing ? Math.min(state.preview.res, 256) : null,
-      // Issue #46, opt-in: a live edit may replay only the phosphor's visible tail.
-      // Everything else (playback, step, pause, export) leaves this false, which is the
-      // byte-identical full replay.
-      fastSeek,
+      source: base.source,
+      values: { ...base.values, 'motion.preset': 0 },
+      frame: 0,
+      samples: base.samples,
+      fs: 96000,
+      bpm: 120,
     };
+  }
+
+  let previewGraphPending = null;
+
+  async function refreshRackPreviewGraph() {
+    if (state.customGraph) return;
+    const key = JSON.stringify(previewRackGraphRequest());
+    if (state.previewGraph && state.previewGraphKey === key && !state.previewGraphError) return;
+    if (previewGraphPending && previewGraphPending.key === key) {
+      await previewGraphPending.promise;
+      return;
+    }
+    const promise = (async () => {
+      try {
+        const graph = await invoke('rack_graph', { req: previewRackGraphRequest() });
+        if (JSON.stringify(previewRackGraphRequest()) !== key) return;
+        state.previewGraph = graph;
+        state.previewGraphKey = key;
+        state.previewGraphError = null;
+      } catch (err) {
+        if (JSON.stringify(previewRackGraphRequest()) !== key) return;
+        const msg = (err && err.message) || String(err);
+        state.previewGraphError = msg;
+        showError(msg);
+        pushLogError(msg);
+      }
+    })();
+    previewGraphPending = { key, promise };
+    try {
+      await promise;
+    } finally {
+      if (previewGraphPending && previewGraphPending.promise === promise) previewGraphPending = null;
+    }
   }
 
   function debugTraceWanted() {
@@ -428,11 +463,81 @@
     return Boolean(drawerOpen && sec && sec.open);
   }
 
+  function numberOrUndefined(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  }
+
+  // The current preview snapshot for `surface` (see `PreviewRequest` in preview.rs).
+  // The nested request is the existing command request shape: `RenderRequest` for the
+  // Rack, `ProjectRenderRequest` for the Show timeline.
+  function buildPreviewSnapshot(surface, reset = false) {
+    const fps = clampPreviewFps(state.preview.playFps || 10);
+    const simRes = Math.max(1, Math.round(Number(state.preview.res) || 512));
+    const live = surface === 'project' && liveActive();
+    const playing = surface === 'rack' ? Boolean(state.playing) : Boolean(wbp().playing);
+    const previewRes = (playing || live) ? Math.min(simRes, 256) : simRes;
+    const snap = {
+      surface,
+      fps,
+      playing,
+      previewRes,
+      simRes,
+      values: { ...state.paramValues },
+      hasB: false,
+      mute: false,
+    };
+    if (surface === 'rack') {
+      const custom = Boolean(state.customGraph);
+      const graph = custom
+        ? JSON.stringify(state.customGraph)
+        : (state.previewGraph || state.rackGraph || '');
+      const req = {
+        graph,
+        frame: Math.max(0, Math.round(Number(state.frame) || 0)),
+        profile: state.preview.profile,
+        resolution: simRes,
+        look: state.preview.look,
+        streamFs: 96000,
+        samples: sampleBudget(),
+        animate: 'off',
+        loopFrames: Math.max(1, Math.round(state.motion.loop)),
+        seedParams: custom,
+        reset: false,
+        debug: false,
+        preview: true,
+        previewResolution: previewRes,
+        fastSeek: !playing && editSeek,
+      };
+      if (state.tube) {
+        req.exposure = numberOrUndefined(state.tube.exposure);
+        req.bloom = numberOrUndefined(state.tube.bloom);
+        req.halo = numberOrUndefined(state.tube.halo);
+        req.persistence = numberOrUndefined(state.tube.persistence);
+      }
+      if (!custom) {
+        req.motionPreset = numberOrUndefined(state.paramValues['motion.preset']);
+        req.motionAmp = numberOrUndefined(state.paramValues['motion.amp']);
+        req.motionPeriodBeats = numberOrUndefined(state.paramValues['motion.period_beats']);
+        req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
+        req.bpm = 120;
+      }
+      if (req.fastSeek) editSeek = false;
+      snap.rack = req;
+    } else {
+      snap.path = wbp().doc ? wbp().doc.path : '';
+      snap.project = projectRequest(reset);
+    }
+    return snap;
+  }
+
   async function renderNow() {
     if (!state.booted) return;
+    if (activeSurface() !== 'rack') return;
     if (!sourceChosen()) {
       // Import file tab with no file picked: keep the last frame, no render, no error (#91).
       if (state.playing) stopPlay(false);
+      stopPreview();
       setRunState('ready', 'READY');
       return;
     }
@@ -443,78 +548,25 @@
     state.busy = true;
     updateRackResetButton();
     lastRenderAt = performance.now();
-    const tIpc = lastRenderAt;
     if (!state.playing) setRunState('busy', 'RENDERING…');
     try {
       // The Rack graph is rebuilt from the registry store before every request (a
       // no-op when the key is unchanged or a custom graph owns the graph).
       await refreshRackGraph();
-      if (state.rackError) {
+      await refreshRackPreviewGraph();
+      if (state.rackError || state.previewGraphError) {
         // Keep the previous preview and the error banner: do not render the stale graph
         // as if the failed edit had succeeded (J3/C8).
         if (state.playing) stopPlay(false);
         setRunState('error', 'ERROR');
         return;
       }
-      // The opt-in fast seek belongs to the request a live edit asked for; consume it here
-      // so exactly that render gets it (a queued render builds a fresh request without it).
-      const req = makeRequest(editSeek);
-      editSeek = false;
-      // Preview path (issue #29): the live RGB preview goes through the binary
-      // `render_raw` command, which skips base64, the energy statistics and the
-      // debug payload. Pause/step/export keep the JSON `render` command (PNG +
-      // stats + debug for the inspector and the debug canvas), and so does the
-      // oracle look, whose preview frame is a grayscale PNG.
-      let resp;
-      let raw = null;
-      if (req.preview && req.look !== 'oracle') {
-        const parsed = parseRawPayload(await invoke('render_raw', { req }));
-        resp = parsed.meta;
-        raw = parsed.pixels;
+      const snap = buildPreviewSnapshot('rack');
+      if (pv.active && pv.surface === 'rack' && pv.channel) {
+        queuePreviewUpdate(snap);
       } else {
-        resp = await invoke('render', { req });
+        await startPreview('rack', snap);
       }
-      const tApplyStart = performance.now();
-      state.perf.ipcMs = tApplyStart - tIpc;
-      // drawDebug() reads state.lastResp.debug; the preview meta carries no debug
-      // payload (skipped on preview requests), so a playing frame must not replace
-      // the last full response the paused debug view draws from.
-      if (!raw) state.lastResp = resp;
-      state.lastError = null;
-      hideError();
-      state.perf.uiTick++;
-      // Scope updates every frame; the heavier inspector DOM stays on a
-      // 4-frame cadence during live playback. The debug canvas is paused-only
-      // (issue #47): it is redrawn once when playback stops or a paused frame
-      // applies, never inside a playing frame — drawDebug() was the top JS
-      // entry (`getBoundingClientRect` 38.8 ms) and forced a layout per frame.
-      const fullUi = !state.playing || state.perf.uiTick % 4 === 0;
-      const drawNow = !state.playing;
-      applyResponse(resp, fullUi, drawNow, raw);
-      state.perf.applyMs = performance.now() - tApplyStart;
-      recordArrival();
-      updatePerfUi();
-      if (fullUi) pushLog(resp);
-      sendPerfNote(resp);
-      // Decode asynchronously: awaiting img.decode() here serialised a
-      // software WebKit decode (~75 ms) into every frame. Sample its cost for
-      // telemetry without blocking the pipeline.
-      if (resp.mime !== 'image/x-rgb') {
-        const img = $('#scopeImg');
-        const srcNow = img.src;
-        if (img.decode) {
-          const tDecode = performance.now();
-          img.decode().then(() => {
-            if (img.src === srcNow) {
-              state.perf.decodeMs = performance.now() - tDecode;
-              updatePerfUi();
-            }
-          }).catch(() => {});
-        }
-      } else {
-        state.perf.decodeMs = 0;
-      }
-      if (!state.playing) setRunState('ready', 'READY');
     } catch (err) {
       const msg = (err && err.message) || String(err);
       state.lastError = msg;
@@ -527,8 +579,6 @@
       if (state.queued) {
         state.queued = false;
         renderNow();
-      } else if (state.playing) {
-        scheduleTick();
       }
     }
   }
@@ -538,21 +588,6 @@
     if (renderTimer) clearTimeout(renderTimer);
     renderTimer = setTimeout(() => {
       renderTimer = null;
-      renderNow();
-    }, delay);
-  }
-
-  function scheduleTick() {
-    if (!state.playing) return;
-    if (playTimer) clearTimeout(playTimer);
-    const period = 1000 / Math.max(1, state.preview.playFps);
-    const elapsed = performance.now() - lastRenderAt;
-    const delay = Math.max(0, period - elapsed);
-    playTimer = setTimeout(() => {
-      playTimer = null;
-      if (!state.playing) return;
-      state.frame = (state.frame + 1) % state.motion.loop;
-      updateTransport();
       renderNow();
     }, delay);
   }
@@ -573,18 +608,18 @@
     state.perf.arrivals = [];
     state.perf.liveFps = 0;
     flushPerfNotes();
-    if (playTimer) {
-      clearTimeout(playTimer);
-      playTimer = null;
-    }
     updateTransport();
     // Running → paused: the pill says Rendering while playing, Ready once stopped. An
     // error banner owns the state instead when one is up (showError set it).
     if ($('#errorBanner').hidden) setRunState('ready', 'READY');
     if (rerender) renderNow();
-    // The debug canvas is paused-only now, so a stop that skips the re-render
-    // (reset / Home / error path) still needs its one paused draw.
-    else requestAnimationFrame(drawDebug);
+    else {
+      // Tell the preview thread to stop ticking; the frame stays on screen.
+      pushPlayingState('rack');
+      // The debug canvas is paused-only now, so a stop that skips the re-render
+      // (reset / Home / error path) still needs its one paused draw.
+      requestAnimationFrame(drawDebug);
+    }
   }
 
   function togglePlay() {
@@ -599,11 +634,7 @@
   }
 
   function stepFrame(delta) {
-    if (state.playing) {
-      state.playing = false;
-      if (playTimer) clearTimeout(playTimer);
-      playTimer = null;
-    }
+    if (state.playing) state.playing = false;
     state.frame = (state.frame + delta + state.motion.loop) % state.motion.loop;
     updateTransport();
     scheduleRender(15);
@@ -634,6 +665,7 @@
         setRunState('ready', 'READY');
         setFootMsg(settingsOk ? 'Core ready · rendering first frame' : 'Core ready · settings unavailable');
         await renderNow();
+        await waitForRackIdle();
       } catch (err) {
         const msg = (err && err.message) || String(err);
         setRunState('error', 'OFFLINE');
@@ -676,110 +708,94 @@
     $('#profileTau').textContent = `${p.phosphorTauMs} ms`;
   }
 
-  // ───────────────────────────── response → UI ─────────────────────────────
-  // Live preview pixels (issue #29): RGB8 straight from the binary IPC into the
-  // canvas' RGBA ImageData. One ImageData + one Uint32Array per preview size —
-  // the old path called `createImageData(w, h)` on every frame (a fresh 256² × 4 B
-  // buffer, zero-filled and GC'd per frame) on top of the `atob` of a base64 frame.
-  function packRawImage(cctx, meta, rgb) {
-    const w = meta.width;
-    const h = meta.height;
-    const px = w * h;
-    let slot = state.raw;
-    if (!slot || slot.w !== w || slot.h !== h) {
-      const imageData = cctx.createImageData(w, h);
-      slot = { w, h, imageData, out32: new Uint32Array(imageData.data.buffer) };
-      state.raw = slot;
-    }
-    const out32 = slot.out32;
-    // RGBA little-endian packs as one Uint32 store per pixel (x86 host).
-    for (let i = 0, j = 0; i < px; i++, j += 3) {
-      out32[i] = 0xff000000
-        | (rgb[j + 2] << 16)
-        | (rgb[j + 1] << 8)
-        | rgb[j];
-    }
-    return slot.imageData;
+  // ───────────────────────── preview frames → UI ─────────────────────────
+  // Frames arrive on the preview channel (see preview.rs): `[u32 LE header_len]
+  // [header JSON][RGBA8 pixels]`. The heavy work — wrapping the pixels in an
+  // ImageData view and painting them — happens in `preview-worker.js` on an
+  // OffscreenCanvas; this thread only parses the small header, acknowledges the
+  // frame and transfers the buffer. Steady-state playback writes no DOM at all.
+
+  const PreviewChannel = TAURI && TAURI.core && TAURI.core.Channel;
+  let mockChannelId = 0;
+
+  function makePreviewChannel() {
+    if (PreviewChannel) return new PreviewChannel();
+    // A bridge without a Channel class (a test mock): the same `__CHANNEL__:<id>`
+    // `toJSON` contract Tauri's IPC uses to resolve a channel argument.
+    const id = `mock-${++mockChannelId}`;
+    const channel = { onmessage: null };
+    channel.toJSON = () => `__CHANNEL__:${id}`;
+    return channel;
   }
 
-  function drawRawPreview(screen, meta, rgb, canvas = null) {
-    const w = meta.width;
-    const h = meta.height;
-    if (rgb.length !== w * h * 3) throw new Error(`raw preview: ${rgb.length} bytes for ${w}x${h}`);
-    // The editor draws into `#scopeCanvas`; the project workbench (#30) passes its own
-    // canvas — one pixel path, one cached `ImageData` per size (`state.raw`).
-    if (!canvas) canvas = $('#scopeCanvas');
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    const cctx = canvas.getContext('2d');
-    cctx.putImageData(packRawImage(cctx, meta, rgb), 0, 0);
-    screen.classList.add('raw-mode');
+  function previewCanvasEl(key) {
+    if (key === 'rack') return $('#scopeCanvas');
+    if (key === 'project') return $('#wbCanvas');
+    if (key === 'stage') return $('#stageCanvas');
+    return null;
   }
 
-  // Output path (D7): one small surface per destination. The window surface draws into
-  // the Stage canvas (putImageData through a cached ImageData); a future NDI/Spout or
-  // recorder backend implements the same three methods and nothing else changes.
-  function createCanvasSurface(canvas) {
-    const surface = {
-      kind: 'window',
-      present(meta, rgb) {
-        const w = meta.width;
-        const h = meta.height;
-        if (rgb.length !== w * h * 3) throw new Error(`raw preview: ${rgb.length} bytes for ${w}x${h}`);
-        surface.resize(w, h);
-        const cctx = canvas.getContext('2d');
-        cctx.putImageData(packRawImage(cctx, meta, rgb), 0, 0);
-      },
-      clear() {
-        const cctx = canvas.getContext('2d');
-        if (cctx) cctx.clearRect(0, 0, canvas.width, canvas.height);
-      },
-      resize(w, h) {
-        if (canvas.width !== w || canvas.height !== h) {
-          canvas.width = w;
-          canvas.height = h;
+  function ensurePreviewWorker() {
+    if (pv.worker || pv.noWorker) return pv.worker;
+    if (typeof Worker !== 'function' || typeof OffscreenCanvas !== 'function') {
+      pv.noWorker = true;
+      return null;
+    }
+    try {
+      const worker = new Worker('preview-worker.js');
+      worker.onmessage = (event) => {
+        const msg = event.data;
+        if (msg && msg.type === 'drawn') {
+          pv.lastDrawMs = Number(msg.drawMs) || 0;
+          pv.framesDrawn++;
+          state.perf.drawMs = pv.lastDrawMs;
+          noteStageDrawn();
         }
-      },
-    };
-    return surface;
+      };
+      worker.onerror = () => {
+        pv.noWorker = true;
+      };
+      pv.worker = worker;
+      return worker;
+    } catch (err) {
+      pv.noWorker = true;
+      return null;
+    }
   }
 
-  // Stage-from-Rack (U7/C2): the Rack frame is presented through the same output
-  // surface as Show (`state.stage.surface`) so Stage follows Rack renders, including
-  // playback. Frames arrive as raw RGB8 (binary preview), inline RGB (image/x-rgb)
-  // or PNG (paused `render` / oracle look).
-  function presentStagePixels(meta, rgb) {
-    if (!state.stage.active || state.stage.prev !== 'rack' || !state.stage.surface) return;
-    state.stage.surface.present(meta, rgb);
-    const view = $('#stageView');
-    if (view) view.classList.add('raw-mode');
-    noteStageFrame();
-    hideStageError();
-  }
-
-  function presentStagePng(resp) {
-    if (!state.stage.active || state.stage.prev !== 'rack') return;
-    const canvas = $('#stageCanvas');
+  // Transfer one canvas to the draw worker (once per canvas). Without a worker
+  // the same canvas is painted on the main thread from the ImageData view.
+  function ensureCanvasRegistered(key) {
+    if (pv.registered.has(key)) return;
+    const canvas = previewCanvasEl(key);
     if (!canvas) return;
-    const img = new Image();
-    img.onload = () => {
-      if (!state.stage.active || state.stage.prev !== 'rack' || !state.stage.surface) return;
-      const w = resp.width || img.naturalWidth || 512;
-      const h = resp.height || img.naturalHeight || w;
-      state.stage.surface.resize(w, h);
-      const cctx = canvas.getContext('2d');
-      cctx.drawImage(img, 0, 0, w, h);
-      const view = $('#stageView');
-      if (view) view.classList.remove('raw-mode');
-      noteStageFrame();
-      hideStageError();
-    };
-    img.src = `data:${resp.mime || 'image/png'};base64,${resp.pngBase64}`;
+    const screen = key === 'rack' ? $('#scopeScreen') : (key === 'project' ? $('#wbScreen') : null);
+    if (screen) {
+      // One-time class flip: the canvas is the visible surface from here on.
+      if (!screen.classList.contains('raw-mode')) screen.classList.add('raw-mode');
+      if (!screen.classList.contains('has-frame')) screen.classList.add('has-frame');
+    }
+    const worker = ensurePreviewWorker();
+    if (worker && typeof canvas.transferControlToOffscreen === 'function') {
+      try {
+        const offscreen = canvas.transferControlToOffscreen();
+        worker.postMessage({ type: 'register', key, canvas: offscreen }, [offscreen]);
+        pv.registered.add(key);
+        return;
+      } catch (err) {
+        pv.noWorker = true;
+      }
+    }
+    pv.registered.add(key);
   }
 
-  function noteStageFrame() {
+  function previewTargets(surface) {
+    const targets = [surface];
+    if (pv.stageActive) targets.push('stage');
+    return targets;
+  }
+
+  function noteStageDrawn() {
     if (!state.stage.active) return;
     const now = performance.now();
     const times = state.stage.frameTimes;
@@ -791,144 +807,432 @@
     }
   }
 
-  function applyResponse(resp, fullUi = true, drawNow = true, raw = null) {
-    const img = $('#scopeImg');
-    const screen = $('#scopeScreen');
-    screen.classList.add('has-frame');
-    state.lastShown = resp;
-    // A preview response omits the energy statistics and the debug trace (issue
-    // #29 — they are computed on pause), so their readouts keep the last paused
-    // values instead of blanking to '—' for every playing frame.
-    const lean = resp.energyPeak == null;
-    const rackStage = state.stage.active && state.stage.prev === 'rack';
-    if (raw) {
-      drawRawPreview(screen, resp, raw);
-      if (rackStage) presentStagePixels(resp, raw);
-    } else if (resp.mime === 'image/x-rgb') {
-      // Live preview: raw RGB8 straight into a canvas ImageData. This skips
-      // WebKit's software image decode + <img> paint path (~75 ms/frame here).
-      const bin = atob(resp.pngBase64);
-      const w = resp.width, h = resp.height;
-      const px = w * h;
-      if (bin.length !== px * 3) throw new Error(`raw preview: ${bin.length} bytes for ${w}x${h}`);
-      const canvas = $('#scopeCanvas');
-      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
-      const cctx = canvas.getContext('2d');
-      const id = cctx.createImageData(w, h);
-      // RGBA little-endian packs as one Uint32 store per pixel (x86 host).
-      const out32 = new Uint32Array(id.data.buffer);
-      for (let i = 0, j = 0; i < px; i++, j += 3) {
-        out32[i] = 0xff000000
-          | (bin.charCodeAt(j + 2) << 16)
-          | (bin.charCodeAt(j + 1) << 8)
-          | bin.charCodeAt(j);
+  function postPreviewFrame(header, buffer, offset, bytes) {
+    const targets = previewTargets(pv.surface);
+    const w = Number(header.previewRes) || 0;
+    const h = w;
+    if (pv.worker) {
+      // Transfer the received buffer untouched (the JSON header stays at the front;
+      // the worker views the pixels at `offset`) so neither side copies the frame.
+      pv.worker.postMessage({ type: 'frame', targets, header, buffer, offset, bytes, w, h }, [buffer]);
+      return;
+    }
+    // Fallback (no Worker / OffscreenCanvas): main-thread draw, coalesced to one
+    // animation frame; a newer frame replaces the waiting one.
+    pv.pending = { targets, header, buffer, offset, bytes, w, h };
+    if (!pv.drawRaf) pv.drawRaf = requestAnimationFrame(drawPreviewMain);
+  }
+
+  function drawPreviewMain() {
+    pv.drawRaf = 0;
+    const job = pv.pending;
+    pv.pending = null;
+    if (!job) return;
+    const t0 = performance.now();
+    for (const key of job.targets) {
+      const canvas = previewCanvasEl(key);
+      if (!canvas) continue;
+      if (canvas.width !== job.w) canvas.width = job.w;
+      if (canvas.height !== job.h) canvas.height = job.h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+      const view = new Uint8ClampedArray(job.buffer, job.offset, job.bytes);
+      ctx.putImageData(new ImageData(view, job.w, job.h), 0, 0);
+    }
+    pv.lastDrawMs = performance.now() - t0;
+    pv.framesDrawn++;
+    state.perf.drawMs = pv.lastDrawMs;
+    noteStageDrawn();
+  }
+
+  function sendPreviewAck(frame) {
+    invoke('preview_ack', { frame }).catch(() => {});
+  }
+
+  function handlePreviewError(gen, msg) {
+    if (gen !== pv.gen) return;
+    const text = String(msg || 'preview failed');
+    state.lastError = text;
+    pv.active = false;
+    showError(text);
+    pushLogError(text);
+    if (state.playing) stopPlay(false);
+    if (wbp().playing) {
+      wbp().playing = false;
+      updateWbTransport();
+    }
+  }
+
+  // One frame arrived on the channel: parse the header, acknowledge the frame, hand
+  // the buffer to the worker. No DOM here — live playback must not lay out.
+  function onPreviewMessage(gen, message) {
+    if (gen !== pv.gen) return;
+    const t0 = performance.now();
+    if (!(message instanceof ArrayBuffer)) {
+      const text = typeof message === 'string'
+        ? message
+        : (message && typeof message === 'object' && message.error ? message.error : '');
+      if (text) handlePreviewError(gen, text);
+      return;
+    }
+    const view = new Uint8Array(message);
+    if (view.byteLength < 4) return;
+    const headerLen = new DataView(message, 0, 4).getUint32(0, true);
+    const offset = 4 + headerLen;
+    if (view.byteLength < offset) return;
+    let header;
+    try {
+      header = JSON.parse(META_DECODER.decode(view.subarray(4, offset)));
+    } catch (err) {
+      return;
+    }
+    const imageBytes = Number(header.imageBytes) || (view.byteLength - offset);
+    if (view.byteLength - offset < imageBytes) return;
+
+    // One frame in flight: tell the Rust thread this frame landed.
+    sendPreviewAck(header.frame);
+
+    const now = performance.now();
+    if (pv.lastRxAt) {
+      pv.periodMs = now - pv.lastRxAt;
+      pv.periods.push(pv.periodMs);
+      if (pv.periods.length > 240) pv.periods.shift();
+    }
+    pv.lastRxAt = now;
+    pv.framesRx++;
+    pv.lastHeader = header;
+    // Clearing a previous error is a DOM write: only do it when there is one, so
+    // steady-state playback never dirties style (the read is free).
+    if (state.lastError !== null || !$('#errorBanner').hidden) {
+      state.lastError = null;
+      hideError();
+    }
+    syncPreviewState(header);
+
+    postPreviewFrame(header, message, offset, imageBytes);
+
+    const sendMs = performance.now() - t0;
+    pv.lastSendMs = sendMs;
+    if (state.profileLog) streamPerfNote(header, sendMs);
+    if (!header.playing) applyFrameHeaderToUi(header);
+  }
+
+  // Keep JS transport state in step with the frames without writing the DOM.
+  function headerToMeta(header) {
+    const prev = state.lastShown || {};
+    return {
+      mime: 'image/rgba',
+      rgb: true,
+      preview: true,
+      width: header.previewRes,
+      height: header.previewRes,
+      resolution: header.previewRes,
+      simResolution: header.simRes,
+      frameIndex: header.frame,
+      frameN: header.frameN,
+      scopeFps: header.scopeFps,
+      streamFs: 96000,
+      totalMs: header.totalMs,
+      evalMs: header.evalMs,
+      crtMs: header.crtMs,
+      advanceMs: header.advanceMs,
+      encodeMs: 0,
+      nodes: Number(prev.nodes) || 0,
+      sink: prev.sink || '',
+      order: prev.order || [],
+      profile: state.preview.profile,
+      look: state.preview.look,
+      imageBytes: header.imageBytes,
+      xformParams: prev.xformParams || [],
+      energyPeak: prev.energyPeak == null ? null : prev.energyPeak,
+      litFraction: prev.litFraction == null ? null : prev.litFraction,
+      debug: prev.debug || null,
+      beat: header.beat,
+      playing: Boolean(header.playing),
+      gains: header.gains,
+      mute: header.mute,
+      cc: header.cc || [],
+    };
+  }
+
+  function syncPreviewState(header) {
+    if (header.surface === 'project') {
+      wbp().beat = Number(header.beat) || 0;
+      // The thread stopped ticking on its own (timeline end without loop): the
+      // transport is paused now even though the front end did not ask for it.
+      if (!header.playing && wbp().playing) {
+        wbp().playing = false;
+        updateWbTransport();
       }
-      cctx.putImageData(id, 0, 0);
-      screen.classList.add('raw-mode');
-      if (rackStage) {
-        const rgb = new Uint8Array(bin.length);
-        for (let k = 0; k < bin.length; k++) rgb[k] = bin.charCodeAt(k);
-        presentStagePixels(resp, rgb);
-      }
+      wbp().meta = Object.assign(wbp().meta || {}, {
+        width: header.previewRes,
+        height: header.previewRes,
+        resolution: header.previewRes,
+        simResolution: header.simRes,
+        frameIndex: header.frame,
+        frameN: header.frameN,
+        scopeFps: header.scopeFps,
+        totalMs: header.totalMs,
+        evalMs: header.evalMs,
+        crtMs: header.crtMs,
+        imageBytes: header.imageBytes,
+        beat: wbp().beat,
+        totalBeats: Number(header.totalBeats) || 0,
+        bpm: Number(header.bpm) || 0,
+        looping: Boolean(header.looping),
+      });
     } else {
-      img.src = `data:${resp.mime || 'image/png'};base64,${resp.pngBase64}`;
-      screen.classList.remove('raw-mode');
-      if (rackStage) presentStagePng(resp);
+      state.frame = Math.max(0, Math.round(Number(header.frame) || 0));
+      const meta = headerToMeta(header);
+      state.lastShown = meta;
+      state.lastResp = meta;
     }
+  }
 
-    setText('#osdRes', `${resp.resolution}²`);
-    setText('#osdFrame', `F${String(resp.frameIndex).padStart(3, '0')}`);
-    setText('#osdProfile', resp.profile.toUpperCase());
-    setText('#osdChannel', resp.look === 'oracle' ? 'CH1 · ORACLE' : 'CH1 · XY');
-    setText('#osdLook', resp.look === 'oracle' ? 'CALIBRATION RASTER' : 'P31 · 520 nm');
-    updateScopeStatus(resp);
-    updateStatusContext();
-
-    // metrics
-    const r = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : '—');
-    if (fullUi) {
-
-      setText('#mTotalMs', r(resp.totalMs, 1));
-      setText('#mEvalMs', `${r(resp.evalMs, 2)} ms`);
-      setText('#mCrtMs', `${r(resp.crtMs, 1)} ms`);
-      setText('#mAdvanceMs', `${r(resp.advanceMs, 1)} ms`);
-      setText('#mSamples', String(resp.frameN));
-      setText('#mScopeFps', `${r(resp.scopeFps, 2)} Hz`);
-      setText('#mNodes', String(resp.nodes));
-      if (!lean) {
-        setText('#mSeam', resp.debug ? r(resp.debug.seamJump, 5) : '—');
-        setText('#mPeak', Number.isFinite(resp.energyPeak)
-          ? (resp.energyPeak >= 100 || (resp.energyPeak > 0 && resp.energyPeak < 0.01)
-              ? resp.energyPeak.toExponential(2)
-              : resp.energyPeak.toFixed(2))
-          : '—');
-        setText('#mLit', `${r(resp.litFraction * 100, 2)} %`);
-      }
-
-      const budgetPct = (resp.evalMs / 16.6667) * 100;
-      setText('#mBudgetPct', `${Math.round(budgetPct)} %`);
-      const fill = $('#budgetFill');
-      const fillW = `${Math.min(100, budgetPct)}%`;
+  // Paused / on-demand frame: refresh the readouts once. Live playback frames skip
+  // this entirely — the old markup is replaced by the plate surfaces later.
+  function applyFrameHeaderToUi(header) {
+    const r = (v, d = 1) => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—');
+    state.perf.ipcMs = pv.lastSendMs;
+    state.perf.applyMs = 0;
+    state.perf.decodeMs = 0;
+    state.perf.drawMs = pv.lastDrawMs;
+    if (Number(header.fps) > 0) state.perf.liveFps = Number(header.fps);
+    if (header.surface === 'project') {
+      applyProjectHeaderToUi(header);
+      return;
+    }
+    updatePerfUi();
+    const meta = state.lastShown || headerToMeta(header);
+    setText('#osdRes', `${meta.resolution}²`);
+    setText('#osdFrame', `F${String(header.frame).padStart(3, '0')}`);
+    setText('#osdProfile', String(meta.profile || state.preview.profile).toUpperCase());
+    setText('#osdChannel', meta.look === 'oracle' ? 'CH1 · ORACLE' : 'CH1 · XY');
+    setText('#osdLook', meta.look === 'oracle' ? 'CALIBRATION RASTER' : 'P31 · 520 nm');
+    setText('#mTotalMs', r(header.totalMs, 1));
+    setText('#mEvalMs', `${r(header.evalMs, 2)} ms`);
+    setText('#mCrtMs', `${r(header.crtMs, 1)} ms`);
+    setText('#mAdvanceMs', `${r(header.advanceMs, 1)} ms`);
+    setText('#mSamples', String(header.frameN));
+    setText('#mScopeFps', `${r(header.scopeFps, 2)} Hz`);
+    const budgetPct = Number(header.evalMs) / 16.6667 * 100;
+    const pct = Math.round(Number.isFinite(budgetPct) ? budgetPct : 0);
+    setText('#mBudgetPct', `${pct} %`);
+    const fill = $('#budgetFill');
+    if (fill) {
+      const fillW = `${Math.min(100, pct)}%`;
       if (fill.style.width !== fillW) fill.style.width = fillW;
-      fill.classList.toggle('warn', budgetPct > 100 && budgetPct <= 200);
-      fill.classList.toggle('over', budgetPct > 200);
-
+      fill.classList.toggle('warn', pct > 100 && pct <= 200);
+      fill.classList.toggle('over', pct >200);
     }
+    updateTransport(meta);
+    updateStatusContext();
+    setFootMsg(`Frame ${state.frame} rendered in ${r(header.totalMs, 1)} ms · ${header.frameN} samples @ ${r(header.scopeFps, 2)} Hz`);
+    if ($('#errorBanner').hidden) setRunState('ready', 'READY');
+    if (debugTraceWanted()) refreshDebugTrace();
+    else drawDebug();
+  }
 
-    // pipeline (rebuild only when the order/kinds actually changes)
+  function applyProjectHeaderToUi(header) {
+    const r = (v, d = 1) => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—');
+    const screen = $('#wbScreen');
+    if (screen && !screen.classList.contains('has-frame')) screen.classList.add('has-frame');
+    const p = wbp();
+    const meta = p.meta || {};
+    setText('#wbOsdRes', `${header.previewRes}²`);
+    setText('#wbOsdBeat', `B${p.beat.toFixed(2)}`);
+    setText('#wbOsdMs', `${r(header.totalMs, 1)} ms`);
+    const total = Number(meta.totalBeats || 0) || 0;
+    setText('#wbBeatRead', `BEAT ${p.beat.toFixed(2)} / ${total.toFixed(2)}`);
+    const cue = wbCueFor(p.beat);
+    if (cue) {
+      setText('#wbCueRead', `CUE ${cue.index + 1} · ${cue.oscillation}`);
+      setText(
+        '#wbBeatLine',
+        `beat ${p.beat.toFixed(2)} / ${total.toFixed(1)} · cue ${cue.index + 1} · transition —`
+      );
+      if (p.metaCue !== cue.index) {
+        p.metaCue = cue.index;
+        updateWorkbenchSelection(cue.index);
+      }
+    }
+    setText('#wbOsdCue', String(cue ? cue.oscillation : '—').toUpperCase());
+    setText('#wbOsdProfile', String(state.preview.profile || '').toUpperCase());
+    refreshTransRead();
+    if (state.stage.active) hideStageError();
+    const slider = $('#wbBeat');
+    if (slider && document.activeElement !== slider) slider.value = String(p.beat);
+    updateStatusContext();
+    updateStageHud();
+  }
+
+  // The developer drawer's debug trace / energy stats are reads the binary preview
+  // does not carry (they are computed only on a full `render`): when the trace pane
+  // is open, fetch one paused JSON render for the current frame and draw from it.
+  let debugTraceBusy = false;
+
+  async function refreshDebugTrace() {
+    if (!state.booted || state.playing || debugTraceBusy || !debugTraceWanted()) return;
+    let graph;
+    if (state.customGraph) graph = JSON.stringify(state.customGraph);
+    else if (state.previewGraph) graph = state.previewGraph;
+    else if (state.rackGraph) graph = state.rackGraph;
+    else return;
+    debugTraceBusy = true;
+    try {
+      const req = {
+        graph,
+        frame: state.frame,
+        profile: state.preview.profile,
+        resolution: state.preview.res,
+        look: state.preview.look,
+        streamFs: 96000,
+        samples: sampleBudget(),
+        exposure: state.tube.exposure,
+        bloom: state.tube.bloom,
+        halo: state.tube.halo,
+        persistence: state.tube.persistence,
+        animate: 'off',
+        loopFrames: state.motion.loop,
+        seedParams: Boolean(state.customGraph),
+        reset: false,
+        debug: true,
+        preview: false,
+        previewResolution: null,
+        fastSeek: false,
+      };
+      if (!state.customGraph) {
+        req.motionPreset = numberOrUndefined(state.paramValues['motion.preset']);
+        req.motionAmp = numberOrUndefined(state.paramValues['motion.amp']);
+        req.motionPeriodBeats = numberOrUndefined(state.paramValues['motion.period_beats']);
+        req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
+        req.bpm = 120;
+      }
+      const resp = await invoke('render', { req });
+      if (!resp || !resp.debug || state.playing) return;
+      state.lastResp = resp;
+      const r = (v, d = 1) => (Number.isFinite(v) ? v.toFixed(d) : '—');
+      setText('#mSeam', r(resp.debug.seamJump, 5));
+      setText('#mPeak', Number.isFinite(resp.energyPeak)
+        ? (resp.energyPeak >= 100 || (resp.energyPeak > 0 && resp.energyPeak < 0.01)
+            ? resp.energyPeak.toExponential(2)
+            : resp.energyPeak.toFixed(2))
+        : '—');
+      setText('#mLit', `${r(Number(resp.litFraction) * 100, 2)} %`);
+      setText('#mNodes', String(resp.nodes));
+      setText('#debugSamples', resp.debug ? `${resp.debug.n} samples` : 'no samples');
+      setText('#legendSeam', resp.debug ? r(resp.debug.seamJump, 4) : '—');
+      setText('#factNodes', String(resp.nodes));
+      setText('#factSink', resp.sink || '');
+      updatePipelineUi(resp);
+      drawDebug();
+    } catch (err) {
+      // The trace is a developer read; preview errors have their own banner path.
+    } finally {
+      debugTraceBusy = false;
+    }
+  }
+
+  function updatePipelineUi(resp) {
     const g = state.rackGraphObj || state.customGraph;
     const kindById = new Map(((g && g.nodes) || []).map((n) => [n.id, n.kind]));
     const pipeKey = (resp.order || []).map((id) => `${id}:${kindById.get(id) || ''}`).join('|');
-    if (state.perf.pipelineKey !== pipeKey) {
-      state.perf.pipelineKey = pipeKey;
-      const pipe = $('#pipeline');
-      pipe.innerHTML = '';
-      (resp.order || []).forEach((id, i) => {
-        const div = document.createElement('div');
-        div.className = 'pipe-node';
-        const idx = document.createElement('span');
-        idx.className = 'idx';
-        idx.textContent = String(i + 1).padStart(2, '0');
-        const kind = document.createElement('span');
-        kind.className = 'kind';
-        kind.textContent = id;
-        const pill = document.createElement('span');
-        pill.className = 'kind-pill';
-        pill.textContent = kindById.get(id) || 'node';
-        div.append(idx, kind, pill);
-        pipe.appendChild(div);
+    if (state.perf.pipelineKey === pipeKey) return;
+    state.perf.pipelineKey = pipeKey;
+    const pipe = $('#pipeline');
+    if (!pipe) return;
+    pipe.innerHTML = '';
+    (resp.order || []).forEach((id, i) => {
+      const div = document.createElement('div');
+      div.className = 'pipe-node';
+      const idx = document.createElement('span');
+      idx.className = 'idx';
+      idx.textContent = String(i + 1).padStart(2, '0');
+      const kind = document.createElement('span');
+      kind.className = 'kind';
+      kind.textContent = id;
+      const pill = document.createElement('span');
+      pill.className = 'kind-pill';
+      pill.textContent = kindById.get(id) || 'node';
+      div.append(idx, kind, pill);
+      pipe.appendChild(div);
+    });
+    setText('#pipelineCount', `${resp.nodes} nodes`);
+  }
+
+  // ───────────────────────── preview control ─────────────────────────
+  // One preview thread at a time: `preview_start` replaces whatever was running.
+  function stopPreview() {
+    const wasActive = pv.active;
+    pv.gen++;
+    pv.active = false;
+    pv.surface = null;
+    pv.channel = null;
+    pv.snapshot = null;
+    resetPreviewFlush();
+    if (wasActive) invoke('preview_stop').catch(() => {});
+  }
+
+  // Drop a queued snapshot flush (a surface switch or stop makes it stale).
+  function resetPreviewFlush() {
+    if (pv.flushRaf) {
+      cancelAnimationFrame(pv.flushRaf);
+      pv.flushRaf = 0;
+    }
+    pv.pendingSnapshot = null;
+  }
+
+  async function startPreview(surface, snap) {
+    const gen = ++pv.gen;
+    pv.active = false;
+    pv.surface = surface;
+    pv.snapshot = snap;
+    pv.channel = null;
+    resetPreviewFlush();
+    pv.lastRxAt = 0;
+    pv.periods = [];
+    pv.periodMs = 0;
+    pv.framesRx = 0;
+    ensureCanvasRegistered(surface);
+    if (pv.stageActive) ensureCanvasRegistered('stage');
+    const channel = makePreviewChannel();
+    channel.onmessage = (message) => onPreviewMessage(gen, message);
+    pv.channel = channel;
+    try {
+      await invoke('preview_start', { channel, req: snap });
+      if (gen === pv.gen) pv.active = true;
+    } catch (err) {
+      handlePreviewError(gen, (err && err.message) || String(err));
+    }
+  }
+
+  // Coalesce snapshot updates to one `preview_update` per animation frame; the
+  // thread samples the newest snapshot, so only the last one matters.
+  function queuePreviewUpdate(snap) {
+    if (pv.snapshot && pv.snapshot.surface !== snap.surface) return;
+    pv.pendingSnapshot = snap;
+    if (pv.flushRaf) return;
+    pv.flushRaf = requestAnimationFrame(() => {
+      pv.flushRaf = 0;
+      const next = pv.pendingSnapshot;
+      pv.pendingSnapshot = null;
+      if (!next || !pv.active || !pv.channel || next.surface !== pv.surface) return;
+      pv.snapshot = next;
+      invoke('preview_update', { req: next }).catch((err) => {
+        handlePreviewError(pv.gen, (err && err.message) || String(err));
       });
-      setText('#pipelineCount', `${resp.nodes} nodes`);
-    }
+    });
+  }
 
-    // readouts / transport
-    if (!lean) {
-      setText('#debugSamples', resp.debug ? `${resp.debug.n} samples` : 'no samples');
-      setText('#legendSeam', resp.debug ? r(resp.debug.seamJump, 4) : '—');
-    }
-    const totalFrames = state.motion.loop;
-    setText('#frameReadout', `FRAME ${String(state.frame).padStart(3, '0')} / ${totalFrames - 1}`);
-    setText('#timeReadout', `${(state.frame / Math.max(1e-9, resp.scopeFps)).toFixed(3)} s`);
-    setText('#factNodes', String(resp.nodes));
-    setText('#factSink', resp.sink);
-
-    updateTransport();
-    if (drawNow) {
-      const tDraw = performance.now();
-      drawDebug();
-      state.perf.drawMs = performance.now() - tDraw;
-    } else {
-      // No debug canvas this frame (live playback): keep the telemetry honest
-      // instead of reporting the last paused draw.
-      state.perf.drawMs = 0;
-    }
-    if (fullUi) {
-      const fps = state.perf.liveFps;
-      setFootMsg(
-        state.playing
-          ? `LIVE · frame ${state.frame} · ${resp.resolution}² preview${fps > 0 ? ` · ${fps.toFixed(1)} fps` : ''} · ${r(resp.totalMs, 1)} ms backend`
-          : `Frame ${state.frame} rendered in ${r(resp.totalMs, 1)} ms · ${resp.frameN} samples @ ${r(resp.scopeFps, 2)} Hz`
-      );
+  // Flip the snapshot's `playing` flag without rebuilding the graph (used when the
+  // transport stops without a re-render, so the thread stops ticking).
+  function pushPlayingState(surface) {
+    if (!pv.active || pv.surface !== surface) return;
+    try {
+      const snap = buildPreviewSnapshot(surface, false);
+      if (snap) queuePreviewUpdate(snap);
+    } catch (err) {
+      // Best effort: the next full render replaces the snapshot anyway.
     }
   }
 
@@ -963,30 +1267,49 @@
     invoke('profile_note', { line: payload }).catch(() => {});
   }
 
-  function sendPerfNote(resp) {
+  function streamPerfNote(header, sendMs) {
     if (!state.profileLog) return;
     const p = state.perf;
+    const drawMs = +Number(p.drawMs || 0).toFixed(2);
+    const backendMs = +Number(header.totalMs || 0).toFixed(3);
     const entry = {
       ts: Date.now(),
-      frame: resp.frameIndex,
-      playing: state.playing,
-      res: resp.resolution,
-      simRes: resp.simResolution,
-      look: resp.look,
-      profile: resp.profile,
-      mime: resp.mime,
-      backendMs: +resp.totalMs.toFixed(3),
-      evalMs: +resp.evalMs.toFixed(3),
-      crtMs: +resp.crtMs.toFixed(3),
-      encodeMs: +resp.encodeMs.toFixed(3),
-      advanceMs: +resp.advanceMs.toFixed(3),
-      imageBytes: resp.imageBytes,
-      ipcMs: +p.ipcMs.toFixed(2),
-      applyMs: +p.applyMs.toFixed(2),
-      decodeMs: +p.decodeMs.toFixed(2),
-      drawMs: +p.drawMs.toFixed(2),
-      liveFps: +p.liveFps.toFixed(2),
-      debugBytes: resp.debug && resp.debug.xy ? resp.debug.xy.length * 4 : 0,
+      frame: header.frame,
+      surface: header.surface,
+      playing: Boolean(header.playing),
+      res: header.previewRes,
+      simRes: header.simRes,
+      look: state.preview.look,
+      profile: state.preview.profile,
+      mime: 'image/rgba',
+      backendMs,
+      evalMs: +Number(header.evalMs || 0).toFixed(3),
+      crtMs: +Number(header.crtMs || 0).toFixed(3),
+      encodeMs: 0,
+      advanceMs: +Number(header.advanceMs || 0).toFixed(3),
+      imageBytes: header.imageBytes,
+      // Transport cost: channel callback → header parsed, acked, buffer handed to the
+      // draw worker (the worker's own draw time is `drawMs`).
+      sendMs: +Number(sendMs || 0).toFixed(2),
+      ipcMs: +Number(sendMs || 0).toFixed(2),
+      applyMs: 0,
+      decodeMs: 0,
+      drawMs,
+      liveFps: +Number(p.liveFps || 0).toFixed(2),
+      debugBytes: 0,
+      beat: +Number(header.beat || 0).toFixed(4),
+      gains: header.gains,
+      mute: Boolean(header.mute),
+      cc: 0,
+      header: {
+        fps: +Number(header.fps || 0).toFixed(2),
+        frame: header.frame,
+        imageBytes: header.imageBytes,
+        previewRes: header.previewRes,
+        simRes: header.simRes,
+        backendMs,
+        drawMs,
+      },
     };
     p.pending.push(JSON.stringify(entry));
     if (p.pending.length >= 20) flushPerfNotes();
@@ -2193,14 +2516,10 @@
   }
 
   function rescheduleTransports() {
-    if (state.playing && rackSurfaceVisible()) scheduleTick();
-    if (wbp().playing) {
-      if (wbp().timer) {
-        clearTimeout(wbp().timer);
-        wbp().timer = null;
-      }
-      scheduleProjectTick();
-    }
+    // Preview cadence lives in the Rust preview thread: one snapshot update picks up
+    // the new fps (on demand while paused, at the next tick while playing).
+    if (state.booted && rackSurfaceVisible()) scheduleRender(0);
+    if (wbp().playing) renderProjectFrame(false);
   }
 
   // Mirror the registry values the render request still carries as top-level fields
@@ -2279,9 +2598,26 @@
   }
 
   // Wait for the Rack render pipeline to go idle (a call made while a request is in
-  // flight only queues one more render and returns before the backend has run).
+  // flight only queues one more render and returns before the backend has run), then
+  // for the frame itself: it arrives later over the preview channel.
   async function waitForRackIdle() {
-    while (state.busy) await new Promise((resolve) => setTimeout(resolve, 15));
+    const startFrames = pv.framesRx;
+    const deadline = performance.now() + 3000;
+    while (state.busy || (pv.framesRx === startFrames && !state.lastError && performance.now() < deadline)) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+  }
+
+  // Stage canvas is painted by the preview worker (or the main-thread fallback);
+  // this clears it on Stage enter/exit.
+  function clearStageCanvas() {
+    if (pv.worker) {
+      pv.worker.postMessage({ type: 'clear', key: 'stage' });
+      return;
+    }
+    const canvas = $('#stageCanvas');
+    const ctx = canvas && canvas.getContext('2d');
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
   }
 
   async function renderRackToStore() {
@@ -3190,9 +3526,8 @@
     $('#timeline').addEventListener('input', (e) => {
       if (state.playing) {
         state.playing = false;
-        if (playTimer) clearTimeout(playTimer);
-        playTimer = null;
         updateTransport();
+        pushPlayingState('rack');
       }
       state.frame = Number(e.target.value);
       updateTransport();
@@ -3244,7 +3579,7 @@
         requestAnimationFrame(() => drawDebug());
         // Re-fetch the trace once when the section opens inside an open drawer.
         if (state.booted && !state.playing && !(state.lastResp && state.lastResp.debug)) {
-          scheduleRender(10);
+          refreshDebugTrace();
         }
       });
     }
@@ -3589,8 +3924,7 @@
       state.frame = 0;
       if (state.playing) {
         state.playing = false;
-        if (playTimer) clearTimeout(playTimer);
-        playTimer = null;
+        pushPlayingState('rack');
       }
       if (state.workbench) {
         await setWorkbench(false);
@@ -3766,6 +4100,10 @@
       if (wbp().doc) {
         updateWorkbench();
         renderProjectFrame(true);
+      } else {
+        // No Show frame to show: stop the Rack preview thread while the workbench
+        // (empty state) is in front.
+        stopPreview();
       }
     } else {
       if (wbp().playing) wbStop(false);
@@ -3812,87 +4150,16 @@
 
   async function renderProjectFrame(reset = false) {
     if (!wbp().doc || !(state.workbench || state.stage.active)) return;
-    if (wbp().busy) {
-      wbp().queued = true;
-      // A queued render must keep a pending single-exposure request (J10).
-      wbp().queuedReset = wbp().queuedReset || Boolean(reset);
-      return;
+    if (activeSurface() !== 'project') return;
+    // Same push transport as the Rack: a snapshot update (coalesced to one animation
+    // frame) or, for the first frame / a surface switch, `preview_start`. Playback
+    // advances the beat in the preview thread; paused frames render on demand.
+    const snap = buildPreviewSnapshot('project', Boolean(reset));
+    if (pv.active && pv.surface === 'project' && pv.channel) {
+      queuePreviewUpdate(snap);
+    } else {
+      await startPreview('project', snap);
     }
-    wbp().busy = true;
-    const tIpc = performance.now();
-    try {
-      const parsed = parseRawPayload(await invoke('project_render', { req: projectRequest(reset) }));
-      const tApply = performance.now();
-      wbp().ipcMs = tApply - tIpc;
-      applyProjectFrame(parsed.meta, parsed.pixels);
-      wbp().applyMs = performance.now() - tApply;
-      if (!state.rackError) hideError();
-    } catch (err) {
-      wbShowError(errText(err));
-      if (wbp().playing) wbStop(false);
-    } finally {
-      wbp().busy = false;
-      if (wbp().queued) {
-        wbp().queued = false;
-        const queuedReset = Boolean(wbp().queuedReset);
-        wbp().queuedReset = false;
-        renderProjectFrame(queuedReset);
-      } else if (wbp().playing) {
-        scheduleProjectTick();
-      }
-    }
-  }
-
-  function applyProjectFrame(meta, pixels) {
-    const screen = $('#wbScreen');
-    screen.classList.add('has-frame');
-    drawRawPreview(screen, meta, pixels, $('#wbCanvas'));
-    // Stage entered from Show (not the Rack full-screen preview, which has its own
-    // source) presents the project frame through the output surface (D7).
-    if (state.stage.active && state.stage.prev !== 'rack') {
-      // Same pixel path as the preview, through the Stage output surface (D7):
-      // intrinsic size = raster (meta.width/height), CSS contain-fits the canvas on
-      // black. A failed render never reaches this block, so the last good stage frame
-      // stays until exitStage() clears it.
-      if (state.stage.surface) {
-        state.stage.surface.present(meta, pixels);
-        $('#stageView').classList.add('raw-mode');
-      }
-      noteStageFrame();
-      hideStageError();
-    }
-    wbp().meta = meta;
-    const beat = Number(meta.beat);
-    setText('#wbOsdRes', `${meta.resolution}²`);
-    setText('#wbOsdBeat', `B${beat.toFixed(2)}`);
-    setText('#wbOsdCue', String(meta.cueOscillation || '—').toUpperCase());
-    setText('#wbOsdProfile', String(meta.profile || '').toUpperCase());
-    setText('#wbOsdMs', `${Number(meta.totalMs).toFixed(1)} ms`);
-    setText('#wbBeatRead', `BEAT ${beat.toFixed(2)} / ${Number(meta.totalBeats).toFixed(2)}`);
-    setText('#wbCueRead', `CUE ${meta.cueIndex + 1} · ${meta.cueOscillation}`);
-    const trans = meta.transitionKind === 'cut' || meta.transitionProgress >= 1
-      ? 'CUT'
-      : `${String(meta.transitionKind).toUpperCase()} ${Math.round((meta.transitionAmount || 0) * 100)}%`;
-    const transPct = meta.transitionKind === 'cut' || meta.transitionProgress >= 1
-      ? 0
-      : Math.round((meta.transitionProgress || 0) * 100);
-    setText(
-      '#wbBeatLine',
-      `beat ${beat.toFixed(2)} / ${Number(meta.totalBeats).toFixed(1)} · cue ${meta.cueIndex + 1} · transition ${transPct}%`
-    );
-    // BPM/LOOP come from the edited project state, not only the engine's loaded doc:
-    // a workbench edit changes no frame, so meta would still carry the .owb's old values (#99).
-    const bpmShow = Number(wbp().bpm) || Number(meta.bpm);
-    const loopShow = wbp().looping !== undefined ? Boolean(wbp().looping) : Boolean(meta.looping);
-    setText(
-      '#wbTransRead',
-      `${trans} · ${bpmShow.toFixed(1)} BPM${loopShow ? ' · LOOP' : ''}`
-    );
-    const slider = $('#wbBeat');
-    if (document.activeElement !== slider) slider.value = String(beat);
-    updateWorkbenchSelection(meta.cueIndex);
-    updateStatusContext();
-    updateStageHud();
   }
 
   // A BPM/LOOP edit changes no frame, so nothing re-renders: refresh the transport
@@ -3906,42 +4173,8 @@
   }
 
   // ── internal-clock transport ──────────────────────────────────────────
-  function scheduleProjectTick() {
-    if (!wbp().playing) return;
-    if (wbp().timer) clearTimeout(wbp().timer);
-    const fps = Number(state.preview.playFps) || 10;
-    const period = 1000 / Math.max(1, fps);
-    const elapsed = performance.now() - wbp().tickAt;
-    wbp().timer = setTimeout(projectTick, Math.max(0, period - elapsed));
-  }
-
-  function projectTick() {
-    wbp().timer = null;
-    if (!wbp().playing) return;
-    const doc = wbp().doc;
-    if (!doc) return;
-    const now = performance.now();
-    const dt = Math.min(0.5, Math.max(0, now - wbp().tickAt) / 1000);
-    wbp().tickAt = now;
-    const total = doc.totalBeats || 0;
-    const bpm = clampWbBpm(wbp().bpm || $('#wbBpm').value, doc.bpm);
-    let beat = wbp().beat + (dt * bpm) / 60;
-    if (total > 0 && beat >= total) {
-      if (wbp().looping) {
-        beat = beat % total;
-      } else {
-        wbp().beat = total;
-        setProjectBeatUi();
-        wbStop(false);
-        renderProjectFrame(true);
-        return;
-      }
-    }
-    wbp().beat = Math.max(0, beat);
-    setProjectBeatUi();
-    renderProjectFrame(false);
-  }
-
+  // Playback advances in the preview thread (one deadline grid on the Rust side, see
+  // preview.rs); the front end only owns pause/seek/stop and the readouts.
   function wbStart() {
     if (!wbp().doc || wbp().playing) return;
     if (liveActive()) {
@@ -3965,6 +4198,7 @@
     // Paused frames are the single-exposure parity render (`reset`): the same pixels
     // `owb project render --out` writes at this beat.
     if (rerender) renderProjectFrame(true);
+    else pushPlayingState('project');
   }
 
   function wbTogglePlay() {
@@ -4717,6 +4951,7 @@
     wbp().dirty = false;
     wbp().sceneOverrides = {};
     wbp().sceneUiCue = -1;
+    wbp().metaCue = -1;
     $('#wbScreen').classList.remove('has-frame');
     hideError();
     updateWorkbench();
@@ -4786,10 +5021,10 @@
   // ── Stage surface: full-bleed output over the current surface ──
   // No bezel, no top bar, no status bar: `#stageView` is the canvas only with a
   // 12-px HUD line bottom-left (auto-fade 5 s, H toggles) and a red error badge.
-  // Frames come from the same `project_render` path as Show (`applyProjectFrame`)
-  // and draw through the Stage's output surface (`createCanvasSurface` → `#stageCanvas`)
-  // at the raster's intrinsic size; CSS contain-fits it on black (same pixel-aspect
-  // rule as `#wbCanvas` / `#scopeCanvas`).
+  // Stage is an extra target of the preview worker: the frame the preview thread
+  // pushes is painted to `#stageCanvas` as well as to its own surface at the
+  // raster's intrinsic size; CSS contain-fits it on black (same pixel-aspect rule
+  // as `#wbCanvas` / `#scopeCanvas`).
   function enterStage(prev) {
     if (state.stage.active) return;
     const from = prev || (state.workbench ? 'show' : 'rack');
@@ -4807,9 +5042,9 @@
     if (app) app.classList.add('stage-on');
     const view = $('#stageView');
     if (view) view.hidden = false;
-    const canvas = $('#stageCanvas');
-    state.stage.surface = canvas ? createCanvasSurface(canvas) : null;
-    if (state.stage.surface) state.stage.surface.clear();
+    pv.stageActive = true;
+    ensureCanvasRegistered('stage');
+    clearStageCanvas();
     hideStageError();
     const hud = $('#stageHud');
     if (hud) hud.classList.remove('faded');
@@ -4821,7 +5056,7 @@
         showStageError('No source in the Rack — type text or choose a file to preview on Stage');
       } else {
         // Render the Rack's current frame now; playback (if running) keeps following
-        // through `applyResponse` → `presentStagePixels`.
+        // because the Stage canvas is a target of every preview frame.
         renderNow();
       }
     } else if (wbp().doc) {
@@ -4840,10 +5075,8 @@
       state.stage.raf = 0;
     }
     // Clear the stage bitmap only on exit: a failed render keeps the last good frame.
-    if (state.stage.surface) {
-      state.stage.surface.clear();
-      state.stage.surface = null;
-    }
+    pv.stageActive = false;
+    clearStageCanvas();
     hideStageError();
     const view = $('#stageView');
     if (view) view.hidden = true;

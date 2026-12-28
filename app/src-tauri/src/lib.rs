@@ -50,6 +50,7 @@ use owb_project::{
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
 pub mod params;
+pub mod preview;
 pub mod render;
 pub mod settings;
 
@@ -2425,10 +2426,9 @@ impl Engine {
         self.project.as_ref().map(|session| &session.project)
     }
 
-    /// Render the project frame at `req.beat` (`project_render`) and return the binary
-    /// preview payload: `[u32 LE meta_len][ProjectFrameMeta JSON][RGB8 pixels]` — the
-    /// `render_raw` layout, so the workbench blits it with the editor's parser and
-    /// `ImageData` cache.
+    /// Render one beat of the open project to its RGB8 image and metadata — the body
+    /// [`Engine::project_frame_raw`] wraps, and the frame the preview thread pushes
+    /// through its RGBA8 transport (`preview.rs`).
     ///
     /// Composition is the editor's, not a second one:
     ///
@@ -2447,7 +2447,10 @@ impl Engine {
     /// so a paused/scrubbed beat is pixel-identical to the CLI's render of that beat.
     /// Playback sends `reset: false`, so the phosphor carries from beat to beat exactly
     /// as `owb project render --video` does while a cue's look is unchanged.
-    pub fn project_frame_raw(&mut self, req: &ProjectRenderRequest) -> Result<Vec<u8>, String> {
+    pub fn project_frame_image(
+        &mut self,
+        req: &ProjectRenderRequest,
+    ) -> Result<(Vec<u8>, ProjectFrameMeta), String> {
         let total_start = Instant::now();
         if !req.beat.is_finite() {
             return Err(format!("beat must be finite, got {}", req.beat));
@@ -2647,6 +2650,15 @@ impl Engine {
             transition_amount: pos.amount(cue.transition.ease),
             outgoing_cue: pos.outgoing,
         };
+        Ok((image, meta))
+    }
+
+    /// Render the project frame at `req.beat` (`project_render`) and return the binary
+    /// preview payload: `[u32 LE meta_len][ProjectFrameMeta JSON][RGB8 pixels]` — the
+    /// `render_raw` layout, so the workbench blits it with the editor's parser and
+    /// `ImageData` cache.
+    pub fn project_frame_raw(&mut self, req: &ProjectRenderRequest) -> Result<Vec<u8>, String> {
+        let (image, meta) = self.project_frame_image(req)?;
         let meta_json = serde_json::to_vec(&meta).map_err(|e| format!("project meta JSON: {e}"))?;
         let meta_len = u32::try_from(meta_json.len())
             .map_err(|_| "project meta JSON exceeds the 4-byte length header".to_string())?;
@@ -3621,6 +3633,12 @@ enum Job {
         expect_frame: Option<u64>,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Preview transport (`preview.rs`): one frame for the preview thread, through
+    /// the same engine state as the Rack / project commands.
+    Preview(
+        crate::preview::PreviewJob,
+        mpsc::Sender<Result<crate::preview::PreviewFrame, String>>,
+    ),
     /// Project screen (issue #30): open / save a `.owb`, render a beat, fire a trigger.
     ProjectOpen(String, mpsc::Sender<Result<ProjectDoc, String>>),
     ProjectSave {
@@ -3728,6 +3746,9 @@ impl EngineHandle {
                         } => guarded(&mut engine, "save_png", reply, |e| {
                             e.save_last_png_for(&path, expect_frame)
                         }),
+                        Job::Preview(job, reply) => {
+                            guarded(&mut engine, "preview", reply, |e| e.preview_frame(job))
+                        }
                         Job::ProjectOpen(path, reply) => {
                             guarded(&mut engine, "project_open", reply, |e| {
                                 e.project_open(&path)
@@ -4187,15 +4208,22 @@ fn module_map() -> HashMap<String, ModuleInfo> {
 }
 
 pub fn run() {
+    let engine = EngineHandle::start();
+    let preview = preview::PreviewHandle::new(engine.sender().ok());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(EngineHandle::start())
+        .manage(engine)
+        .manage(preview)
         .manage(LiveHandle::new())
         .manage(render::RenderHandle::default())
         .invoke_handler(tauri::generate_handler![
             boot,
             render,
             render_raw,
+            preview::preview_start,
+            preview::preview_update,
+            preview::preview_stop,
+            preview::preview_ack,
             save_rendered_png,
             load_project,
             save_project,
@@ -6539,13 +6567,13 @@ mod tests {
 
     // ------------------------------------------------------------- parameter IPC
 
-    /// `param_registry` is the `owb-params` table, serialised in order: 58 entries,
-    /// 43 signal / 9 screen / 6 verb, lowercase class strings, and a stepped entry
+    /// `param_registry` is the `owb-params` table, serialised in order: 62 entries,
+    /// 47 signal / 9 screen / 6 verb, lowercase class strings, and a stepped entry
     /// carries its ordered value list while a continuous one carries `null`.
     #[test]
     fn param_registry_serialises_the_table_in_order() {
         let views = param_registry();
-        assert_eq!(views.len(), 58);
+        assert_eq!(views.len(), 62);
         assert_eq!(views[0].id, "source.height");
         assert_eq!(views.last().unwrap().id, "show.resume");
 
@@ -6614,7 +6642,7 @@ mod tests {
         let values = engine.params();
         let registry = owb_params::table::registry();
         assert_eq!(values.len(), registry.len());
-        assert_eq!(values.len(), 58);
+        assert_eq!(values.len(), 62);
         for spec in registry.iter() {
             assert_eq!(values.get(spec.id), Some(&spec.default), "{}", spec.id);
         }
@@ -6635,7 +6663,7 @@ mod tests {
             .set_param("not.a_param", 1.0)
             .expect_err("an unknown id must be refused");
         assert!(err.contains("not.a_param"), "unexpected error: {err}");
-        assert_eq!(engine.params().len(), 58);
+        assert_eq!(engine.params().len(), 62);
     }
 
     /// A wired id reaches the live document: the compiled graph's `xform` seed
