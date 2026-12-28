@@ -156,8 +156,12 @@ pub fn check_mix_beds(project: &Project) -> Result<(), String> {
                 osc.name
             ));
         };
-        owb_audio::music::read_stereo(Path::new(path))
-            .map_err(|err| format!("oscillation {:?}: mix file {path:?}: {err}", osc.name))?;
+        owb_audio::music::read_stereo(Path::new(path)).map_err(|err| {
+            format!(
+                "oscillation {:?}: mix file {path:?}: cannot read: {err}",
+                osc.name
+            )
+        })?;
     }
     Ok(())
 }

@@ -317,7 +317,7 @@ pub fn png_to_rgba(bytes: &[u8]) -> Result<(u32, Vec<u8>), String> {
 /// The next tick deadline on a fixed grid: never earlier than `deadline`, and when
 /// `now` is already past it, the next grid point strictly after `now` (every missed
 /// tick is dropped, never accumulated).
-pub fn next_deadline(deadline: Duration, now: Duration, period: Duration) -> Duration {
+pub fn next_deadline(deadline: Instant, now: Instant, period: Duration) -> Instant {
     if period.is_zero() {
         return now;
     }
@@ -325,11 +325,10 @@ pub fn next_deadline(deadline: Duration, now: Duration, period: Duration) -> Dur
         return deadline;
     }
     let period_ns = period.as_nanos().max(1);
-    let behind_ns = now.saturating_sub(deadline).as_nanos();
+    let behind_ns = now.duration_since(deadline).as_nanos();
     let ticks = behind_ns / period_ns + 1;
     let add = period_ns.saturating_mul(ticks);
-    let next = deadline.as_nanos().saturating_add(add);
-    Duration::from_nanos(next.min(u64::MAX as u128) as u64)
+    deadline + Duration::from_nanos(add.min(u64::MAX as u128) as u64)
 }
 
 /// Sliding-window send-rate meter behind the header's `fps`.
@@ -1211,24 +1210,30 @@ mod tests {
     fn next_deadline_waits_for_the_grid_and_drops_overrun_ticks() {
         let ms = Duration::from_millis;
         let period = ms(16);
+        let base = Instant::now();
+        let at = |m: u64| base + ms(m);
         // Before the deadline: wait for it unchanged.
-        assert_eq!(next_deadline(ms(100), ms(50), period), ms(100));
+        assert_eq!(next_deadline(at(100), at(50), period), at(100));
         // Exactly on the deadline: the next tick.
-        assert_eq!(next_deadline(ms(100), ms(100), period), ms(116));
+        assert_eq!(next_deadline(at(100), at(100), period), at(116));
         // Overrun by 2.5 periods: drop the two missed ticks, land on the next grid point.
-        assert_eq!(next_deadline(ms(100), ms(100 + 40), period), ms(100 + 48));
+        assert_eq!(next_deadline(at(100), at(140), period), at(148));
         // An overrun of exactly two periods is still two dropped ticks (strictly after now).
-        assert_eq!(next_deadline(ms(100), ms(100 + 32), period), ms(100 + 48));
+        assert_eq!(next_deadline(at(100), at(132), period), at(148));
         // A zero period degrades to "now" instead of dividing by zero.
-        assert_eq!(next_deadline(ms(100), ms(20), ms(0)), ms(20));
+        assert_eq!(next_deadline(at(100), at(20), ms(0)), at(20));
         // Repeated calls past the deadline never accumulate a backlog: every result is
         // on the original grid (deadline + k·period).
-        let mut deadline = ms(0);
+        let mut deadline = at(0);
         for now_ms in [1u64, 17, 50, 51, 52, 200] {
-            deadline = next_deadline(deadline, ms(now_ms), period);
-            assert_eq!(deadline.as_millis() % 16, 0, "deadline stays on the grid");
-            assert!(deadline > ms(now_ms));
-            assert!(deadline <= ms(now_ms) + period);
+            deadline = next_deadline(deadline, at(now_ms), period);
+            assert_eq!(
+                deadline.duration_since(at(0)).as_millis() % 16,
+                0,
+                "deadline stays on the grid"
+            );
+            assert!(deadline > at(now_ms));
+            assert!(deadline <= at(now_ms) + period);
         }
     }
 

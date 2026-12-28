@@ -3640,8 +3640,9 @@ mod tests {
                 let a_frame = plain_a
                     .frame_at(beat)
                     .expect("the outgoing side's wrapped local beat");
-                let mut plain_b =
-                    ProjectEngine::new(&single_osc(osc("b", "B", 0.3))).expect("b compiles");
+                let mut b_project = project(vec![cue("b", 8.0, cut())], false);
+                b_project.oscillations = vec![osc("b", "B", 0.3)];
+                let mut plain_b = ProjectEngine::new(&b_project).expect("b compiles");
                 let b_frame = plain_b
                     .frame_at(1.0)
                     .expect("the incoming side's local beat");

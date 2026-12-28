@@ -477,6 +477,7 @@ mod tests {
                 samples: 1600,
                 fs: 96_000.0,
                 bpm: 120.0,
+                mix: None,
             },
             frames,
             res: 64,
