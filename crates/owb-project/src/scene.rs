@@ -96,9 +96,12 @@ use std::collections::BTreeMap;
 
 use owb_core::frame::Frame;
 use owb_graph::{Graph, Registry};
+use owb_params::table::MOTION_PRESETS;
 
+use crate::motion::MotionSpec;
 use crate::osc::{OscLook, OscMotion, Oscillation};
 use crate::project::{Cue, Project, Scene};
+use crate::targets::MotionField;
 
 /// A [`Scene`] resolved into render state.
 ///
@@ -116,7 +119,10 @@ pub struct SceneState {
     pub params: BTreeMap<String, f64>,
     /// The tube the render plane reads: the oscillation's look, or the scene's override.
     pub look: OscLook,
-    /// Beat-driven motion: the scene's override, else the oscillation's own.
+    /// Beat-driven motion: the scene's override, else the oscillation's own, with the
+    /// `motion.amp` / `motion.period_beats` / `motion.phase` entries of `params` applied
+    /// (clamped through the registry). `motion.preset` and `motion.loop` have no
+    /// [`OscMotion`] field — [`SceneState::motion_spec`] carries the full motion view.
     pub motion: OscMotion,
 }
 
@@ -145,12 +151,14 @@ impl SceneState {
         let osc = project
             .oscillation(oscillation)
             .ok_or_else(|| format!("{who}: unknown oscillation {oscillation:?}"))?;
+        let params = resolve_params(&who, &scene.params)?;
+        let motion = refine_motion(scene.motion.unwrap_or(osc.motion), &params);
         Ok(Self {
             name: scene.name.clone(),
             oscillation: oscillation.to_string(),
-            params: resolve_params(&who, &scene.params)?,
+            params,
             look: scene.look.unwrap_or(osc.look),
-            motion: scene.motion.unwrap_or(osc.motion),
+            motion,
         })
     }
 
@@ -191,16 +199,52 @@ impl SceneState {
             Some(scene) => format!("scene {:?}", scene.name),
             None => format!("cue's oscillation {oscillation:?}"),
         };
+        let params = match scene {
+            Some(scene) => resolve_params(&who, &scene.params)?,
+            None => BTreeMap::new(),
+        };
+        let base_motion = scene.and_then(|scene| scene.motion).unwrap_or(osc.motion);
+        let motion = refine_motion(base_motion, &params);
         Ok(Self {
             name: scene.map_or_else(String::new, |scene| scene.name.clone()),
             oscillation,
-            params: match scene {
-                Some(scene) => resolve_params(&who, &scene.params)?,
-                None => BTreeMap::new(),
-            },
+            params,
             look: scene.and_then(|scene| scene.look).unwrap_or(osc.look),
-            motion: scene.and_then(|scene| scene.motion).unwrap_or(osc.motion),
+            motion,
         })
+    }
+
+    /// The full beat-driven motion this state renders, as the engine's [`MotionSpec`].
+    ///
+    /// Starts from [`SceneState::motion`] (the scene's `motion` override, else the
+    /// oscillation's own, with `motion.amp` / `motion.period_beats` / `motion.phase`
+    /// applied) and applies the remaining `motion.*` entries of [`SceneState::params`]:
+    /// `motion.preset` selects the `MOTION_PRESETS` entry by its rounded index, so a scene
+    /// can start a preset bundle such as `spin_x` or `sway`; `motion.loop` is accepted as
+    /// scene data but is a preview loop length (frames), not a frame-motion field, so it
+    /// leaves the spec alone. Values are already clamped through the registry.
+    pub fn motion_spec(&self) -> MotionSpec {
+        let mut spec = MotionSpec::from_legacy(self.motion);
+        for (id, &value) in &self.params {
+            match MotionField::from_registry_id(id) {
+                Some(MotionField::Amp) => spec.amp = value,
+                Some(MotionField::PeriodBeats) => spec.period_beats = value,
+                Some(MotionField::Phase) => spec.phase = value,
+                Some(MotionField::Preset) => {
+                    let last = MOTION_PRESETS.len() - 1;
+                    let index = if value.is_finite() {
+                        value.round().clamp(0.0, last as f64) as usize
+                    } else {
+                        0
+                    };
+                    spec.preset = crate::rack::preset_for(MOTION_PRESETS[index]);
+                }
+                // `motion.loop` is a preview loop length, not a frame parameter; an id
+                // outside `motion.*` is not a motion field.
+                Some(MotionField::Loop) | None => {}
+            }
+        }
+        spec
     }
 
     /// The resolved value of one registry parameter, when this state sets it.
@@ -321,6 +365,23 @@ fn resolve_params(
         resolved.insert(id.clone(), owb_params::resolve(spec, *value));
     }
     Ok(resolved)
+}
+
+/// Apply the `OscMotion`-field `motion.*` entries of resolved `params` onto `motion`.
+///
+/// `motion.preset` and `motion.loop` have no [`OscMotion`] field; [`SceneState::motion_spec`]
+/// carries the preset bundle and accepts `motion.loop` as inert scene data.
+fn refine_motion(motion: OscMotion, params: &BTreeMap<String, f64>) -> OscMotion {
+    let mut out = motion;
+    for (id, &value) in params {
+        match MotionField::from_registry_id(id) {
+            Some(MotionField::Amp) => out.amp = value,
+            Some(MotionField::PeriodBeats) => out.period_beats = value,
+            Some(MotionField::Phase) => out.phase = value,
+            Some(MotionField::Preset) | Some(MotionField::Loop) | None => {}
+        }
+    }
+    out
 }
 
 /// One scene switch in progress: the state being left, the state being entered, the
@@ -1291,5 +1352,94 @@ mod tests {
         let mixed = runtime.mix(&out, &inc).expect("blends");
         assert_eq!(mixed.index, inc.index);
         assert_eq!(mixed.generation, inc.generation);
+    }
+
+    /// `motion.amp` / `motion.period_beats` / `motion.phase` in a scene's `params` refine
+    /// its motion; `motion.preset` selects a preset bundle and `motion.loop` is inert.
+    #[test]
+    fn scene_state_motion_params_refine_the_motion_and_its_spec() {
+        use crate::motion::{transform_params, MotionPreset};
+
+        let mut p = project();
+        // `alpha`: sway(3.0, 0.20, 0.0) with motion.* params on top.
+        p.scenes[0].params.insert("motion.amp".into(), 0.5);
+        p.scenes[0].params.insert("motion.period_beats".into(), 4.0);
+        p.scenes[0].params.insert("motion.phase".into(), 0.25);
+        p.scenes[0].params.insert("motion.loop".into(), 90.0);
+        let state = SceneState::for_name(&p, "alpha").expect("alpha resolves");
+        assert_eq!(
+            state.motion,
+            sway(4.0, 0.5, 0.25),
+            "the three numbers refine OscMotion"
+        );
+        assert_eq!(state.param("motion.amp"), Some(0.5));
+
+        // Without motion.preset the spec is the legacy mode's preset with the refined
+        // numbers, bit-identical to the legacy formulas.
+        let spec = state.motion_spec();
+        assert_eq!(spec.preset, MotionPreset::Sway);
+        assert_eq!((spec.period_beats, spec.amp, spec.phase), (4.0, 0.5, 0.25));
+        let base = [0.0, 0.0, 0.0, 1.0, 1.0];
+        for beat in [0.0, 0.5, 1.7] {
+            let legacy = state.motion.transform_params(&base, beat);
+            let routed = transform_params(&spec, &base, beat);
+            for (i, (a, b)) in legacy.iter().zip(&routed).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "beat {beat} slot {i}");
+            }
+        }
+
+        // motion.loop is accepted but leaves the motion and the spec unchanged.
+        let mut without_loop = p.clone();
+        without_loop.scenes[0].params.remove("motion.loop");
+        let plain = SceneState::for_name(&without_loop, "alpha").expect("resolves");
+        assert_eq!(state.motion_spec(), plain.motion_spec());
+        assert_eq!(state.motion, plain.motion);
+
+        // motion.preset selects the MOTION_PRESETS entry by its rounded index: 2 = spin_x.
+        p.scenes[0].params.insert("motion.preset".into(), 2.0);
+        let spun = SceneState::for_name(&p, "alpha").expect("resolves");
+        let spec = spun.motion_spec();
+        assert_eq!(spec.preset, MotionPreset::SpinX);
+        assert_eq!((spec.period_beats, spec.amp, spec.phase), (4.0, 0.5, 0.25));
+        assert_ne!(
+            transform_params(&spec, &base, 0.5),
+            transform_params(&plain.motion_spec(), &base, 0.5),
+            "the preset bundle must change the transform"
+        );
+        // A fractional index rounds; out-of-range clamps through the registry; a
+        // non-finite value resolves to the default (0 = off).
+        p.scenes[0].params.insert("motion.preset".into(), 4.4);
+        assert_eq!(
+            SceneState::for_name(&p, "alpha")
+                .unwrap()
+                .motion_spec()
+                .preset,
+            MotionPreset::SpinZ
+        );
+        p.scenes[0].params.insert("motion.preset".into(), 99.0);
+        assert_eq!(
+            SceneState::for_name(&p, "alpha")
+                .unwrap()
+                .motion_spec()
+                .preset,
+            MotionPreset::Custom,
+            "clamped to the last MOTION_PRESETS entry"
+        );
+        p.scenes[0].params.insert("motion.preset".into(), f64::NAN);
+        assert!(
+            SceneState::for_name(&p, "alpha")
+                .unwrap()
+                .motion_spec()
+                .is_off(),
+            "a non-finite preset reads as the default (off)"
+        );
+
+        // `apply` writes the refined oscillation motion as well.
+        p.scenes[0].params.insert("motion.preset".into(), 1.0);
+        let state = SceneState::for_name(&p, "alpha").expect("resolves");
+        let applied = state.apply(&p).expect("applies");
+        let applied_osc = applied.oscillation("a").expect("a exists");
+        assert_eq!(applied_osc.motion, sway(4.0, 0.5, 0.25));
+        assert_eq!(state.motion_spec().preset, MotionPreset::Sway);
     }
 }

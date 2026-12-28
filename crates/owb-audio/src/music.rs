@@ -93,6 +93,36 @@ pub fn read_stereo(path: &Path) -> io::Result<(Vec<f32>, f64)> {
     Ok((interleaved, spec.sample_rate as f64))
 }
 
+/// Check that `path` is a readable stereo WAV **without decoding its samples** (a
+/// header probe): the same channel / float-bit-depth rules as [`read_stereo`].
+///
+/// Load-time validation of a document's mixer bed uses this so a multi-minute bed costs
+/// one header read instead of a full decode + allocation (the bed itself is decoded once
+/// when a frame actually mixes it, through [`MusicBed::load`]).
+pub fn check_stereo(path: &Path) -> io::Result<()> {
+    let reader = WavReader::open(path).map_err(to_io)?;
+    let spec = reader.spec();
+    if spec.channels != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected a 2-channel (stereo) WAV, found {} channel(s)",
+                spec.channels
+            ),
+        ));
+    }
+    if spec.sample_format == SampleFormat::Float && spec.bits_per_sample != 32 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unsupported float WAV bit depth: {} (hound exposes 32-bit float only)",
+                spec.bits_per_sample
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A loaded music bed: interleaved stereo samples at the stream rate.
 #[derive(Debug)]
 pub struct MusicBed {

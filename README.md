@@ -21,26 +21,28 @@ by the scanner on the virtual scope in phosphor green.*
 
 ![3D owb turntable on the virtual scope](docs/images/owb-rotate.gif)
 
-![Oscilloscope Workbench desktop GUI](docs/images/owb-gui.png)
+![Oscilloscope Workbench desktop GUI — Rack](docs/images/owb-gui.png)
 
 *The simulator is the display: `owb render --text OWB` on the virtual scope (`ideal-dc`); the
 extruded `owb` 3D model as a 60-frame turntable (STL → hidden-line wireframe → the same scan and
-CRT look); and the Tauri v2 desktop GUI in `app/` showing the same frame beside its sample-level
-debug trace.*
+CRT look); and the Tauri v2 desktop GUI in `app/` on its M1 TEK-2400 Rack plate (the Sequencer
+and Stage surfaces are shown in [Desktop GUI](#desktop-gui)).*
 
 **Status: v0.2.0-beta.1** — headless core, audio output, the desktop GUI and the project layer
-are working. `cargo test --workspace` is green (1343 tests), the GUI crate adds 76 tests on the
-Linux and Windows CI runners, `owb selftest` passes 9/9 against `tests/data/numbers.json`, and
-the CRT accuracy gate holds at 1 LSB @ 512² / 2 LSB @ 1024². The live surfaces are implemented
-too: the **instrument** (`owb-instrument`, the 41 registry host parameters), the **show**
-(`owb-show-plug` + `owb-react`, triggers and an audio tap) and the standalone `owb scope`
-preview. CI runs the whole gate on Linux and on Windows (`test`, `windows` and `app-linux`
-jobs: workspace tests, selftest, smokes and the GUI crate's tests; the Windows GUI exe builds
-on manual dispatch and both exes on tags in `release.yml`). The GUI is wired to audio-device
-playback, MIDI clock input, OSC session verbs, the `.owb` project workbench and a
-registry-built Rack (3D transform/camera/warp stack, motion presets, settings dialog, Rack
-Reset). See [docs/instrument.md](docs/instrument.md) and [docs/live.md](docs/live.md) for the
-live surfaces; design in [docs/live-design.md](docs/live-design.md), roadmap in [ROADMAP.md](ROADMAP.md).
+are working. `cargo test --workspace` is green (1,481 tests at the last gate), the GUI crate's
+own suite runs on the Linux and Windows CI runners, `owb selftest` passes 9/9 against
+`tests/data/numbers.json`, and the CRT accuracy gate holds at 1 LSB @ 512² / 2 LSB @ 1024². The
+live surfaces are implemented too: the **instrument** (`owb-instrument`, the 41 registry host
+parameters), the **show** (`owb-show-plug` + `owb-react`, triggers and an audio tap) and the
+standalone `owb scope` preview. CI runs the whole gate on Linux and on Windows (`test`,
+`windows` and `app-linux` jobs: workspace tests, selftest, smokes and the GUI crate's tests; the
+Windows GUI exe builds on manual dispatch and both exes on tags in `release.yml`). The desktop
+GUI is built on the TEK-2400 plate: **Rack** (panels A–G, the Rack mixer and audible play,
+MIDI CC learn), **Sequencer (SEQ)** (the `.owb` deck, cue editing, scene overrides, triggers,
+live config, Go live), **Stage** (the full-bleed tube), plus the restyled Render, Settings,
+`?` key-map and `D` drawer sheets. See [docs/instrument.md](docs/instrument.md) and
+[docs/live.md](docs/live.md) for the live surfaces; design in [docs/live-design.md](docs/live-design.md),
+roadmap in [ROADMAP.md](ROADMAP.md).
 
 ## Download (beta)
 
@@ -186,7 +188,10 @@ cargo run --release -p owb-cli -- show demo.owb --dry --out show.png --control s
 cargo run --release -p owb-cli -- scope demo.owb --port 8099                     # live show preview, http://127.0.0.1:8099/
 ```
 
-`tests/data/showcase/showcase.owb` is a complete project to try; `demo.osc`, `demo.owb`,
+`tests/data/showcase/showcase.owb` is a complete project to try, and
+`examples/owb-showcase/owb-showcase.owb` is the flagship 17-cue demo (292 beats,
+all five profiles, every importer and motion preset — see its
+[README](examples/owb-showcase/README.md)); `demo.osc`, `demo.owb`,
 `project.json` and `star.svg` in the examples above stand for your own files.
 
 `render` also takes `--profile`, `--fs`, `--fps`, `--frames`, `--video out.mp4`, `--look`,
@@ -257,37 +262,76 @@ cd app/src-tauri && cargo run --release
 ```
 
 The Tauri v2 app is a zero-build static frontend (`app/web/`) over a Rust engine backend
-(`app/src-tauri/`). Three surfaces ride one shell (40 px top bar, 26 px status bar, `?` keyboard
-overlay, `D` developer drawer):
+(`app/src-tauri/`). Three surfaces share the M1 TEK-2400 plate design (`plate.css` /
+`plate.js`, `rack.css`, `show.css`, `stage.css`, `dialogs.css`): there is no top bar or bottom
+status bar — the nameplate carries the surface rocker, `RACK │ SEQ`, and the `OPEN`, `SAVE`,
+`RENDER`, `STAGE`, `DEV` (plus `RESET` on the Rack) keys, and each surface has its own 30 px
+status strip. `S` opens Settings, `?` the key map, `D` the developer drawer.
 
-- **Rack** (instrument / author) — Scope (photoreal CRT / Oracle) + debug trace, the
-  registry-driven SIGNAL / SCREEN rail (source, fit/transform/warp/scan/motion, look), five
-  profiles, CRT tube controls (exposure, bloom, halation, persistence), deterministic transport,
-  open/save project and export PNG, live telemetry. The graph is built per request from the
-  registry values by `owb_project::rack::rack_graph` — source → (reflect) → fit → 12-param 3D
-  transform stack → warp → camera → scan, with the motion presets evaluated at the frame's
-  beat — so the `▸ 3D transform` disclosure (transform, warp, camera rows) and the motion rows
-  are live; the Rack `Reset` button restores every parameter to its registry default, and the
-  `⚙ Settings` dialog edits the audio output device, the preview raster (256/512/1024) and the
-  playback fps (1–30), persisted in `settings.json` under the app config directory. Live
-  preview is composited at 256² from full-raster simulator state over a raw-RGB binary IPC
-  path; paused frames composite at full raster without replaying frames. Rows whose consumer
-  is not wired yet (the morph rows: `morph.mode`, target, sweep; the Show scene signal rows)
-  still render disabled with a `not wired yet` note.
-- **Show** (the `.owb` workbench / timeline) — open a `.owb` project: cue list (name, start
-  beat, length, transition), beat scrub and preview at the chosen bpm, SCENE panel (preview-only
-  per-cue Look overrides, editable trigger table), live configuration (clock, MIDI port, OSC
-  port, quantise, device — the device defaults to the saved settings output device) and
-  **Go live** on the cpal sink, a MIDI clock or dry mode; the
-  trigger map and bpm/loop save back to the `.owb`.
-- **Stage** (performance) — full-bleed canvas + HUD (`F` from Rack or Show, `Esc` exits), drawn
-  through the `createCanvasSurface` output seam (window output today).
+![Rack surface — the instrument plate](docs/images/owb-gui-rack.png)
 
-Architecture, unit tests, measured timings and verified behaviour: [`docs/gui.md`](docs/gui.md).
-The standalone `owb scope` preview of a show (no GUI) is
-[`docs/instrument.md`](docs/instrument.md) §Standalone preview.
-On Windows (MSVC, Build Tools, WebView2, WASAPI/WinMM): [`docs/windows.md`](docs/windows.md).
-Offline use: the GUI does not need network access.
+*Rack — the instrument plate: nameplate, panels A SOURCE, B SHAPE (with the `3D TRANSFORM`
+disclosure), C MOTION, D SCAN, E SCREEN · LOOK, F OUTPUT and G MIXER around the CRT, transport
+and flow strip. Harness capture at 1440×880 with the mock bridge (synthetic frame).*
+
+- **Rack** (instrument / author) — every control is built from the registry (`param_registry`,
+  `get_params`, `set_param`): source `TEXT │ FILE` with the glyph edited in the control LCD,
+  fit / transform / 3D transform + warp + camera disclosure, motion presets, scan order /
+  budget / samples, the four screen-class Look rows, and **G MIXER** (`mix.gain_a`, `mix.gain_b`,
+  `mix.xfade`, `mix.law`; the document `mix` block in `.osc`/`.owb`; `M`/`MUTE`). Knobs drag,
+  take arrow keys/PageUp/PageDown/Home/End and type exact values through the LCD; **Reset**
+  (`reset_params`) restores every registry default and **Look defaults** resets the four look
+  ids. Right-click a signal-class knob to arm **MIDI CC learn** (`midi_learn`); a bound knob
+  shows its `CC n` mark and follows the preview header echo without an extra write, and the
+  `D` drawer lists `CC BINDINGS`. Signal drags take the fast-seek replay class while look edits
+  wait for the exact frame (`MOD · SEEK` chip while a fast-seek frame is on screen). `Space`
+  runs the preview and starts the audible play thread (`rack_play_*`; audio line, `M` mute with
+  a 5 ms ramp); `E` exports the current frame as PNG; `R` opens the restyled Render sheet;
+  `S` opens Settings; `D` opens the developer drawer; `?` shows the key map. The graph is built
+  per request by `owb_project::rack::rack_graph` — source → (reflect) → fit → 3D transform →
+  warp → camera → scan with motion evaluated at the frame's beat.
+- **Sequencer (SEQ)** (the `.owb` workbench / timeline) — `OPEN` an `.owb` (or switch the rocker
+  to `SEQ`): the SEQ deck shows up to nine cue modules on a proportional rail with ruler,
+  scrubber, carriage, beat/BPM/loop/quantise transport and a 30 px status strip. The cue field
+  edits the selected cue's kind (cut/blend/morph), ease, beats and length, adds, deletes and
+  reorders cues through one coalesced `project_save` batch per frame; the scene panels edit
+  the cue's signal (`FIT`, `WARP`, `MOTION`, `PERIOD`) and Look rows (preview-only); the
+  Triggers panel shows the jack bay and opens the trigger-map sheet (On / Value / Action /
+  Target, read-only pass-through rows kept verbatim, `project_save`). **Live Config** carries
+  dry, clock, MIDI port, OSC port, quantise and output device, and **Go Live** / `Stop` runs
+  `live_start`/`live_stop` against the cpal sink, a MIDI clock or dry mode; `G` starts live,
+  `Space` plays the SEQ preview, `F` enters Stage, `L` loops, `1`/`2` switch surfaces.
+- **Stage** (performance) — full-bleed 590×602 bezel and 512×512 phosphor glass on the plate
+  ground with the worker canvas (`stage` target), a bottom HUD chip row (live dot, scene →
+  transition, beat, bar, quantise, fps; `MUTED` marker when the mix is muted) that fades after
+  5 s (`H` toggles) and the `HUD · FULLSCREEN · ESC` hints. `F` toggles fullscreen through
+  `set_fullscreen` (fallback `requestFullscreen`), `Esc` returns to the previous surface;
+  failed renders keep the last frame and show the red error badge.
+
+![Sequencer surface — the SEQ deck](docs/images/owb-gui-sequencer.png)
+
+*Sequencer (SEQ) — the `.owb` deck: cue field, scene signal + Look, triggers/jack bay, Go live,
+live config, sequence deck with cue modules, and the SEQ status strip. Harness capture at
+1440×880 with the mock bridge (a three-cue mock document).*
+
+![Stage surface — the tube](docs/images/owb-gui-stage.png)
+
+*Stage — the full-bleed tube and HUD over the current surface (entered from SEQ or Rack). Harness
+capture at 1440×880 with the mock bridge.*
+
+The **Render** and **Settings** sheets and the `?` key map and `D` developer drawer are rebuilt
+in the same plate style with every field and section of the earlier dialogs (see
+[docs/gui.md](docs/gui.md) for the six screenshots and the command contract): Render keeps the
+SEQ timeline / Rack loop source, audio + video (WAV + MP4) / audio-only output, 512²–4096²
+raster, 30/60/120 fps, repeats, destination picker, progress and outputs (with an audio-only
+fallback when `ffmpeg` is missing); Settings keeps audio output, **MIDI IN**, playback raster
+and preview fps, the screen look rows and profile, and version.
+
+Architecture, command contract, verified behaviour, measured timings and known limits:
+[`docs/gui.md`](docs/gui.md). The standalone `owb scope` preview of a show (no GUI) is
+[`docs/instrument.md`](docs/instrument.md) §Standalone preview. On Windows (MSVC, Build Tools,
+WebView2, WASAPI/WinMM): [`docs/windows.md`](docs/windows.md). Offline use: the GUI does not
+need network access.
 
 ### The photoreal CRT look
 
@@ -305,7 +349,7 @@ Sources, formulas and calibrated defaults: [`docs/crt-display.md`](docs/crt-disp
 | crate | role |
 |---|---|
 | `owb-core` | `Geo`/`Stroke`, `Frame`, `FrameSpec` |
-| `owb-params` | parameter registry: the one table (58 entries: 43 `signal`, 9 `screen`, 6 `verb`), validation, layered precedence resolver, CC-learn |
+| `owb-params` | parameter registry: the one table (62 entries: 47 `signal`, 9 `screen`, 6 `verb`), validation, layered precedence resolver, CC-learn |
 | `owb-sim` | virtual scope: profiles, analog chain, beam/phosphor, selftests, PNG, photoreal CRT look |
 | `owb-scan` | `Geo → Frame`: order, allocate, scan, filter, seam, probe |
 | `owb-import` | text, SVG, DXF, mesh, G-code, raster, parametric, CSV, cache |
@@ -325,9 +369,10 @@ Sources, formulas and calibrated defaults: [`docs/crt-display.md`](docs/crt-disp
 
 `tests/data/numbers.json` is the calibration oracle; `tests/golden/sim/` holds the simulator
 goldens; `tests/data/showcase/` is a 9-cue / 68-beat showcase project hitting every built-in
-module, importer, profile, motion and transition. Also in the tree: `examples/` (a full live
-showcase project), `perf/` (benchmarks and measured baselines), `scripts/` (build and test
-helpers), `assets/` (test fixtures).
+module, importer, profile, motion and transition, and `examples/owb-showcase/` is the
+flagship 17-cue / 292-beat demo project with its own assets. Also in the tree: `examples/legacy-opener.osc`
+(old-document round-trip fixture), `perf/` (benchmarks and measured baselines), `scripts/` (build
+and test helpers), `assets/` (test fixtures).
 
 ## Docs
 
@@ -336,10 +381,10 @@ The docs map — every file in `docs/`:
 - [docs/instrument.md](docs/instrument.md) — `owb-instrument` reference: crate layout, the 41 host parameters, MIDI mapping, voice engine, state, CC-learn, transport, real-time rules, `owb scope`, CI coverage and the **instrument acceptance** table + hardware-only checklist.
 - [docs/mix.md](docs/mix.md) — `owb-mix-plug` reference: the shape × music mixer as a CLAP effect, offline parity rule, signal flow, install/load in a DAW, headroom, tests.
 - [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the **audio tap acceptance** and **show plugin acceptance** tables, and the real-time loopback acceptance.
-- [docs/gui.md](docs/gui.md) — desktop GUI: three surfaces (Rack / Show / Stage), backend contract, optimisations, verification and the **GUI acceptance** table.
-- [docs/laptop-test.md](docs/laptop-test.md) — manual test procedure and run sheet for the app and CLI on a Linux or Windows laptop.
+- [docs/gui.md](docs/gui.md) — desktop GUI: Rack / Sequencer (SEQ) / Stage, the Rack mixer and MIDI CC, the Render/Settings sheets, edit classes and fast-seek, the keyboard map, the full Tauri command contract, measured perf numbers and the **known limits**.
+- [docs/laptop-test.md](docs/laptop-test.md) — manual run sheet for the new UI and the hardware checklist (audio, MIDI, ffmpeg export, fullscreen, scaling) on a Linux or Windows laptop.
 - [docs/live-design.md](docs/live-design.md) — design spec for the live **instrument** and **show**: one core, three surfaces, signal/screen split, 3D geometry, motion, oscillation morph; decisions D1–D22 closed.
-- [docs/ui-redesign.md](docs/ui-redesign.md) — interface redesign: Rack / Show / Stage wireframes, control inventory → disposition, keyboard map, UI decisions U1–U14 closed.
+- [docs/ui-redesign.md](docs/ui-redesign.md) — interface redesign: Rack / Sequencer / Stage wireframes, control inventory → disposition, keyboard map, UI decisions U1–U14 closed; *implemented* status line.
 - [docs/project.md](docs/project.md) — oscillation/project vocabulary, `.osc`/`.owb` formats, project engine + workbench contract.
 - [docs/architecture.md](docs/architecture.md) — the full design.
 - [docs/calibration.md](docs/calibration.md) — calibration protocol and self-test mapping.
@@ -347,7 +392,7 @@ The docs map — every file in `docs/`:
 - [docs/link.md](docs/link.md) — the optional Ableton Link backend (`--features link`): `ablink`, API, measurements.
 - [docs/release.md](docs/release.md) — how releases are built and published.
 - [docs/windows.md](docs/windows.md) — Windows build: MSVC toolchain, WebView2, WASAPI audio, WinMM MIDI, troubleshooting.
-- [docs/images/](docs/images/) — README images, UI screenshots and design mockups.
+- [docs/images/](docs/images/) — README images and the current GUI captures: `owb-gui-rack.png`, `owb-gui-sequencer.png`, `owb-gui-stage.png`, `owb-gui-render.png`, `owb-gui-settings.png`, `owb-gui-drawer.png` (all captured at 1440×880 with the mock bridge).
 - [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Known limits (beta)
@@ -369,17 +414,25 @@ The docs map — every file in `docs/`:
   hardware run. A real CLAP host and a browser for `owb scope` are in the hardware-only
   checklist of [`docs/instrument.md`](docs/instrument.md).
 - GUI live playback (audio device, MIDI clock, OSC verbs) is wired behind **Go live** in the
-  project workbench; WASAPI output and the OSC verbs were verified on Windows (2026-12-26,
-  `docs/windows.md` §11). The DAW MIDI-clock path awaits a host with a MIDI port.
-- **GUI Rack** — one oscillation: there is no `morph` node in the Rack graph (morph is a Show
-  cue transition, so the Rack has no morph controls). The Show scene form shows the
-  screen-class Look rows only (cue-local signal overrides await an engine command), and cue
-  add / reorder / delete await `project_save` commands. `Export PNG` writes the preview frame;
-  the **Render…** dialog writes a full-definition WAV, and with **Render + video** an MP4 of
-  the same frames — that needs an `ffmpeg` on `PATH` (the dialog says so and offers audio
-  only when it is missing), the same requirement as `owb project render --video`. The
-  embedded plugin editor windows (Stage in the show plugin, the instrument scope preview)
-  are deferred.
+  Sequencer and **Play/Space** in the Rack; WASAPI output and the OSC verbs were verified on
+  Windows (2026-12-26, `docs/windows.md` §11). Real-device audio under preview load (0
+  underruns, `M` mute without a click) and a real MIDI controller driving a bound knob are on
+  the laptop-test hardware checklist — the headless harness covers the mock bridge and the dry
+  play thread only. The DAW MIDI-clock path awaits a host with a MIDI port.
+- **GUI Rack** — one oscillation: there is no `morph` node in the Rack graph (morph is a SEQ
+  cue transition). **Stream capture is not built**: the mixer's `STREAM` source row is hidden;
+  only `TEXT`/`FILE` sources and the document `mix` file bed exist. MIDI CC can bind
+  signal-class ids only (screen- and verb-class ids are refused) and CC 20–23 are reserved for
+  the mixer; a loaded `.osc`/custom graph follows a CC on the audible play thread and the knob
+  echo but the preview frame does not rebuild the custom graph. The paused look-edit path is
+  over the 20 ms UI budget (47.5 ms in the headless mock: 30 ms look coalescing + exact frame);
+  signal-class edits stay inside the 40 ms fast-seek budget. `Export PNG` (E) writes the current
+  frame; the **Render** sheet (R) writes a full-definition WAV and, with **Audio + video**, an
+  MP4 of the same frames at 512²–4096² and 30/60/120 fps — that needs an `ffmpeg` on `PATH`
+  (the sheet says so and offers audio only when it is missing), the same requirement as
+  `owb project render --video`. The embedded plugin editor windows (Stage in the show plugin,
+  the instrument scope preview) are deferred; Stage is the app's window surface only (NDI/Spout
+  and recording are later work).
 - No installers yet (plain binaries; see [ROADMAP.md](ROADMAP.md)); Windows binaries are unsigned.
 - Ableton Link is an optional `owb-control` feature (`--features link`: `LinkPeer` over the
   pure-Rust `ablink` backend, MIT) — the CLI and GUI transports do not switch to a Link session

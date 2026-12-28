@@ -10,6 +10,7 @@
 //! "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06,
 //! "slow_frac": 0.04, "slow_tau_ms": 50.0 },
 //! "camera": { "mode": "ortho", "yaw": 12.5 },
+//! "cc_bindings": [ { "cc": 74, "param_id": "xform.tx" } ],
 //! "notes": "optional text"
 //! }
 //! ```
@@ -31,7 +32,28 @@
 //! | `motion.phase` | `0.0` (cycles, not radians — see [`OscMotion`]) |
 //! | `look.*` | the matching [`CrtLook::default`] fields |
 //! | `camera` | absent (the engine appends no camera node) |
+//! | `mix` | absent (the mixer is off: source `none`, law `smooth`, gains `0 dB`, xfade `0`, unmuted) |
+//! | `cc_bindings` | absent (empty — no MIDI CC bindings) |
 //! | `notes` | absent |
+//!
+//! # Mixer
+//!
+//! The optional `mix` block ([`OscMix`], `docs/rack-mixer.md` §6) is the oscillation's output
+//! stage: channel A is the generator, channel B is a stereo WAV bed (`source = file`) or a
+//! live audio input (`source = stream`, Rack-only). `gain_a` / `gain_b` are in dB
+//! (`-60` = off … `+12`), `xfade` is the crossfade position `0..=1` and `law` picks the
+//! crossfade curve (`linear`, `equal_power`, `smooth`). `mute` silences the output
+//! everywhere. An absent `mix` key writes no `mix` key back: existing documents round-trip
+//! byte-identical.
+//!
+//! # CC bindings
+//!
+//! The optional `cc_bindings` array ([`CcBinding`]) maps MIDI control-change numbers to
+//! signal-class registry parameters for live control ([`crate::cc`]). Each entry is
+//! `{ "cc": 0..=127, "param_id": "<registry id>" }`, the same schema as the instrument's
+//! CC-learn entry. CC 20–23 are reserved for the mixer and refused, screen-class/verb ids
+//! refuse and one CC maps to one parameter. An absent or empty list writes no
+//! `cc_bindings` key, so existing documents round-trip byte-identical.
 //!
 //! # Motion
 //!
@@ -43,11 +65,13 @@
 
 use std::collections::BTreeMap;
 
+use owb_dsp::mix::FaderLaw;
 use owb_geom::morph::MorphMode;
 use owb_graph::Graph;
 use owb_sim::{CrtLook, ScopeProfile};
 use serde::{Deserialize, Serialize};
 
+use crate::cc::CcBinding;
 use crate::project::Ease;
 
 /// Format tag written into every `.osc` file.
@@ -798,6 +822,142 @@ impl OscMorph {
     }
 }
 
+/// Where channel B of an oscillation's mixer comes from (`docs/rack-mixer.md` §6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MixSource {
+    /// No channel B: the mixer is a straight wire from the generator (the default).
+    #[default]
+    None,
+    /// A stereo WAV bed; `path` is relative to the document when inside it, else absolute.
+    File,
+    /// A live audio input stream: Rack-only, so offline consumers render channel A only.
+    Stream,
+}
+
+impl MixSource {
+    /// The name the document JSON uses (`none`, `file`, `stream`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            MixSource::None => "none",
+            MixSource::File => "file",
+            MixSource::Stream => "stream",
+        }
+    }
+}
+
+/// The crossfade law of an oscillation's mixer (`docs/rack-mixer.md` §1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MixLaw {
+    /// `a = 1 − x`, `b = x` — constant gain.
+    Linear,
+    /// `a = cos(x·π/2)`, `b = sin(x·π/2)` — constant power.
+    EqualPower,
+    /// `s = x²(3 − 2x)`, `a = 1 − s`, `b = s` — smoothstep (the default).
+    #[default]
+    Smooth,
+}
+
+impl MixLaw {
+    /// The crossfade law the shared mixer arithmetic uses ([`owb_dsp::mix::FaderLaw`]).
+    pub fn fader_law(self) -> FaderLaw {
+        match self {
+            MixLaw::Linear => FaderLaw::Linear,
+            MixLaw::EqualPower => FaderLaw::EqualPower,
+            MixLaw::Smooth => FaderLaw::Smooth,
+        }
+    }
+}
+
+/// An oscillation's mixer block: channel B source, the gains in dB, the crossfade law and
+/// the monitor mute (`docs/rack-mixer.md` §6).
+///
+/// The fields serialise flat in the `mix` object of a `.osc` / `.owb` oscillation; `path`
+/// and `device` are omitted when unset. The defaults are the mixer off: source `none`, law
+/// `smooth`, gains `0 dB`, xfade `0`, `mute = false`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OscMix {
+    /// Channel B source; absent = `none`.
+    #[serde(default)]
+    pub source: MixSource,
+    /// `source = file`: the stereo WAV bed path (document-relative inside the document).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// `source = stream`: host-local cpal device id; absent = the default input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The crossfade law; absent = `smooth`.
+    #[serde(default)]
+    pub law: MixLaw,
+    /// Channel A gain in dB: −60 (off) … +12, `0` = unity.
+    #[serde(default)]
+    pub gain_a: f64,
+    /// Channel B gain in dB: −60 (off) … +12, `0` = unity.
+    #[serde(default)]
+    pub gain_b: f64,
+    /// Crossfade position `0..=1`: `0` = A only, `1` = B only.
+    #[serde(default)]
+    pub xfade: f64,
+    /// Monitor mute; `true` makes the mixer output silence everywhere.
+    #[serde(default)]
+    pub mute: bool,
+}
+
+impl Default for OscMix {
+    fn default() -> Self {
+        Self {
+            source: MixSource::None,
+            path: None,
+            device: None,
+            law: MixLaw::Smooth,
+            gain_a: 0.0,
+            gain_b: 0.0,
+            xfade: 0.0,
+            mute: false,
+        }
+    }
+}
+
+impl OscMix {
+    /// Check the mixer's numbers and source (`docs/rack-mixer.md` §6); `who` prefixes every
+    /// message (`oscillation "intro"`).
+    pub fn validate(&self, who: &str) -> Result<(), String> {
+        for (field, value) in [("gain_a", self.gain_a), ("gain_b", self.gain_b)] {
+            if !value.is_finite() || !(-60.0..=12.0).contains(&value) {
+                return Err(format!(
+                    "{who}: mix.{field} must be finite and within -60..=12 dB, got {value}"
+                ));
+            }
+        }
+        if !self.xfade.is_finite() || !(0.0..=1.0).contains(&self.xfade) {
+            return Err(format!(
+                "{who}: mix.xfade must be finite and within 0..=1, got {}",
+                self.xfade
+            ));
+        }
+        if self.source == MixSource::File
+            && self
+                .path
+                .as_deref()
+                .map_or(true, |path| path.trim().is_empty())
+        {
+            return Err(format!(
+                "{who}: mix.source \"file\" needs a non-empty mix.path"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether this block changes the output at all: a set source, a gain other than unity,
+    /// a fader away from `A only`, a non-default law or a mute.
+    ///
+    /// A default block is the identity; consumers may skip the mix arithmetic for it.
+    pub fn is_identity(&self) -> bool {
+        self.source == MixSource::None && self.gain_a == 0.0 && self.xfade == 0.0 && !self.mute
+    }
+}
+
 /// One self-contained animation: graph, motion, tube, camera and scope profile.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Oscillation {
@@ -812,6 +972,14 @@ pub struct Oscillation {
     pub motion: OscMotion,
     #[serde(default)]
     pub look: OscLook,
+    /// The oscillation's mixer (`docs/rack-mixer.md` §6). Absent leaves the output stage
+    /// untouched: no channel B, 0 dB gains, xfade 0, law smooth, unmuted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<OscMix>,
+    /// Live MIDI CC bindings ([`CcBinding`], `docs/project.md` §1). Absent = no bindings:
+    /// the key is not written, so existing documents round-trip byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cc_bindings: Vec<CcBinding>,
     /// The oscillation-level default camera ([`OscCamera`]).
     ///
     /// Absent (or the identity camera) leaves the graph untouched. A graph that already has
@@ -837,6 +1005,8 @@ impl Oscillation {
             graph,
             motion: OscMotion::default(),
             look: OscLook::default(),
+            mix: None,
+            cc_bindings: Vec::new(),
             camera: None,
             morph: None,
             notes: None,
@@ -870,12 +1040,16 @@ impl Oscillation {
         }
         self.motion.validate(&who)?;
         self.look.validate(&who)?;
+        if let Some(mix) = &self.mix {
+            mix.validate(&who)?;
+        }
         if let Some(camera) = &self.camera {
             camera.validate(&who)?;
         }
         if let Some(morph) = &self.morph {
             morph.validate(&who)?;
         }
+        crate::cc::validate_cc_bindings(&self.cc_bindings, &who)?;
         Ok(())
     }
 }
@@ -1625,5 +1799,252 @@ mod tests {
         let err = with_morph(serde_json::json!({ "t_override": 0.8 }))
             .expect_err("a document must not set the runtime override");
         assert!(err.contains("t_override"), "{err}");
+    }
+
+    /// Insert `mix` into MINIMAL_OSC and parse it.
+    fn with_mix(mix: serde_json::Value) -> Result<Oscillation, String> {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(MINIMAL_OSC).expect("MINIMAL_OSC is valid JSON");
+        doc.as_object_mut()
+            .expect("the document is an object")
+            .insert("mix".into(), mix);
+        let text = serde_json::to_string(&doc).expect("serialises");
+        parse_osc(&text)
+    }
+
+    #[test]
+    fn osc_without_mix_writes_no_mix_key_and_old_documents_round_trip_byte_identically() {
+        // The legacy fixture is an old document: it has no `mix` key and must keep none.
+        let old = include_str!("../../../examples/legacy-opener.osc");
+        let osc = parse_osc(old).expect("the legacy document parses");
+        assert!(osc.mix.is_none(), "the old document carries no mixer");
+        let json = to_osc_json(&osc).expect("the parsed document serialises");
+        assert!(
+            !json.contains("\"mix\""),
+            "an absent mix must not serialise a key: {json}"
+        );
+        let back = parse_osc(&json).expect("its own output parses");
+        assert_eq!(back, osc);
+        assert_eq!(
+            to_osc_json(&back).unwrap(),
+            json,
+            "serialising an old document is byte-identical run to run"
+        );
+
+        // A defaulted oscillation writes no mix key either.
+        let plain = to_osc_json(&Oscillation::new("no-mix", graph())).unwrap();
+        assert!(!plain.contains("\"mix\""), "{plain}");
+        assert_eq!(
+            to_osc_json(&parse_osc(&plain).unwrap()).unwrap(),
+            plain,
+            "parse -> serialise is byte-identical"
+        );
+
+        // A minimal document with no mix round-trips and keeps its bytes on re-serialise.
+        let minimal = to_osc_json(&parse_osc(MINIMAL_OSC).unwrap()).unwrap();
+        assert!(!minimal.contains("\"mix\""), "{minimal}");
+        assert_eq!(to_osc_json(&parse_osc(&minimal).unwrap()).unwrap(), minimal);
+    }
+
+    #[test]
+    fn osc_mix_round_trips_all_fields_for_file_and_stream() {
+        // File source: all fields except `device`, which stays absent.
+        let mut osc = Oscillation::new("file-mix", graph());
+        osc.mix = Some(OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            device: None,
+            law: MixLaw::Smooth,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: false,
+        });
+        let json = to_osc_json(&osc).expect("the file mix serialises");
+        assert!(json.contains("\"mix\""), "{json}");
+        assert!(json.contains("\"source\": \"file\""), "{json}");
+        assert!(json.contains("\"path\": \"bed.wav\""), "{json}");
+        assert!(
+            !json.contains("\"device\""),
+            "absent device stays out: {json}"
+        );
+        assert!(json.contains("\"law\": \"smooth\""), "{json}");
+        assert!(json.contains("\"gain_a\": 0.0"), "{json}");
+        assert!(json.contains("\"gain_b\": -1.9"), "{json}");
+        assert!(json.contains("\"xfade\": 0.25"), "{json}");
+        assert!(json.contains("\"mute\": false"), "{json}");
+        let back = parse_osc(&json).expect("its own output parses");
+        assert_eq!(back, osc);
+        assert_eq!(back.mix, osc.mix);
+        assert_eq!(to_osc_json(&back).unwrap(), json);
+
+        // Stream source: device present, path absent, all gains/mute at other values.
+        let mut osc = Oscillation::new("stream-mix", graph());
+        osc.mix = Some(OscMix {
+            source: MixSource::Stream,
+            path: None,
+            device: Some("alsa:hw:1,0".into()),
+            law: MixLaw::EqualPower,
+            gain_a: -60.0,
+            gain_b: 12.0,
+            xfade: 1.0,
+            mute: true,
+        });
+        let json = to_osc_json(&osc).expect("the stream mix serialises");
+        assert!(json.contains("\"source\": \"stream\""), "{json}");
+        assert!(json.contains("\"device\": \"alsa:hw:1,0\""), "{json}");
+        assert!(!json.contains("\"path\""), "absent path stays out: {json}");
+        assert!(json.contains("\"law\": \"equal_power\""), "{json}");
+        assert!(json.contains("\"gain_a\": -60.0"), "{json}");
+        assert!(json.contains("\"gain_b\": 12.0"), "{json}");
+        assert!(json.contains("\"xfade\": 1.0"), "{json}");
+        assert!(json.contains("\"mute\": true"), "{json}");
+        let back = parse_osc(&json).expect("its own output parses");
+        assert_eq!(back, osc);
+        assert_eq!(to_osc_json(&back).unwrap(), json);
+
+        // Linear law round-trips under its own JSON spelling.
+        let mut osc = Oscillation::new("linear-mix", graph());
+        osc.mix = Some(OscMix {
+            law: MixLaw::Linear,
+            ..OscMix::default()
+        });
+        let json = to_osc_json(&osc).unwrap();
+        assert!(json.contains("\"law\": \"linear\""), "{json}");
+        assert_eq!(parse_osc(&json).unwrap(), osc);
+    }
+
+    #[test]
+    fn osc_mix_missing_fields_take_the_defaults() {
+        // `{}` is the mixer off with every default.
+        let osc = with_mix(serde_json::json!({})).expect("an empty mix block parses");
+        let mix = osc.mix.expect("mix is present");
+        assert_eq!(mix, OscMix::default());
+        assert_eq!(mix.source, MixSource::None);
+        assert_eq!(mix.path, None);
+        assert_eq!(mix.device, None);
+        assert_eq!(mix.law, MixLaw::Smooth);
+        assert_eq!(mix.gain_a, 0.0);
+        assert_eq!(mix.gain_b, 0.0);
+        assert_eq!(mix.xfade, 0.0);
+        assert!(!mix.mute);
+        assert!(mix.is_identity());
+
+        // A file block without `law` / `mute` / gains takes the defaults (smooth, unmuted).
+        let osc = with_mix(serde_json::json!({ "source": "file", "path": "bed.wav" }))
+            .expect("a minimal file mix parses");
+        let mix = osc.mix.unwrap();
+        assert_eq!(mix.source, MixSource::File);
+        assert_eq!(mix.path.as_deref(), Some("bed.wav"));
+        assert_eq!(mix.law, MixLaw::Smooth);
+        assert_eq!(mix.gain_a, 0.0);
+        assert_eq!(mix.gain_b, 0.0);
+        assert_eq!(mix.xfade, 0.0);
+        assert!(!mix.mute);
+
+        // A stream block needs no device (absent = default input).
+        let osc = with_mix(serde_json::json!({ "source": "stream" }))
+            .expect("a device-less stream mix parses");
+        let mix = osc.mix.unwrap();
+        assert_eq!(mix.source, MixSource::Stream);
+        assert_eq!(mix.device, None);
+        assert_eq!(MixSource::default(), MixSource::None);
+        assert_eq!(MixLaw::default(), MixLaw::Smooth);
+    }
+
+    #[test]
+    fn osc_mix_validation_rejects_out_of_range_and_bad_sources() {
+        fn error_for(edit: impl FnOnce(&mut OscMix)) -> String {
+            let mut osc = Oscillation::new("intro", graph());
+            let mut mix = OscMix {
+                source: MixSource::File,
+                path: Some("bed.wav".into()),
+                ..OscMix::default()
+            };
+            edit(&mut mix);
+            osc.mix = Some(mix);
+            osc.validate()
+                .expect_err("the bad mix must fail validation")
+        }
+        let cases: [(&str, Box<dyn FnOnce(&mut OscMix)>); 7] = [
+            ("mix.gain_a", Box::new(|m| m.gain_a = 12.5)),
+            ("mix.gain_a", Box::new(|m| m.gain_a = -60.5)),
+            ("mix.gain_b", Box::new(|m| m.gain_b = f64::NAN)),
+            ("mix.gain_b", Box::new(|m| m.gain_b = f64::INFINITY)),
+            ("mix.xfade", Box::new(|m| m.xfade = 1.5)),
+            ("mix.xfade", Box::new(|m| m.xfade = -0.1)),
+            ("mix.xfade", Box::new(|m| m.xfade = f64::NAN)),
+        ];
+        for (field, edit) in cases {
+            let err = error_for(edit);
+            assert!(
+                err.contains("oscillation \"intro\""),
+                "message names the oscillation: {err}"
+            );
+            assert!(
+                err.contains(field),
+                "message names the field {field}: {err}"
+            );
+        }
+
+        // source = file requires a non-empty path.
+        let err = error_for(|m| m.path = None);
+        assert!(err.contains("oscillation \"intro\""), "{err}");
+        assert!(err.contains("mix.path"), "{err}");
+        let err = error_for(|m| m.path = Some("   ".into()));
+        assert!(err.contains("mix.path"), "{err}");
+
+        // Validation runs inside parse_osc / to_osc_json, so a bad document never loads.
+        let bad_gain = with_mix(serde_json::json!({ "gain_a": 30.0 }))
+            .expect_err("gain_a 30 must fail validation at parse");
+        assert!(bad_gain.contains("gain_a"), "{bad_gain}");
+        assert!(bad_gain.contains("oscillation \"cam\""), "{bad_gain}");
+        let bad_xfade = with_mix(serde_json::json!({ "xfade": 1.5 }))
+            .expect_err("xfade 1.5 must fail validation at parse");
+        assert!(bad_xfade.contains("xfade"), "{bad_xfade}");
+        let bad_path = with_mix(serde_json::json!({ "source": "file" }))
+            .expect_err("file with no path must fail validation at parse");
+        assert!(bad_path.contains("mix.path"), "{bad_path}");
+
+        let mut osc = Oscillation::new("bad", graph());
+        osc.mix = Some(OscMix {
+            gain_a: 99.0,
+            ..OscMix::default()
+        });
+        assert!(to_osc_json(&osc).is_err(), "to_osc_json validates first");
+
+        // Bad enum spellings are clean serde errors naming the variant.
+        let err =
+            with_mix(serde_json::json!({ "law": "cubic" })).expect_err("an unknown law must fail");
+        assert!(err.contains("cubic"), "{err}");
+        let err = with_mix(serde_json::json!({ "source": "mic" }))
+            .expect_err("an unknown source must fail");
+        assert!(err.contains("mic"), "{err}");
+
+        // The inclusive range endpoints and every source/law combination are valid.
+        for (source, path, device) in [
+            (MixSource::None, None, None),
+            (MixSource::File, Some("bed.wav".to_string()), None),
+            (MixSource::Stream, None, None),
+            (MixSource::Stream, None, Some("alsa:hw:1,0".to_string())),
+        ] {
+            for law in [MixLaw::Linear, MixLaw::EqualPower, MixLaw::Smooth] {
+                let mut osc = Oscillation::new("ok", graph());
+                osc.mix = Some(OscMix {
+                    source,
+                    path: path.clone(),
+                    device: device.clone(),
+                    law,
+                    gain_a: -60.0 + if law == MixLaw::Linear { 0.0 } else { 72.0 },
+                    gain_b: 12.0,
+                    xfade: 1.0,
+                    mute: true,
+                });
+                assert!(osc.validate().is_ok(), "{law:?} {source:?} is valid");
+            }
+        }
+        assert_eq!(MixSource::File.name(), "file");
+        assert_eq!(MixSource::Stream.name(), "stream");
+        assert_eq!(MixSource::None.name(), "none");
     }
 }

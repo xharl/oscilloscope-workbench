@@ -1,9 +1,10 @@
 //! App-wide settings persisted as `<app config dir>/settings.json`.
 //!
-//! The UI's Settings menu edits the audio output device and the Rack/preview raster
-//! preferences through `get_settings` / `save_settings`; this module is the pure,
-//! testable half (defaults, normalisation, atomic load/save). The Tauri commands in
-//! `lib.rs` only resolve the config directory (`app.path().app_config_dir()`).
+//! The UI's Settings menu edits the audio output device, the MIDI input for CC
+//! control and the Rack/preview raster preferences through `get_settings` /
+//! `save_settings`; this module is the pure, testable half (defaults, normalisation,
+//! atomic load/save). The Tauri commands in `lib.rs` only resolve the config directory
+//! (`app.path().app_config_dir()`).
 
 use std::fs;
 use std::path::Path;
@@ -32,6 +33,10 @@ const SETTINGS_BACKUP_FILE: &str = "settings.json.bak";
 pub struct AppSettings {
     /// `live_devices()` id; `None` = the host default output device.
     pub audio_output_device: Option<String>,
+    /// Open a MIDI input for CC control (`midi_ports()` names the ports).
+    pub midi_in_enabled: bool,
+    /// `midi_ports()` port name to open; `None` = the first available input port.
+    pub midi_in_port: Option<String>,
     /// Rack / preview raster edge in pixels (128..=1024).
     pub preview_res: u32,
     /// Rack playback frames per second, 1..=60.
@@ -42,6 +47,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             audio_output_device: None,
+            midi_in_enabled: false,
+            midi_in_port: None,
             preview_res: DEFAULT_PREVIEW_RES,
             preview_fps: DEFAULT_PREVIEW_FPS,
         }
@@ -121,6 +128,8 @@ mod tests {
         let settings = load(&dir);
         assert_eq!(settings, AppSettings::default());
         assert_eq!(settings.audio_output_device, None);
+        assert!(!settings.midi_in_enabled);
+        assert_eq!(settings.midi_in_port, None);
         assert_eq!(settings.preview_res, 512);
         assert_eq!(settings.preview_fps, 10.0);
         let _ = fs::remove_dir_all(&dir);
@@ -131,6 +140,8 @@ mod tests {
         let dir = scratch_dir("roundtrip");
         let settings = AppSettings {
             audio_output_device: Some("hw:1".into()),
+            midi_in_enabled: true,
+            midi_in_port: Some("Launchpad MIDI 1".into()),
             preview_res: 256,
             preview_fps: 24.0,
         };
@@ -180,8 +191,40 @@ mod tests {
         .expect("write partial settings");
         let settings = load(&dir);
         assert_eq!(settings.audio_output_device.as_deref(), Some("hw:2"));
+        assert!(!settings.midi_in_enabled);
+        assert_eq!(settings.midi_in_port, None);
         assert_eq!(settings.preview_res, 256);
         assert_eq!(settings.preview_fps, 10.0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midi_input_settings_round_trip_and_default_off() {
+        let dir = scratch_dir("midi");
+        let settings = AppSettings {
+            audio_output_device: None,
+            midi_in_enabled: true,
+            midi_in_port: Some("Arturia KeyStep".into()),
+            preview_res: 512,
+            preview_fps: 10.0,
+        };
+        save(&dir, &settings).expect("save settings with MIDI input");
+        let text = fs::read_to_string(dir.join("settings.json")).expect("read settings.json");
+        assert!(text.contains("\"midiInEnabled\": true"), "{text}");
+        assert!(
+            text.contains("\"midiInPort\": \"Arturia KeyStep\""),
+            "{text}"
+        );
+        let loaded = load(&dir);
+        assert!(loaded.midi_in_enabled);
+        assert_eq!(loaded.midi_in_port.as_deref(), Some("Arturia KeyStep"));
+
+        // An older settings file without the MIDI keys keeps the input off.
+        fs::write(dir.join("settings.json"), r#"{"previewRes": 256}"#).expect("write old settings");
+        let old = load(&dir);
+        assert!(!old.midi_in_enabled);
+        assert_eq!(old.midi_in_port, None);
+        assert_eq!(old.preview_res, 256);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -228,6 +271,8 @@ mod tests {
     fn normalize_clamps_raster_and_fps() {
         let mut low = AppSettings {
             audio_output_device: None,
+            midi_in_enabled: false,
+            midi_in_port: None,
             preview_res: 1,
             preview_fps: 0.0,
         };
@@ -237,6 +282,8 @@ mod tests {
 
         let mut high = AppSettings {
             audio_output_device: None,
+            midi_in_enabled: false,
+            midi_in_port: None,
             preview_res: 5000,
             preview_fps: 999.0,
         };
@@ -246,6 +293,8 @@ mod tests {
 
         let mut inside = AppSettings {
             audio_output_device: None,
+            midi_in_enabled: false,
+            midi_in_port: None,
             preview_res: 256,
             preview_fps: 24.0,
         };
@@ -259,6 +308,8 @@ mod tests {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut settings = AppSettings {
                 audio_output_device: None,
+                midi_in_enabled: false,
+                midi_in_port: None,
                 preview_res: 512,
                 preview_fps: value,
             };

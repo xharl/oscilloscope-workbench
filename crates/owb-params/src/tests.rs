@@ -743,9 +743,9 @@ static MODULE_PARAMS_CHANGED: &[(&str, &str, &str, f64, f64, f64)] = &[
 #[test]
 fn built_in_table_is_valid_and_counted_by_class() {
     let r = table::registry();
-    assert_eq!(PARAM_TABLE.len(), 58);
-    assert_eq!(r.len(), 58);
-    assert_eq!(r.by_class(ParamClass::Signal).count(), 43);
+    assert_eq!(PARAM_TABLE.len(), 62);
+    assert_eq!(r.len(), 62);
+    assert_eq!(r.by_class(ParamClass::Signal).count(), 47);
     assert_eq!(r.by_class(ParamClass::Screen).count(), 9);
     assert_eq!(r.by_class(ParamClass::Verb).count(), 6);
     // The three classes partition the table.
@@ -801,6 +801,7 @@ fn stepped_value_orders_are_pinned() {
     assert_eq!(list("scan.order"), ["solve", "preserve"]);
     assert_eq!(list("scan.budget"), ["length", "time_weight", "uniform"]);
     assert_eq!(list("morph.mode"), ["pair", "auto", "single"]);
+    assert_eq!(list("mix.law"), ["linear", "equal_power", "smooth"]);
     assert_eq!(list("look.kind"), ["scope", "oracle"]);
     assert_eq!(list("scan.blanking"), ["hard_jump", "z_blank"]);
     assert_eq!(
@@ -829,6 +830,7 @@ fn stepped_value_orders_are_pinned() {
     assert_eq!(idx("scan.order"), 0.0); // solve
     assert_eq!(idx("scan.budget"), 0.0); // length
     assert_eq!(idx("morph.mode"), 1.0); // auto (matches the module default)
+    assert_eq!(idx("mix.law"), 2.0); // smooth
     assert_eq!(idx("look.kind"), 0.0); // scope
     assert_eq!(idx("scan.blanking"), 0.0); // hard_jump
     assert_eq!(idx("profile.kind"), 0.0); // ideal-dc
@@ -895,7 +897,8 @@ fn host_param_sets_follow_the_class_rules() {
     ] {
         assert!(inst.contains(&id), "{id} must be an instrument host param");
     }
-    // 43 signal entries minus the two Scene-state (non-automatable) ones.
+    // 47 signal entries minus the two Scene-state (non-automatable) ones and the four
+    // mix.* mixer ids (registry signal params, not CLAP instrument host params).
     assert_eq!(inst.len(), 41);
 
     // The show plugin's host params are exactly the six show verbs.
@@ -959,6 +962,42 @@ fn table_spot_checks() {
         ),
         (0.0, 65536.0, 0.0)
     );
+
+    // The four mixer rows: dB gains with the −60 off detent, the fader, the law.
+    for id in ["mix.gain_a", "mix.gain_b"] {
+        let s = spec(id);
+        assert_eq!(
+            (s.min, s.max, s.default, s.step),
+            (-60.0, 12.0, 0.0, 0.1),
+            "{id}"
+        );
+        assert_eq!(s.unit, "dB", "{id}");
+        assert_eq!(s.class, ParamClass::Signal, "{id}");
+        assert!(s.automatable, "{id}");
+        assert_eq!(s.discrete, None, "{id}");
+    }
+    assert_eq!(spec("mix.gain_a").label, "A gain");
+    assert_eq!(spec("mix.gain_b").label, "B gain");
+    let xfade = spec("mix.xfade");
+    assert_eq!(xfade.label, "Crossfade");
+    assert_eq!(xfade.unit, "");
+    assert_eq!(
+        (xfade.min, xfade.max, xfade.default, xfade.step),
+        (0.0, 1.0, 0.0, 0.01)
+    );
+    assert_eq!(xfade.class, ParamClass::Signal);
+    assert!(xfade.automatable);
+    assert_eq!(xfade.discrete, None);
+    let law = spec("mix.law");
+    assert_eq!(law.label, "Crossfade law");
+    assert_eq!(law.unit, "");
+    assert_eq!(
+        (law.min, law.max, law.default, law.step),
+        (0.0, 2.0, 2.0, 1.0)
+    );
+    assert_eq!(law.class, ParamClass::Signal);
+    assert!(law.automatable);
+    assert_eq!(law.discrete, Some(&["linear", "equal_power", "smooth"][..]));
 
     // Verb class serialises as "verb" and round-trips.
     assert_eq!(

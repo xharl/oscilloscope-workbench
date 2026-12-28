@@ -1,0 +1,2940 @@
+{
+ "format": "owb.project/1",
+ "name": "owb-showcase",
+ "bpm": 112.0,
+ "meter": [
+  4,
+  4
+ ],
+ "clock": "internal",
+ "loop": true,
+ "settings": {
+  "resolution": 1600,
+  "preview_resolution": 256
+ },
+ "oscillations": [
+  {
+   "name": "boot-title",
+   "profile": "tek-2205-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "text",
+      "params": [
+       1.0
+      ],
+      "text": "OWB SHOWCASE"
+     },
+     {
+      "id": "mirror",
+      "kind": "reflect",
+      "params": []
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       1,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "sway",
+    "period_beats": 4.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.8,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 60.0
+   },
+   "cc_bindings": [
+    {
+     "cc": 1,
+     "param_id": "fit.margin"
+    },
+    {
+     "cc": 2,
+     "param_id": "xform.rz"
+    },
+    {
+     "cc": 3,
+     "param_id": "motion.amp"
+    }
+   ],
+   "notes": "Hershey title through reflect, fit and a uniform scan."
+  },
+  {
+   "name": "superformula",
+   "profile": "dso-xy-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-parametric",
+      "params": [],
+      "text": "superformula m=6 n1=0.35 n2=1.75 n3=1.75 n=1400"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "spherize",
+      "kind": "warp-spherize",
+      "params": [
+       0.25
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       18.0,
+       -14.0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "cam",
+      "kind": "project",
+      "params": [
+       1,
+       1.0,
+       42.0,
+       28.0,
+       22.0,
+       3.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       5.0,
+       0.0,
+       1.0,
+       0.0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 8.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.5,
+    "bloom": 0.35,
+    "halo": 0.07,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "cc_bindings": [
+    {
+     "cc": 10,
+     "param_id": "fit.margin"
+    },
+    {
+     "cc": 11,
+     "param_id": "warp.amount"
+    }
+   ],
+   "notes": "A six-fold superformula through spherize and a perspective camera."
+  },
+  {
+   "name": "lissajous",
+   "profile": "ac-soundcard-15.9hz",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-parametric",
+      "params": [],
+      "text": "lissajous a=3 b=4 phase=0.7 n=1100"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.09
+      ]
+     },
+     {
+      "id": "resample",
+      "kind": "resample",
+      "params": [
+       0.004
+      ]
+     },
+     {
+      "id": "twist",
+      "kind": "warp-twist",
+      "params": [
+       0.4,
+       2.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "pulse",
+    "period_beats": 2.0,
+    "amp": 0.16,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.2,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.03,
+    "slow_tau_ms": 40.0
+   },
+   "notes": "A 3:4 Lissajous resampled and twisted about Z."
+  },
+  {
+   "name": "harmonograph",
+   "profile": "ideal-dc",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-parametric",
+      "params": [],
+      "text": "harmonograph f1=2 f2=3 f3=5 f4=7 damping=0.004 n=2600"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.085
+      ]
+     },
+     {
+      "id": "taper",
+      "kind": "warp-taper",
+      "params": [
+       0.3,
+       1.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "pulse",
+    "period_beats": 3.0,
+    "amp": 0.2,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.0,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.05,
+    "slow_tau_ms": 60.0
+   },
+   "notes": "A four-pendulum harmonograph tapered along Y."
+  },
+  {
+   "name": "monogram",
+   "profile": "tek-2205-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-svg",
+      "params": [],
+      "text": "assets/emblem.svg"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "pick",
+      "kind": "select-group",
+      "params": [
+       2.0
+      ]
+     },
+     {
+      "id": "twist",
+      "kind": "warp-twist",
+      "params": [
+       0.3,
+       1.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       12.0,
+       20.0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 9.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "notes": "SVG emblem, the upright triangle group only, twisted and tilted."
+  },
+  {
+   "name": "blueprint",
+   "profile": "vectrex-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-dxf",
+      "params": [],
+      "text": "assets/frame.dxf"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.07
+      ]
+     },
+     {
+      "id": "pick",
+      "kind": "select-group",
+      "params": [
+       1.0
+      ]
+     },
+     {
+      "id": "resample",
+      "kind": "resample",
+      "params": [
+       0.005
+      ]
+     },
+     {
+      "id": "bend",
+      "kind": "warp-bend",
+      "params": [
+       0.25,
+       0.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "cam",
+      "kind": "project",
+      "params": [
+       0,
+       1.1,
+       50.0,
+       20.0,
+       18.0,
+       5.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       5.0,
+       0.0,
+       1.0,
+       0.0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     },
+     {
+      "from": [
+       5,
+       0
+      ],
+      "to": [
+       6,
+       0
+      ]
+     },
+     {
+      "from": [
+       6,
+       0
+      ],
+      "to": [
+       7,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "off",
+    "period_beats": 2.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 4.0,
+    "bloom": 0.2,
+    "halo": 0.05,
+    "slow_frac": 0.02,
+    "slow_tau_ms": 30.0
+   },
+   "notes": "A DXF drawing (OUTLINE layer) bent and seen in orthographic 3D."
+  },
+  {
+   "name": "toolpath",
+   "profile": "vectrex-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-gcode",
+      "params": [],
+      "text": "assets/spiral.gcode"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.09
+      ]
+     },
+     {
+      "id": "pick",
+      "kind": "select-group",
+      "params": [
+       1.0
+      ]
+     },
+     {
+      "id": "bend",
+      "kind": "warp-bend",
+      "params": [
+       0.18,
+       1.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       1,
+       1,
+       4
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "off",
+    "period_beats": 2.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 4.2,
+    "bloom": 0.15,
+    "halo": 0.03,
+    "slow_frac": 0.01,
+    "slow_tau_ms": 20.0
+   },
+   "notes": "G-code spiral pocket, first tool only, z-blanked."
+  },
+  {
+   "name": "sculpture",
+   "profile": "dso-xy-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-mesh",
+      "params": [],
+      "text": "assets/star.obj"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "spherize",
+      "kind": "warp-spherize",
+      "params": [
+       0.3
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       22.0,
+       -25.0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "cam",
+      "kind": "project",
+      "params": [
+       1,
+       1.0,
+       46.0,
+       32.0,
+       24.0,
+       3.6,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       5.0,
+       0.0,
+       1.0,
+       0.0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 10.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.5,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.05,
+    "slow_tau_ms": 60.0
+   },
+   "notes": "An OBJ icosahedron, spherized and orbited by a perspective camera."
+  },
+  {
+   "name": "raster-bloom",
+   "profile": "ideal-dc",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-raster",
+      "params": [],
+      "text": "assets/nebula.png"
+     },
+     {
+      "id": "fit_r",
+      "kind": "fit",
+      "params": [
+       0.05
+      ]
+     },
+     {
+      "id": "txt",
+      "kind": "text",
+      "params": [
+       1.0
+      ],
+      "text": "OSC"
+     },
+     {
+      "id": "mirror",
+      "kind": "reflect",
+      "params": []
+     },
+     {
+      "id": "fit_t",
+      "kind": "fit",
+      "params": [
+       0.05
+      ]
+     },
+     {
+      "id": "merge",
+      "kind": "merge",
+      "params": []
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       1
+      ]
+     },
+     {
+      "from": [
+       5,
+       0
+      ],
+      "to": [
+       6,
+       0
+      ]
+     },
+     {
+      "from": [
+       6,
+       0
+      ],
+      "to": [
+       7,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "pulse",
+    "period_beats": 4.0,
+    "amp": 0.16,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 4.0,
+    "bloom": 0.5,
+    "halo": 0.1,
+    "slow_frac": 0.06,
+    "slow_tau_ms": 80.0
+   },
+   "notes": "A PNG raster merged with mirrored Hershey text."
+  },
+  {
+   "name": "waypoints",
+   "profile": "ac-soundcard-15.9hz",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-csv",
+      "params": [],
+      "text": "assets/constellation.csv"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.08
+      ]
+     },
+     {
+      "id": "resample",
+      "kind": "resample",
+      "params": [
+       0.002
+      ]
+     },
+     {
+      "id": "twist",
+      "kind": "warp-twist",
+      "params": [
+       0.3,
+       1.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "sway",
+    "period_beats": 2.5,
+    "amp": 0.1,
+    "phase": 0.25
+   },
+   "look": {
+    "exposure": 2.6,
+    "bloom": 0.22,
+    "halo": 0.04,
+    "slow_frac": 0.02,
+    "slow_tau_ms": 35.0
+   },
+   "notes": "A CSV waypoint rose, resampled and twisted about Y."
+  },
+  {
+   "name": "hatch-plate",
+   "profile": "tek-2205-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-svg",
+      "params": [],
+      "text": "assets/plate.svg"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.09
+      ]
+     },
+     {
+      "id": "hatch",
+      "kind": "hatch",
+      "params": [
+       0.06,
+       30.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "off",
+    "period_beats": 2.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 4.0,
+    "bloom": 0.25,
+    "halo": 0.05,
+    "slow_frac": 0.03,
+    "slow_tau_ms": 40.0
+   },
+   "notes": "An SVG plate filled with a 30-degree hatch."
+  },
+  {
+   "name": "duet",
+   "profile": "dso-xy-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "ta",
+      "kind": "text",
+      "params": [
+       1.0
+      ],
+      "text": "OWB"
+     },
+     {
+      "id": "mirror",
+      "kind": "reflect",
+      "params": []
+     },
+     {
+      "id": "fa",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "sb",
+      "kind": "import-svg",
+      "params": [],
+      "text": "assets/emblem.svg"
+     },
+     {
+      "id": "fb",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "pickb",
+      "kind": "select-group",
+      "params": [
+       2.0
+      ]
+     },
+     {
+      "id": "morph",
+      "kind": "morph",
+      "params": [
+       0.35,
+       1.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       1,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       6,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     },
+     {
+      "from": [
+       5,
+       0
+      ],
+      "to": [
+       6,
+       1
+      ]
+     },
+     {
+      "from": [
+       6,
+       0
+      ],
+      "to": [
+       7,
+       0
+      ]
+     },
+     {
+      "from": [
+       7,
+       0
+      ],
+      "to": [
+       8,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "off",
+    "period_beats": 2.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.35,
+    "halo": 0.06,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "notes": "Text and an SVG triangle through the graph's own morph node."
+  },
+  {
+   "name": "camera-drift",
+   "profile": "ac-soundcard-15.9hz",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "text",
+      "params": [
+       1.0
+      ],
+      "text": "3D"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       18.0,
+       15.0,
+       1,
+       0.12,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "cam",
+      "kind": "project",
+      "params": [
+       1,
+       1.0,
+       40.0,
+       -22.0,
+       18.0,
+       2.8,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       5.0,
+       0.0,
+       1.0,
+       0.0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 6.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.3,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.03,
+    "slow_tau_ms": 40.0
+   },
+   "notes": "Tilted, sheared text under a perspective orbit camera."
+  },
+  {
+   "name": "bed-groove",
+   "profile": "tek-2205-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-parametric",
+      "params": [],
+      "text": "superformula m=8 n1=0.4 n2=1.6 n3=1.6 n=1200"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "bend",
+      "kind": "warp-bend",
+      "params": [
+       0.2,
+       1.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       1,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 8.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.8,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "mix": {
+    "source": "file",
+    "path": "assets/bed.wav",
+    "law": "smooth",
+    "gain_a": 0.0,
+    "gain_b": -2.5,
+    "xfade": 0.35,
+    "mute": false
+   },
+   "cc_bindings": [
+    {
+     "cc": 74,
+     "param_id": "mix.xfade"
+    },
+    {
+     "cc": 71,
+     "param_id": "mix.gain_b"
+    }
+   ],
+   "notes": "An eight-fold superformula with a file music bed through the smooth law."
+  },
+  {
+   "name": "bed-cross",
+   "profile": "dso-xy-like",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "import-svg",
+      "params": [],
+      "text": "assets/emblem.svg"
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "pulse",
+    "period_beats": 3.0,
+    "amp": 0.14,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.35,
+    "halo": 0.06,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "mix": {
+    "source": "file",
+    "path": "assets/bed.wav",
+    "law": "equal_power",
+    "gain_a": -3.0,
+    "gain_b": 0.0,
+    "xfade": 0.75,
+    "mute": false
+   },
+   "notes": "The full SVG emblem with the bed crossfaded to B under equal power."
+  },
+  {
+   "name": "muted",
+   "profile": "ideal-dc",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "text",
+      "params": [
+       1.0
+      ],
+      "text": "SILENCE"
+     },
+     {
+      "id": "mirror",
+      "kind": "reflect",
+      "params": []
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       0,
+       0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "sway",
+    "period_beats": 4.0,
+    "amp": 0.08,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.0,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "mix": {
+    "source": "file",
+    "path": "assets/bed.wav",
+    "law": "linear",
+    "gain_a": 0.0,
+    "gain_b": 0.0,
+    "xfade": 0.5,
+    "mute": true
+   },
+   "notes": "A muted mixer: the generator evaluates, the output is bit-exact silence."
+  },
+  {
+   "name": "finale",
+   "profile": "ideal-dc",
+   "graph": {
+    "nodes": [
+     {
+      "id": "src",
+      "kind": "text",
+      "params": [
+       1.0
+      ],
+      "text": "OWB 2026"
+     },
+     {
+      "id": "mirror",
+      "kind": "reflect",
+      "params": []
+     },
+     {
+      "id": "fit",
+      "kind": "fit",
+      "params": [
+       0.1
+      ]
+     },
+     {
+      "id": "bend",
+      "kind": "warp-bend",
+      "params": [
+       0.2,
+       0.0
+      ]
+     },
+     {
+      "id": "xform",
+      "kind": "transform",
+      "params": [
+       0,
+       0,
+       0,
+       1,
+       1,
+       0,
+       10.0,
+       -15.0,
+       1,
+       0,
+       0,
+       0
+      ]
+     },
+     {
+      "id": "cam",
+      "kind": "project",
+      "params": [
+       1,
+       1.0,
+       45.0,
+       0.0,
+       15.0,
+       4.5,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       0.0,
+       5.0,
+       0.0,
+       1.0,
+       0.0
+      ]
+     },
+     {
+      "id": "scan",
+      "kind": "scan",
+      "params": [
+       0.0,
+       0,
+       2,
+       0,
+       2
+      ]
+     }
+    ],
+    "edges": [
+     {
+      "from": [
+       0,
+       0
+      ],
+      "to": [
+       1,
+       0
+      ]
+     },
+     {
+      "from": [
+       1,
+       0
+      ],
+      "to": [
+       2,
+       0
+      ]
+     },
+     {
+      "from": [
+       2,
+       0
+      ],
+      "to": [
+       3,
+       0
+      ]
+     },
+     {
+      "from": [
+       3,
+       0
+      ],
+      "to": [
+       4,
+       0
+      ]
+     },
+     {
+      "from": [
+       4,
+       0
+      ],
+      "to": [
+       5,
+       0
+      ]
+     },
+     {
+      "from": [
+       5,
+       0
+      ],
+      "to": [
+       6,
+       0
+      ]
+     }
+    ]
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 8.0,
+    "amp": 0.1,
+    "phase": 0.0
+   },
+   "look": {
+    "exposure": 3.8,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.05,
+    "slow_tau_ms": 60.0
+   },
+   "notes": "The closing title: bend, tilt and a perspective camera overhead."
+  }
+ ],
+ "scenes": [
+  {
+   "name": "sway-intro",
+   "oscillation": "boot-title",
+   "params": {
+    "motion.preset": 1.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.12,
+    "fit.margin": 0.11
+   },
+   "look": {
+    "exposure": 3.9,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 60.0
+   },
+   "motion": {
+    "mode": "sway",
+    "period_beats": 4.0,
+    "amp": 0.12,
+    "phase": 0.0
+   }
+  },
+  {
+   "name": "spin-y-prism",
+   "oscillation": "superformula",
+   "params": {
+    "motion.preset": 3.0,
+    "motion.period_beats": 5.0,
+    "motion.amp": 0.12,
+    "fit.margin": 0.06,
+    "warp.amount": 0.35
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.35,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 8.0,
+    "amp": 0.12,
+    "phase": 0.0
+   }
+  },
+  {
+   "name": "wobble-lissajous",
+   "oscillation": "lissajous",
+   "params": {
+    "motion.preset": 12.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.1,
+    "fit.margin": 0.09,
+    "warp.amount": 0.45
+   },
+   "look": {
+    "exposure": 3.2,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.03,
+    "slow_tau_ms": 40.0
+   },
+   "motion": {
+    "mode": "sway",
+    "period_beats": 4.0,
+    "amp": 0.1,
+    "phase": 0.0
+   }
+  },
+  {
+   "name": "pulse-harmono",
+   "oscillation": "harmonograph",
+   "params": {
+    "motion.preset": 8.0,
+    "motion.period_beats": 5.0,
+    "motion.amp": 0.2,
+    "fit.margin": 0.09,
+    "warp.amount": 0.35
+   },
+   "look": {
+    "exposure": 3.0,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.05,
+    "slow_tau_ms": 60.0
+   },
+   "motion": {
+    "mode": "pulse",
+    "period_beats": 3.0,
+    "amp": 0.2,
+    "phase": 0.0
+   }
+  },
+  {
+   "name": "spin-z-monogram",
+   "oscillation": "monogram",
+   "params": {
+    "motion.preset": 4.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.1,
+    "fit.margin": 0.1,
+    "warp.amount": 0.4
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   }
+  },
+  {
+   "name": "tumble-blueprint",
+   "oscillation": "blueprint",
+   "params": {
+    "motion.preset": 5.0,
+    "motion.period_beats": 8.0,
+    "motion.amp": 0.09
+   },
+   "look": {
+    "exposure": 4.0,
+    "bloom": 0.2,
+    "halo": 0.05,
+    "slow_frac": 0.02,
+    "slow_tau_ms": 30.0
+   }
+  },
+  {
+   "name": "orbit-sculpture",
+   "oscillation": "sculpture",
+   "params": {
+    "motion.preset": 6.0,
+    "motion.period_beats": 5.0,
+    "motion.amp": 0.14,
+    "fit.margin": 0.11,
+    "warp.amount": 0.35
+   },
+   "look": {
+    "exposure": 3.5,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.05,
+    "slow_tau_ms": 60.0
+   },
+   "motion": {
+    "mode": "spin",
+    "period_beats": 12.0,
+    "amp": 0.14,
+    "phase": 0.0
+   }
+  },
+  {
+   "name": "quiet-raster",
+   "oscillation": "raster-bloom",
+   "params": {
+    "motion.preset": 1.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.16,
+    "fit.margin": 0.06
+   },
+   "look": {
+    "exposure": 4.0,
+    "bloom": 0.5,
+    "halo": 0.1,
+    "slow_frac": 0.06,
+    "slow_tau_ms": 80.0
+   }
+  },
+  {
+   "name": "off-waypoints",
+   "oscillation": "waypoints",
+   "params": {
+    "motion.preset": 0.0,
+    "fit.margin": 0.08
+   },
+   "look": {
+    "exposure": 2.6,
+    "bloom": 0.22,
+    "halo": 0.04,
+    "slow_frac": 0.02,
+    "slow_tau_ms": 35.0
+   }
+  },
+  {
+   "name": "flip-y-plate",
+   "oscillation": "hatch-plate",
+   "params": {
+    "motion.preset": 11.0,
+    "motion.period_beats": 5.333333333333333,
+    "motion.amp": 0.1
+   },
+   "look": {
+    "exposure": 4.0,
+    "bloom": 0.25,
+    "halo": 0.05,
+    "slow_frac": 0.03,
+    "slow_tau_ms": 40.0
+   }
+  },
+  {
+   "name": "custom-duet",
+   "oscillation": "duet",
+   "params": {
+    "motion.preset": 13.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.1,
+    "morph.t": 0.35,
+    "fit.margin": 0.1
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.35,
+    "halo": 0.06,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   }
+  },
+  {
+   "name": "spin-x-lab",
+   "oscillation": "camera-drift",
+   "params": {
+    "motion.preset": 2.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.1
+   },
+   "look": {
+    "exposure": 3.3,
+    "bloom": 0.3,
+    "halo": 0.06,
+    "slow_frac": 0.03,
+    "slow_tau_ms": 40.0
+   }
+  },
+  {
+   "name": "roll-groove",
+   "oscillation": "bed-groove",
+   "params": {
+    "motion.preset": 9.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.1,
+    "fit.margin": 0.1
+   },
+   "look": {
+    "exposure": 3.8,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   }
+  },
+  {
+   "name": "flip-x-cross",
+   "oscillation": "bed-cross",
+   "params": {
+    "motion.preset": 10.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.1,
+    "fit.margin": 0.05
+   },
+   "look": {
+    "exposure": 3.6,
+    "bloom": 0.35,
+    "halo": 0.06,
+    "slow_frac": 0.04,
+    "slow_tau_ms": 50.0
+   }
+  },
+  {
+   "name": "bob-finale",
+   "oscillation": "finale",
+   "params": {
+    "motion.preset": 7.0,
+    "motion.period_beats": 4.0,
+    "motion.amp": 0.12,
+    "fit.margin": 0.1
+   },
+   "look": {
+    "exposure": 3.8,
+    "bloom": 0.4,
+    "halo": 0.08,
+    "slow_frac": 0.05,
+    "slow_tau_ms": 60.0
+   }
+  }
+ ],
+ "cues": [
+  {
+   "length_beats": 8.0,
+   "transition": {
+    "kind": "cut"
+   },
+   "oscillation": "boot-title",
+   "scene": "sway-intro"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "blend",
+    "beats": 2.0,
+    "ease": "in_out"
+   },
+   "oscillation": "superformula",
+   "scene": "spin-y-prism"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 4.0,
+    "ease": "linear"
+   },
+   "oscillation": "lissajous",
+   "scene": "wobble-lissajous"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "blend",
+    "beats": 2.0,
+    "ease": "in"
+   },
+   "oscillation": "harmonograph",
+   "scene": "pulse-harmono"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 2.0,
+    "ease": "out"
+   },
+   "oscillation": "monogram",
+   "scene": "spin-z-monogram"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "blend",
+    "beats": 4.0,
+    "ease": "linear"
+   },
+   "oscillation": "blueprint",
+   "scene": "tumble-blueprint"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "cut"
+   },
+   "oscillation": "toolpath"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 4.0,
+    "ease": "out"
+   },
+   "oscillation": "sculpture",
+   "scene": "orbit-sculpture"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "blend",
+    "beats": 2.0,
+    "ease": "in_out"
+   },
+   "oscillation": "raster-bloom",
+   "scene": "quiet-raster"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "cut"
+   },
+   "oscillation": "waypoints",
+   "scene": "off-waypoints"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 2.0,
+    "ease": "in_out"
+   },
+   "oscillation": "hatch-plate",
+   "scene": "flip-y-plate"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "blend",
+    "beats": 2.0,
+    "ease": "out"
+   },
+   "oscillation": "duet",
+   "scene": "custom-duet"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 4.0,
+    "ease": "in_out"
+   },
+   "oscillation": "camera-drift",
+   "scene": "spin-x-lab"
+  },
+  {
+   "length_beats": 16.0,
+   "transition": {
+    "kind": "blend",
+    "beats": 2.0,
+    "ease": "in"
+   },
+   "oscillation": "bed-groove",
+   "scene": "roll-groove"
+  },
+  {
+   "length_beats": 20.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 2.0,
+    "ease": "linear"
+   },
+   "oscillation": "bed-cross",
+   "scene": "flip-x-cross"
+  },
+  {
+   "length_beats": 8.0,
+   "transition": {
+    "kind": "cut"
+   },
+   "oscillation": "muted"
+  },
+  {
+   "length_beats": 24.0,
+   "transition": {
+    "kind": "morph",
+    "beats": 4.0,
+    "ease": "in_out"
+   },
+   "oscillation": "finale",
+   "scene": "bob-finale"
+  }
+ ],
+ "triggers": [
+  {
+   "on": {
+    "note": 60
+   },
+   "action": "next"
+  },
+  {
+   "on": {
+    "note": 59
+   },
+   "action": "prev"
+  },
+  {
+   "on": {
+    "note": 61
+   },
+   "action": "hold"
+  },
+  {
+   "on": {
+    "note": 62
+   },
+   "action": "resume"
+  },
+  {
+   "on": {
+    "cc": 24
+   },
+   "action": "goto",
+   "cue": 0,
+   "quantise": "next_bar"
+  },
+  {
+   "on": {
+    "cc": 25,
+    "value": 0.5
+   },
+   "action": "goto",
+   "cue": "sculpture"
+  },
+  {
+   "on": {
+    "osc": "/owb/session/next"
+   },
+   "action": "next",
+   "quantise": "next_beat"
+  },
+  {
+   "on": {
+    "osc": "/owb/session/scene"
+   },
+   "action": "scene",
+   "scene": "orbit-sculpture",
+   "quantise": "next_bar"
+  },
+  {
+   "on": {
+    "audio": {
+     "kind": "onset",
+     "band": "low",
+     "threshold": 0.6
+    }
+   },
+   "action": "next",
+   "quantise": "next_beat"
+  },
+  {
+   "on": {
+    "audio": {
+     "kind": "level",
+     "band": "high",
+     "threshold": 0.5
+    }
+   },
+   "action": "param",
+   "id": "warp.amount",
+   "range": [
+    0.0,
+    0.6
+   ],
+   "curve": "linear"
+  },
+  {
+   "on": {
+    "cc": 26
+   },
+   "action": "param",
+   "id": "look.exposure",
+   "value": 3.5
+  },
+  {
+   "on": {
+    "cc": 27
+   },
+   "action": "param",
+   "id": "motion.amp",
+   "range": [
+    0.05,
+    0.25
+   ],
+   "curve": "linear"
+  },
+  {
+   "on": {
+    "note": 64
+   },
+   "action": "scene",
+   "scene": "spin-y-prism",
+   "quantise": "next_bar"
+  },
+  {
+   "on": {
+    "note": 65
+   },
+   "action": "goto",
+   "cue": 16
+  }
+ ]
+}

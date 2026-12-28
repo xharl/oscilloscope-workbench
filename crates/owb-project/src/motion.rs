@@ -730,7 +730,7 @@ pub fn eval_tracks(tracks: &[MotionTrack], local_beat: f64) -> Vec<(String, f64,
 /// The transform module parameter index for a registry `xform.*` id, resolved through the
 /// `targets` table (`crate::targets::target_for`) on a synthetic transform node — never a
 /// hard-coded index or a re-typed alias list.
-fn xform_index(id: &str) -> Option<usize> {
+pub fn xform_index(id: &str) -> Option<usize> {
     use owb_graph::{Graph, Node};
     let mut graph = Graph::new();
     graph.add_node(Node::new("xform", "transform"));

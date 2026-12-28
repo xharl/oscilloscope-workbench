@@ -4,9 +4,9 @@ Design note for the timeline layer (2026-12-25). Vocabulary (user-fixed):
 
 | word | file | what it is |
 |---|---|---|
-| **oscillation** | `.osc` | One animation, self-contained: graph + tube look + motion + scanner. Opened in the **oscillation editor** (today's screen). |
+| **oscillation** | `.osc` | One animation, self-contained: graph + tube look + motion + scanner. Opened in the desktop GUI's **Rack** (instrument plate). |
 | **project** | `.owb` | A setlist: project settings, **all** its oscillations, their order, lengths (bars/beats) and transitions, the MIDI trigger map. A project is one portable file. |
-| **project workbench** | — | New app screen: timeline of cues, transitions, transport, triggers. Does not exist yet. |
+| **project workbench** | — | The desktop GUI's **Sequencer (SEQ)** surface: cue deck, scene signal/Look, transitions, transport, triggers, live config. Implemented on the TEK-2400 plate. |
 
 Transition kinds in v1: **`blend`** and **`morph`** (plus the implicit `cut` when a cue has no
 transition). Sync: internal tempo now, **MIDI clock** next; Ableton Link later.
@@ -47,6 +47,9 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   "graph": { "...": "owb-graph Graph JSON (source → fit → transform → scan)" },
   "motion": { "mode": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0 },
   "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06, "slow_frac": 0.04, "slow_tau_ms": 50.0 },
+  "mix":   { "source": "file", "path": "bed.wav", "law": "smooth",
+             "gain_a": 0.0, "gain_b": -1.9, "xfade": 0.25, "mute": false },
+  "cc_bindings": [ { "cc": 74, "param_id": "xform.tx" } ],
   "notes": "optional text"
 }
 ```
@@ -58,6 +61,33 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   frame index, so a project's animation is beat-synchronised. `mode: "off"` is allowed; the field is
   optional (absent = off).
 - `look` is the tube (the editor's "Tube" inspector); absent = `CrtLook::default()`.
+- `mix` is the oscillation's output stage (`docs/mix.md` § "Rack mixer — the oscillation
+  document block"): channel A is the generator, channel B is a stereo WAV bed
+  (`source: "file"`, `path` relative to the document when inside it, else absolute) or a
+  live audio input (`source: "stream"`, `device` = host-local cpal id, absent = the default
+  input; Rack-only — project/offline consumers render channel A only). `gain_a` / `gain_b`
+  are in **dB** (`-60` = off … `+12`, `0` = unity), `xfade` is the crossfade position
+  `0…1`, `law` is `linear | equal_power | smooth` (default `smooth`) and `mute` silences
+  the output everywhere. **Absent = the mixer is off with those defaults**, so an existing
+  document writes no `mix` key and round-trips byte-identical. Validation: gains finite in
+  `-60..=12`, `xfade` finite in `0…1`, `source = file` needs a non-empty `path`; the bed
+  itself is resolved and checked when the document is prepared (a missing or non-stereo
+  bed is a load error naming the oscillation, the same asset rule imports follow).
+- `cc_bindings` is the oscillation's live MIDI CC map (`owb-project::cc`): an array of
+  `{ "cc": <0..127>, "param_id": "<registry id>" }` entries — the same flat snake_case
+  schema as the instrument's CC-learn binding (`cc`, `param_id`, unknown fields refused).
+  Each entry binds one CC number to one **signal-class** registry parameter (`xform.tx`,
+  `motion.preset`, `mix.xfade`, …); validation refuses `cc > 127`, **CC 20–23** (reserved
+  for the mixer — the instrument's reservation), screen/look/verb ids (preview-only /
+  actions, never values) and a duplicate `cc` inside one oscillation (one CC → one
+  param). Bindings ignore the MIDI channel: the latest value seen on any channel 0–15
+  wins. **Absent = no bindings**, so an existing document writes no `cc_bindings` key
+  and round-trips byte-identical; an inline `.owb` oscillation carries the same array.
+  Live scaling (`owb_project::apply_cc_overrides(values, bindings, tap)`): each binding's
+  latest 7-bit value maps linearly onto the registry spec's `min..=max` (`0` → min, `127`
+  → max, `64` ≈ mid; a stepped selector rounds to the nearest index) and resolves through
+  `owb_params::resolve`; only ids whose value changed are reported and `values` is left
+  untouched when a CC has not been seen.
 - `profile` names a `ScopeProfile` (`ideal-dc`, `ac-soundcard-15.9hz`, `tek-2205-like`,
   `vectrex-like`, `dso-xy-like`); absent = `ideal-dc`.
 - Everything needed to recreate the oscillation is inside the file: no external references.
@@ -100,6 +130,9 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
 
 - **oscillations are embedded** (array, referenced by `name`); importing an `.osc` copies it in.
   Names are unique; every cue's `oscillation` must resolve; the project is self-contained.
+  Each inline oscillation carries the same optional `mix` block and `cc_bindings` array
+  as a standalone `.osc` (§1): one struct, both files, a project with no mixer writes no
+  `mix` key, and a project without bindings writes no `cc_bindings` key.
 - **timing**: cues are contiguous, `length_beats` in beats, in the meter the UI displays as
   bars/beats (`meter: [4,4]` → 4 beats per bar). Cue *i* starts at `Σ_{j<i} length_beats`.
   `loop: true` wraps from the end of the last cue back to cue 0 (its transition applies); `false`
@@ -144,6 +177,50 @@ A **pure function of beat** (no wall clock, no RNG): `frame_at(beat) -> Result<F
      `a = 1` the incoming side's at `in_local` (only the frame index stays the incoming cue's).
 5. `ctx.frame` for the scan = `floor(local_beat_s · fs / n)` per side (so `scan`'s own frame-based
    behaviour follows the beat too).
+6. **scene overrides** (`docs/project.md` §6.1): when a cue names a scene, that cue's side
+   applies the scene's state on top of its oscillation, at that side's own local beat. The
+   scene's `params` are written on top of the oscillation's graph values: every registry id
+   that resolves to a graph node slot (`owb-project`'s `targets::target_for` →
+   `targets::write`, clamped through the registry spec) replaces that node parameter —
+   `fit.margin`, `warp.amount`, `xform.*`, `scan.order` / `scan.budget` / `scan.blank_samples`
+   / `scan.blanking`, `morph.t`, … — while ids with no graph slot (`look.*`, `inst.*`, `mix.*`,
+   `render.*`, `show.*`, `warp.kind`) and ids whose node the oscillation's graph lacks touch
+   no frame. `motion.*` ids are motion fields, not graph parameters: they refine the cue's
+   motion spec (`motion.amp`, `motion.period_beats`, `motion.phase` replace its numbers,
+   `motion.preset` selects the `MOTION_PRESETS` entry by rounded index, `motion.loop` is
+   accepted but is a preview loop length with no frame effect). `Scene.motion` replaces the
+   oscillation's motion for that cue (the `motion.*` params refine that override; absent =
+   the oscillation's own). The engine compiles each distinct (oscillation, scene) override
+   pair once at `ProjectEngine::new`: the cue renders a variant of its oscillation whose graph
+   carries the scene's node values and whose motion is the scene's motion spec, while a cue
+   without a scene — or a scene whose overrides change neither the graph nor the motion
+   spec (empty `params`/`motion`, screen-class ids only) — reuses the oscillation's own
+   compiled plan and renders byte-identically. A cue that names only a scene borrows the
+   scene's oscillation for the compile. The frame budget `n` stays the project's
+   `samples_per_frame` (a scene `scan.samples` entry does not change it — `blend` requires
+   one frame length; the other `scan.*` ids take effect). During a blend or morph transition
+   each side's scene applies to that side at its own local beat, exactly like motion.
+   `Scene.look` is **screen-class**: the engine does not composite it. `Project::appearance_at(beat)`
+   returns `(Option<&OscLook>, &str)` for the cue that owns the beat (the incoming cue during
+   a transition): the scene's `look` override or `None` when the cue has no scene or its
+   scene leaves the look to the oscillation, plus the name of the oscillation the cue
+   resolves to (its own, or the scene's when the cue names none). The app/CLI reads that
+   getter to choose the preview tube; `owb osc render`/`project render` keep the
+   per-cue look rule of §5.
+7. each side's document mixer (`Oscillation.mix`, §1) is applied to that side's scanned frame
+   **before the tube** — `X = A_x·(g(db_a)·a) + B_l·(g(db_b)·b)`,
+   `Y = A_y·(g(db_a)·a) + B_r·(g(db_b)·b)` through `owb_dsp::mix::mix_into` with the gains
+   `owb_dsp::mix::rack_gains(db_a, db_b, xfade, law, has_b, mute)` (constant — no ramp,
+   offline parity). For `source = file` channel B is the stereo bed slice `k·n .. k·n+n`
+   of the side's local frame index `k` (the bed is loaded once per path at the profile's
+   stream rate and cached). `source = stream` is Rack-only: the side renders channel A
+   only and the project notes it once
+   (`project: oscillation "intro" mix source "stream" is Rack-only — channel B silent`).
+   `mute = true` makes the mixed frame exact zeros for every source and notes
+   `note: oscillation "intro" mix mute on — output silent` once. A blend/morph transition
+   therefore blends/morphs the two mixed sides. `owb osc render`, `owb project render`,
+   `owb project play`, `owb show` and the GUI's SEQ/preview paths all read this one
+   `frame_at` rule; the Show's own `--music` timeline bed still sums on top of it.
 
 Caching: compiled graph plans per oscillation are kept across calls; a `ProjectEngine` is
 sequential-friendly (called once per frame in increasing beat order by a live loop, or at
@@ -178,21 +255,28 @@ tick stream + timestamps into a transport estimate:
 
 ## 5. Project workbench (screen) — UI contract
 
-The screen builds on this contract; the engine side provides everything in §2–§4.
+The desktop GUI's **Sequencer (SEQ)** implements this contract on the TEK-2400 plate; the
+engine side provides everything in §2–§4.
 
-- **Timeline strip**: one block per cue, width ∝ `length_beats`, labelled with the oscillation
-  name and bars/beats; transition markers on the first `beats` of each block (kind + ease,
-  editable); a beat playhead driven by the transport; loop marker at the end when `loop`.
-- **Transport row**: play/pause/stop, seek by clicking the timeline (beat = clicked beat,
-  quantised to the beat), BPM field, clock source (`internal` | `midi`), hold/resume.
-- **Cue inspector**: oscillation picker (from the project's embedded list), length in bars/beats,
-  transition kind `cut|blend|morph`, transition length in beats, ease.
-- **Trigger map** inspector: row per trigger (`note 60 → next`, `cc 21 → goto 0`), add/remove.
-- **Oscillation editor link**: double-click a block → opens that oscillation in the existing
-  editor (edit its graph/tube/motion), saving writes it back into the project.
-- **Live buttons**: next / prev / goto (each with `now | next beat | next bar` quantisation).
-- **Files**: Open/Save `.owb`; Import `.osc` into the project; export the oscillation to a
-  standalone `.osc`; render the project to WAV/PNG/mp4 via the CLI (`owb project render`).
+- **Timeline strip**: the SEQ deck shows up to nine cue modules (width ∝ `length_beats`,
+  transition glyph and label, index, length, name) with a ruler, beat scrubber, carriage and
+  loop marker; click selects + seeks, `Digit1`–`Digit9` jump to a cue (paging beyond nine).
+- **Transport row**: `#wbRewind`, `#wbPrev`, `#wbPlay`, `#wbNext`, BPM field (`#wbBpm`,
+  clamped 20–300), loop switch, quantise key, beat/BPM readouts; `Space`, `L`, `G` live.
+- **Cue field**: kind `cut|blend|morph`, ease `linear|in|out|in_out`, `BEATS`, `LEN`
+  (0.25–1024, 0.25 step), add / delete / reorder; each edit is one coalesced `project_save`
+  batch per animation frame (validation errors roll back and show the engine message).
+- **Scene panels**: signal rows (`FIT`, `WARP`, `MOTION`, `PERIOD` — cue-local scene overrides)
+  and preview-only Look rows (`look.exposure/bloom/halo/persistence`) for the selected cue.
+- **Trigger map**: the jack bay summarises up to six rows; the trigger sheet (`EDIT`) edits
+  `On / Value / Action / Target`, adds rows, keeps rows it cannot edit as read-only
+  pass-throughs verbatim and saves the map with `project_save`.
+- **Live config**: dry, clock `internal|midi`, MIDI port + refresh, OSC port, quantise
+  `now|beat|bar`, output device, live readout; **Go live / Stop** (`live_start`/`live_stop`).
+- **Files**: Open/Save `.owb`, Render sheet for WAV/MP4/PNG outputs; standalone `.osc`
+  open/save lives on the Rack (`osc_open`/`osc_save`). Importing an `.osc` into an open
+  project or opening an embedded oscillation from a cue module in the Rack editor is not wired.
+- **Stage**: `#wbStage` / `F` enters Stage from SEQ; `Esc` returns.
 
 ## 6. Scenes and the trigger table
 
@@ -216,9 +300,20 @@ A **scene** is a named state in the `.owb` file:
   values. Every id must exist in the registry, must not be a `verb` id (a host action), and
   its value must be finite; unknown ids, verbs and non-finite values are load errors naming
   the scene and the id. Values are clamped through `owb_params::resolve` when the scene is
-  resolved (an out-of-range finite value clamps into the spec range).
+  resolved (an out-of-range finite value clamps into the spec range). A `params` id that
+  names a graph node slot overrides that node parameter (the engine writes it through
+  `targets::write`); `motion.*` ids are motion fields, not graph parameters:
+  `motion.amp` / `motion.period_beats` / `motion.phase` refine the motion's numbers,
+  `motion.preset` selects the `MOTION_PRESETS` entry by its rounded index, and `motion.loop`
+  is accepted as scene data but is a preview loop length (frames) with no effect on a scanned
+  frame. `look.*`, `inst.*`, `mix.*`, `render.*`, `show.*` and ids whose node the
+  oscillation's graph lacks touch no frame (the look is read through
+  `Project::appearance_at`, §3 step 6).
 - `look` and `motion` are optional `OscLook` / `OscMotion` overrides; absent = the
-  oscillation's own.
+  oscillation's own. `Scene.motion` is the base motion of the cue that names the scene and
+  `motion.*` entries in `params` refine it on top; `SceneState::motion` carries the refined
+  `OscMotion` and `SceneState::motion_spec()` the full engine `MotionSpec` (including a
+  preset bundle that `OscMotion` cannot spell, such as `spin_x`).
 - Validation errors name the scene (`scene i ("name"): …`) and the offending id, as for
   cues and oscillations.
 
@@ -269,16 +364,82 @@ ids, and malformed value/range; errors name the row and the offending value.
 The old rows (`{"on":{"note":60},"action":"next"}`, etc.) parse and serialise exactly as
 before: no `quantise`, no `scenes`, no `scene` keys are written unless present.
 
+### 6.3 Cue and scene edits (`owb-project`, module `cue_edit`)
+
+`Project` carries the validated edit surface the GUI's Sequencer (and any other host) uses to
+change a document without hand-building JSON. Every method works on a candidate copy of the
+project, runs `Project::validate` on it and only then replaces the project: a refused edit
+changes nothing and returns `Err(String)` naming the offending cue, scene or id (the same
+wording a load error uses). Cue starts and totals are derived from the cue vector
+(`cue_start_beats`, `total_beats`), so inserting, moving, resizing or removing a cue keeps
+the timeline contiguous with no stored start beats to update.
+
+```rust
+// cues — `Cue` has no name field; a cue is labelled by its oscillation or its scene
+Project::add_cue(&mut self, after: Option<usize>, cue: Cue) -> Result<usize, String>;
+Project::remove_cue(&mut self, index: usize) -> Result<Cue, String>;
+Project::move_cue(&mut self, from: usize, to: usize) -> Result<(), String>;
+Project::set_cue_length(&mut self, index: usize, beats: f64) -> Result<(), String>;
+Project::set_cue_transition(&mut self, index: usize, kind: TransitionKind, beats: f64, ease: Ease)
+    -> Result<(), String>;
+Project::set_cue_oscillation(&mut self, index: usize, name: &str) -> Result<(), String>;
+Project::set_cue_scene(&mut self, index: usize, scene: Option<&str>) -> Result<(), String>;
+
+// scenes
+Project::unique_scene_name(&self, base: &str) -> String;
+Project::ensure_scene(&mut self, name: &str, oscillation: Option<&str>) -> Result<(), String>;
+Project::set_scene_params(&mut self, name: &str, params: BTreeMap<String, f64>) -> Result<(), String>;
+Project::set_scene_param(&mut self, name: &str, id: &str, value: f64) -> Result<(), String>;
+Project::set_scene_motion(&mut self, name: &str, motion: Option<OscMotion>) -> Result<(), String>;
+Project::set_scene_look(&mut self, name: &str, look: Option<OscLook>) -> Result<(), String>;
+Project::remove_scene(&mut self, name: &str) -> Result<Scene, String>;
+```
+
+- **Cues.** `add_cue` inserts `cue` after cue `after` (`None` appends at the end) and returns
+  its index; an out-of-range `after` is refused naming the index. `remove_cue` refuses to
+  remove the last cue (`a project needs at least one cue`) and refuses any removal that would
+  leave a trigger dangling (a `goto` index past the end or a `goto` name no remaining cue
+  carries — validation catches it and rolls the edit back). `move_cue(from, to)` moves the
+  cue at `from` to index `to` (`from == to` is a no-op); a `goto` trigger naming a cue by
+  index refers to the index, not the cue, so reordering changes which cue such a trigger
+  reaches — the document's existing rule. `set_cue_length` refuses non-finite, `<= 0` and a
+  length shorter than the cue's stored transition beats. `set_cue_transition` stores
+  `kind`/`beats`/`ease` as given (nothing is normalised; a `cut` still stores its `beats`,
+  which must stay `<= length_beats`). `set_cue_oscillation` and `set_cue_scene` refuse a name
+  that does not resolve and a cue left with neither an oscillation nor a resolving scene;
+  `set_cue_scene(index, None)` clears the reference.
+- **Scenes.** `ensure_scene` creates a scene with the given name and optional
+  `oscillation` (a bare scene when `None`) if it does not exist; an existing scene is left
+  untouched (idempotent). A blank name or an oscillation the project does not embed is
+  refused. `unique_scene_name(base)` returns the trimmed `base` when free (`"scene"` when
+  blank) else `base-2`, `base-3`, …; together with `ensure_scene` this is how a host names a
+  scene it creates without colliding, so the edit surface cannot introduce duplicate scene
+  names (a hand-built duplicate is still a validation error). `set_scene_params` replaces
+  the whole map; `set_scene_param` inserts or replaces one registry id; both validate the id
+  (must exist, must not be a host verb) and that the value is finite, naming the scene and
+  the id. `set_scene_motion` / `set_scene_look` set or clear (`None`) the overrides and
+  validate the motion/look values naming the scene. `remove_scene` refuses while a cue
+  references the scene or a `scene` trigger switches to it (error names the scene and the
+  cue/trigger); a missing scene is an error naming the scene.
+- **Round-trip.** Edits touch only the fields they name: triggers, settings, oscillations
+  (including `mix` blocks), BPM, meter, clock, loop and project name survive a save/load
+  round-trip byte-identically (`to_project_json` → `parse_project` → same JSON).
+
 ## 7. Scene runtime (`owb-project`, module `scene`)
 
 `SceneState` is a `Scene` resolved into plain render data: `name`, `oscillation`, clamped
 `params` (`BTreeMap`), `look`, `motion`. Resolution is deterministic and reads no clock.
-`SceneState::apply` writes the state back into a copy of the project — look and motion on
-the oscillation, `params` into graph nodes through `owb_graph::modules::registry_id` (a
-parameter with no node in that graph is left alone) — so compiling the project with
-`ProjectEngine` renders the scene. The copy keeps every other oscillation unchanged (only
-the scene's own entry is rewritten), so a scene's oscillation can locally morph toward
-another oscillation of the project.
+`motion` is the scene's `motion` override (else the oscillation's own) with the
+`motion.amp` / `motion.period_beats` / `motion.phase` entries of `params` applied, and
+`SceneState::motion_spec()` is the full engine `MotionSpec` (adding a `motion.preset`
+bundle selection; `motion.loop` is inert). `SceneState::apply` writes the state back into a
+copy of the project — look and motion on the oscillation, `params` into graph nodes through
+`owb_graph::modules::registry_id` (a parameter with no node in that graph is left alone) —
+so compiling the project with `ProjectEngine` renders the scene. (The engine's own cue
+scene-override path compiles a variant per (oscillation, scene) pair instead — §3 step 6 —
+and routes the ids through `targets::target_for`/`targets::write`.) The copy keeps every
+other oscillation unchanged (only the scene's own entry is rewritten), so a scene's
+oscillation can locally morph toward another oscillation of the project.
 
 `SceneSwitch` / `SceneRuntime` implement the scene switch as a **sample-domain crossfade**
 over `N` samples (`N` is the caller's; `0` reads as a one-sample cut), using

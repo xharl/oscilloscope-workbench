@@ -71,7 +71,7 @@ use owb_control::clock::{MAX_BPM, MIN_BPM};
 use owb_graph::{Graph, Registry};
 use serde::{Deserialize, Serialize};
 
-use crate::osc::{OscLook, OscMotion, Oscillation};
+use crate::osc::{MixSource, OscLook, OscMotion, Oscillation};
 use crate::session::Quantise;
 
 /// Format tag written into every `.owb` file.
@@ -278,7 +278,7 @@ impl Cue {
     }
 
     /// The name a message about this cue should use: its oscillation, else its scene.
-    fn label(&self) -> &str {
+    pub(crate) fn label(&self) -> &str {
         if self.oscillation.is_empty() {
             self.scene.as_deref().unwrap_or("")
         } else {
@@ -830,6 +830,36 @@ impl Project {
         self.oscillations.iter().find(|osc| osc.name == name)
     }
 
+    /// The document mixer notes, one line per oscillation in document order.
+    ///
+    /// A `stream` channel-B source is Rack-only, so project/offline consumers render
+    /// channel A only and say so once (`project: oscillation "intro" mix source "stream"
+    /// is Rack-only — channel B silent`); a `mute` silences the output everywhere (`note:
+    /// oscillation "intro" mix mute on — output silent`). Consumers print these once per
+    /// project, never per frame; the engine keeps the same list for its callers
+    /// ([`crate::ProjectEngine::mix_notes`]).
+    pub fn mix_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for osc in &self.oscillations {
+            let Some(mix) = &osc.mix else {
+                continue;
+            };
+            if mix.source == MixSource::Stream {
+                notes.push(format!(
+                    "project: oscillation {:?} mix source \"stream\" is Rack-only — channel B silent",
+                    osc.name
+                ));
+            }
+            if mix.mute {
+                notes.push(format!(
+                    "note: oscillation {:?} mix mute on — output silent",
+                    osc.name
+                ));
+            }
+        }
+        notes
+    }
+
     /// The scene called `name`.
     pub fn scene(&self, name: &str) -> Option<&Scene> {
         self.scenes.iter().find(|scene| scene.name == name)
@@ -846,6 +876,33 @@ impl Project {
             cue.oscillation.as_str()
         };
         self.oscillation(name)
+    }
+
+    /// The tube look and oscillation a beat belongs to, for screen-class consumers.
+    ///
+    /// [`Project::locate`] picks the cue that owns the beat — the incoming cue during a
+    /// transition. The first element is that cue's scene `look` override when the cue names
+    /// a scene and the scene sets one (`None` when the cue has no scene, or when its scene
+    /// leaves `look` to the oscillation; the caller then reads the oscillation's own look).
+    /// The second is the name of the oscillation the cue resolves to: the cue's own, or the
+    /// one its scene supplies when the cue names none (`""` for a project with no cue, or
+    /// a cue that resolves to nothing). The engine never composites the look — it is
+    /// screen-class — so this getter is how a preview or a CLI render reads it.
+    pub fn appearance_at(&self, beat: f64) -> (Option<&OscLook>, &str) {
+        let pos = self.locate(beat);
+        let Some(cue) = self.cues.get(pos.cue_index) else {
+            return (None, "");
+        };
+        let scene = cue.scene.as_deref().and_then(|name| self.scene(name));
+        let look = scene.and_then(|scene| scene.look.as_ref());
+        let oscillation = if cue.oscillation.is_empty() {
+            scene
+                .and_then(|scene| scene.oscillation.as_deref())
+                .unwrap_or("")
+        } else {
+            cue.oscillation.as_str()
+        };
+        (look, oscillation)
     }
 
     /// Resolve a [`CueRef`] to a cue index.
@@ -2309,5 +2366,200 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn project_inline_oscillations_carry_the_mix_block() {
+        use crate::osc::{MixLaw, OscMix};
+
+        // No mix: the project serialises without any `mix` key.
+        let project = demo();
+        let json = to_project_json(&project).expect("the project serialises");
+        assert!(
+            !json.contains("\"mix\""),
+            "a project without mixer blocks writes no mix key: {json}"
+        );
+        assert_eq!(
+            to_project_json(&parse_project(&json).unwrap()).unwrap(),
+            json
+        );
+
+        // An inline oscillation carries the same block as a standalone `.osc`.
+        let mut project = demo();
+        project.oscillations[0].mix = Some(OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            law: MixLaw::EqualPower,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: true,
+            ..OscMix::default()
+        });
+        let json = to_project_json(&project).expect("the mixed project serialises");
+        assert!(json.contains("\"mix\""), "{json}");
+        assert!(json.contains("\"source\": \"file\""), "{json}");
+        assert!(json.contains("\"path\": \"bed.wav\""), "{json}");
+        assert!(json.contains("\"law\": \"equal_power\""), "{json}");
+        assert!(json.contains("\"mute\": true"), "{json}");
+        let back = parse_project(&json).expect("the mixed project parses");
+        assert_eq!(back.oscillations[0].mix, project.oscillations[0].mix);
+        assert_eq!(back, project);
+        assert_eq!(to_project_json(&back).unwrap(), json);
+
+        // Validation reaches the inline block and names the oscillation.
+        let mut bad = project.clone();
+        bad.oscillations[0].mix.as_mut().unwrap().xfade = 1.5;
+        let err = bad.validate().expect_err("an out-of-range xfade must fail");
+        assert!(
+            err.contains(&format!("oscillation {:?}", bad.oscillations[0].name)),
+            "{err}"
+        );
+        assert!(err.contains("mix.xfade"), "{err}");
+
+        // The notes: one stream line and one mute line per oscillation, in document order.
+        let mut notes = bad.clone();
+        notes.oscillations[0].mix.as_mut().unwrap().xfade = 0.25;
+        notes.oscillations[0].mix.as_mut().unwrap().source = MixSource::Stream;
+        notes.oscillations[0].mix.as_mut().unwrap().path = None;
+        let lines = notes.mix_notes();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("project: oscillation \"")
+                && lines[0].ends_with("mix source \"stream\" is Rack-only — channel B silent"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "note: oscillation {:?} mix mute on — output silent",
+                notes.oscillations[0].name
+            )
+        );
+        assert!(
+            demo().mix_notes().is_empty(),
+            "an unmixed project has no notes"
+        );
+    }
+
+    #[test]
+    fn project_appearance_at_returns_the_scene_look_of_the_cue_that_owns_the_beat() {
+        // `scene_project()`: cue 0 is `intro` (16 beats, cut, no scene); cue 1 is `verse`
+        // (32 beats, 4-beat morph in) carrying scene `intro`, whose look sets exposure 2.0
+        // and whose oscillation is `intro` (the cue's own `verse` wins).
+        let p = scene_project();
+        let intro_look = p.scenes[0].look.expect("the fixture scene sets a look");
+
+        // Cue 0 has no scene: no override, the cue's own oscillation.
+        let (look, osc) = p.appearance_at(0.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+        let (look, osc) = p.appearance_at(15.9);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+
+        // Cue 1 owns beats 16..48, including its 4-beat morph window (incoming cue).
+        for beat in [16.0, 17.0, 18.0, 47.999] {
+            let (look, osc) = p.appearance_at(beat);
+            assert_eq!(
+                look.map(|l| l.exposure),
+                Some(intro_look.exposure),
+                "{beat}"
+            );
+            assert_eq!(osc, "verse", "beat {beat}: the cue's own oscillation wins");
+        }
+        // A beat past the end (loop off) holds the last cue.
+        let mut held = scene_project();
+        held.looping = false;
+        let (look, osc) = held.appearance_at(100.0);
+        assert_eq!(look.map(|l| l.exposure), Some(intro_look.exposure));
+        assert_eq!(osc, "verse");
+        // A garbage beat clamps to the start like `locate`.
+        let (look, osc) = p.appearance_at(f64::NAN);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+        let (look, osc) = p.appearance_at(-4.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+
+        // A cue that names only a scene takes the scene's oscillation and look.
+        let mut p = scene_project();
+        p.cues[1] = Cue::new("", 32.0, morph(4.0)).with_scene("intro");
+        p.triggers.retain(
+            |t| !matches!(&t.action, TriggerAction::Goto(CueRef::Name(name)) if name == "verse"),
+        );
+        assert!(p.validate().is_ok(), "{:?}", p.validate());
+        let (look, osc) = p.appearance_at(20.0);
+        assert_eq!(look.map(|l| l.exposure), Some(intro_look.exposure));
+        assert_eq!(osc, "intro", "the scene supplies the oscillation");
+
+        // A scene with no look (and a cue with no scene at all) answer `None`.
+        let mut p = scene_project();
+        p.scenes[0].look = None;
+        let (look, osc) = p.appearance_at(20.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "verse");
+        let demo = demo();
+        let (look, osc) = demo.appearance_at(1.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "intro");
+        let (look, osc) = demo.appearance_at(20.0);
+        assert!(look.is_none());
+        assert_eq!(osc, "verse");
+
+        // A project with no cues is total: (None, "").
+        let mut empty = Project::new("empty");
+        empty.cues.clear();
+        assert_eq!(empty.appearance_at(0.0), (None, ""));
+    }
+
+    #[test]
+    fn project_inline_oscillations_carry_cc_bindings() {
+        use crate::cc::CcBinding;
+
+        // No bindings: the project serialises without any `cc_bindings` key.
+        let project = demo();
+        let json = to_project_json(&project).expect("the project serialises");
+        assert!(
+            !json.contains("\"cc_bindings\""),
+            "a project without CC bindings writes no key: {json}"
+        );
+        assert_eq!(
+            to_project_json(&parse_project(&json).unwrap()).unwrap(),
+            json
+        );
+
+        // An inline oscillation carries the same binding array as a standalone `.osc`.
+        let mut project = demo();
+        project.oscillations[0].cc_bindings = vec![
+            CcBinding::new(74, "xform.tx"),
+            CcBinding::new(1, "mix.xfade"),
+        ];
+        let json = to_project_json(&project).expect("the bound project serialises");
+        assert!(json.contains("\"cc_bindings\""), "{json}");
+        assert!(json.contains("\"cc\": 74"), "{json}");
+        assert!(json.contains("\"param_id\": \"xform.tx\""), "{json}");
+        let back = parse_project(&json).expect("its own output parses");
+        assert_eq!(
+            back.oscillations[0].cc_bindings,
+            project.oscillations[0].cc_bindings
+        );
+        assert_eq!(back, project);
+        assert_eq!(to_project_json(&back).unwrap(), json);
+
+        // Validation reaches the inline bindings and names the oscillation.
+        let mut bad = project.clone();
+        bad.oscillations[0]
+            .cc_bindings
+            .push(CcBinding::new(21, "xform.ty"));
+        let err = bad
+            .validate()
+            .expect_err("a mixer-reserved CC must fail project validation");
+        assert!(
+            err.contains(&format!("oscillation {:?}", bad.oscillations[0].name)),
+            "{err}"
+        );
+        assert!(err.contains("reserved"), "{err}");
+        assert!(err.contains("mixer"), "{err}");
     }
 }

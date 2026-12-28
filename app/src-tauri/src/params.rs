@@ -82,6 +82,35 @@ pub fn spec(id: &str) -> Option<&'static ParamSpec> {
     table().get(id)
 }
 
+/// A raw value resolved through the registry spec: clamped to the spec range, with
+/// non-finite input falling back to the spec default. Mirrors the `rack_graph` rule
+/// (`owb_project::rack`'s `registry_value`) so a value the engine evaluates per frame
+/// is clamped exactly like the one baked into the graph.
+pub fn resolve(id: &str, raw: f64) -> f64 {
+    match spec(id) {
+        Some(spec) => owb_params::resolve(spec, raw),
+        None => raw,
+    }
+}
+
+/// The label of a stepped selector's `index`-th value, or `None` when the id is not a
+/// stepped registry entry or the index is out of range. The index is rounded and
+/// clamped into the list, matching `owb_project::rack`'s `discrete_index`.
+pub fn discrete_label(id: &str, value: f64) -> Option<&'static str> {
+    let spec = spec(id)?;
+    let values = spec.discrete?;
+    if values.is_empty() {
+        return None;
+    }
+    let v = if value.is_finite() {
+        value
+    } else {
+        spec.default
+    };
+    let idx = v.round().clamp(0.0, (values.len() - 1) as f64) as usize;
+    values.get(idx).copied()
+}
+
 /// Every registry id at its spec default (the store's initial state).
 pub fn default_values() -> HashMap<String, f64> {
     table()
@@ -107,6 +136,63 @@ pub fn xform_slot(id: &str) -> Option<usize> {
         .iter()
         .find(|(name, _)| *name == id)
         .map(|(_, slot)| *slot)
+}
+
+/// Replay edit class for a registry id.
+///
+/// - `Look` (L): screen/look-class ids (`look.*`, `render.*` except `render.raster`,
+///   `profile.*`, `scan.blanking`). The engine refreshes `sim.look` in place; never a
+///   fast-seek replay.
+/// - `Tube` (T): `render.raster` — rebuilds/replans the tube; exact path.
+/// - `Signal` (S): every `signal`-class id (the audio path). Only a moving signal edit
+///   (a knob drag or a CC message) may ask for `fast_seek`.
+/// - `Verb` (V): `show.*` actions; never an edited value, never fast-seek.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditClass {
+    Look,
+    Tube,
+    Signal,
+    Verb,
+}
+
+/// How the edit that produced a request is being interacted with.
+///
+/// `Dragging` and `Cc` are the moving cases that may carry `fast_seek = true` for a
+/// signal-class id. `Idle` (the 300 ms idle replay), `Stop` (Space-stop) and `Export`
+/// (any PNG export) always require an exact `fast_seek = false` replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditInteraction {
+    Dragging,
+    Cc,
+    Idle,
+    Stop,
+    Export,
+}
+
+impl EditInteraction {
+    /// Whether this interaction is a live/moving edit (drag or CC).
+    pub fn is_moving(self) -> bool {
+        matches!(self, Self::Dragging | Self::Cc)
+    }
+}
+
+impl EditClass {
+    /// Classify a registry id. `None` means the id is not in the registry.
+    pub fn of(id: &str) -> Option<Self> {
+        let spec = spec(id)?;
+        match spec.class.name() {
+            "signal" => Some(Self::Signal),
+            "screen" if id == "render.raster" => Some(Self::Tube),
+            "screen" => Some(Self::Look),
+            "verb" => Some(Self::Verb),
+            _ => None,
+        }
+    }
+
+    /// Replay policy: only a moving signal edit may use `fast_seek`.
+    pub fn allows_fast_seek(self, interaction: EditInteraction) -> bool {
+        self == Self::Signal && interaction.is_moving()
+    }
 }
 
 /// The GUI's parameter store: one resolved value per registry id.
@@ -164,7 +250,7 @@ mod tests {
         let registry = table();
         let views = registry_views();
         assert_eq!(views.len(), registry.len());
-        assert_eq!(views.len(), 58);
+        assert_eq!(views.len(), 62);
         for (view, spec) in views.iter().zip(registry.iter()) {
             assert_eq!(view.id, spec.id);
             assert_eq!(view.label, spec.label);
@@ -180,6 +266,77 @@ mod tests {
         assert!(views
             .iter()
             .all(|v| matches!(v.class, "signal" | "screen" | "verb")));
+    }
+
+    /// Every registry id carries an edit class, and the class agrees with the
+    /// registry's own signal/screen/verb split (`render.raster` is the one Tube id).
+    #[test]
+    fn edit_classes_cover_every_registry_id() {
+        for spec in table().iter() {
+            let class = EditClass::of(spec.id)
+                .unwrap_or_else(|| panic!("unclassified registry id {:?}", spec.id));
+            match spec.class.name() {
+                "signal" => assert_eq!(class, EditClass::Signal, "{}", spec.id),
+                "screen" => assert!(
+                    matches!(class, EditClass::Look | EditClass::Tube),
+                    "{} classified as {:?}",
+                    spec.id,
+                    class
+                ),
+                "verb" => assert_eq!(class, EditClass::Verb, "{}", spec.id),
+                other => panic!("unknown registry class {other:?} for {}", spec.id),
+            }
+        }
+        assert_eq!(EditClass::of("render.raster"), Some(EditClass::Tube));
+        assert_eq!(EditClass::of("look.halo"), Some(EditClass::Look));
+        assert_eq!(EditClass::of("scan.blanking"), Some(EditClass::Look));
+        assert_eq!(EditClass::of("profile.kind"), Some(EditClass::Look));
+        assert_eq!(EditClass::of("fit.margin"), Some(EditClass::Signal));
+        assert_eq!(EditClass::of("mix.law"), Some(EditClass::Signal));
+        assert_eq!(EditClass::of("show.scene"), Some(EditClass::Verb));
+        assert_eq!(EditClass::of("no.such_id"), None);
+    }
+
+    /// Policy matrix: only a moving signal edit allows `fast_seek`.
+    #[test]
+    fn edit_class_fast_seek_policy_matrix() {
+        for id in ["fit.margin", "scan.samples", "motion.loop", "mix.gain_a"] {
+            let class = EditClass::of(id).unwrap();
+            assert_eq!(class, EditClass::Signal);
+            assert!(class.allows_fast_seek(EditInteraction::Dragging), "{id}");
+            assert!(class.allows_fast_seek(EditInteraction::Cc), "{id}");
+            for exact in [
+                EditInteraction::Idle,
+                EditInteraction::Stop,
+                EditInteraction::Export,
+            ] {
+                assert!(!class.allows_fast_seek(exact), "{id} {exact:?}");
+            }
+        }
+        for id in ["look.exposure", "look.halo", "render.preview_fps", "profile.kind", "scan.blanking"] {
+            let class = EditClass::of(id).unwrap();
+            assert_eq!(class, EditClass::Look, "{id}");
+            for interaction in [
+                EditInteraction::Dragging,
+                EditInteraction::Cc,
+                EditInteraction::Idle,
+                EditInteraction::Stop,
+                EditInteraction::Export,
+            ] {
+                assert!(!class.allows_fast_seek(interaction), "{id} {interaction:?}");
+            }
+        }
+        let tube = EditClass::of("render.raster").unwrap();
+        assert_eq!(tube, EditClass::Tube);
+        for interaction in [
+            EditInteraction::Dragging,
+            EditInteraction::Cc,
+            EditInteraction::Idle,
+            EditInteraction::Stop,
+            EditInteraction::Export,
+        ] {
+            assert!(!tube.allows_fast_seek(interaction));
+        }
     }
 
     /// The store starts complete (every id at its default) and writes clamp through

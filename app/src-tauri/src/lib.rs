@@ -15,7 +15,7 @@
 //! composite and the full-resolution export all render through `CrtLook::render_with`
 //! with those tables.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::UdpSocket;
 use std::path::Path;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, State};
 
 use owb_audio::cpal_sink::{output_devices, CpalSink};
@@ -33,7 +34,7 @@ use owb_audio::device::AudioSink;
 use owb_control::midi::MidiMsg;
 #[cfg(test)]
 use owb_control::midi_live::ByteSource;
-use owb_control::midi_live::MidirSource;
+use owb_control::midi_live::{CcTap, MidirSource};
 use owb_control::osc;
 #[cfg(test)]
 use owb_control::osc::OscMessage;
@@ -42,14 +43,18 @@ use owb_core::geo::Geo;
 use owb_geom::transform::{apply, scale};
 use owb_graph::modules::{clamp_scan_samples, ImportModule, GUI_MAX_SAMPLES};
 use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Registry, Value};
+use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
-    check_imports, parse_project, prepare_project, resolve_import_paths, to_project_json,
-    ClockSource, Ease, MotionMode, OscLook, Project, ProjectEngine, Quantise, Session,
-    TransitionKind, Trigger, TriggerAction,
+    apply_cc_overrides, check_imports, parse_project, prepare_project, resolve_import_paths,
+    resolve_mix_paths, to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease,
+    MixLaw, MixSource, MotionMode, OscLook, OscMix, OscMotion, Project, ProjectEngine, Quantise,
+    Session, Transition, TransitionKind, Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
 pub mod params;
+pub mod preview;
+pub mod rack_play;
 pub mod render;
 pub mod settings;
 
@@ -175,8 +180,10 @@ pub struct Engine {
     /// recomposites the full-resolution energy buffer from the simulator state.
     last_preview_downsampled: bool,
     /// Animation mode/loop of the last render (mode changes rewind state;
-    /// per-frame sway/spin/pulse values do not).
-    last_anim: Option<(String, u64)>,
+    /// per-frame sway/spin/pulse values do not). The trailing `[u64; 5]` are the
+    /// motion request's `to_bits` fields (`preset, amp, period_beats, phase, bpm`):
+    /// changing a motion parameter rewinds, the per-frame beat does not.
+    last_anim: Option<(String, u64, [u64; 5])>,
     /// Single cache slot of per-pixel CRT tables (see [`Engine::tables_for`]).
     tables: Option<CachedTables>,
     /// `CrtTables` builds since the engine started (observability / tests).
@@ -207,6 +214,9 @@ pub struct Engine {
     /// The preview's music bed (`project_render` with `music`): loaded once per path at
     /// `LIVE_FS` and reused while the path is unchanged.
     music_bed: Option<(String, owb_audio::music::MusicBed)>,
+    /// MIDI CC runtime shared with the app's MIDI-IN input and the preview/play threads;
+    /// `None` in tests and whenever no MIDI input is configured.
+    cc: Option<CcRuntime>,
 }
 
 /// The music bed for a preview render: loaded at `LIVE_FS` (the rate the live runner
@@ -283,12 +293,47 @@ pub struct RenderRequest {
     pub halo: Option<f64>,
     /// Phosphor slow-tail fraction override (scope look).
     pub persistence: Option<f64>,
+    /// Music bed path (`music`): when set — or when `mix_shape`/`mix_music` is set — the
+    /// frame is the post-mix signal, summed before the tube through the same `mix_into`
+    /// the live runner and the Show preview use (`docs/rack-mixer.md` §4).
+    #[serde(default)]
+    pub music: Option<String>,
+    /// Per-channel gain on the shape pair (channel A) `[X, Y]`, default `[1, 1]`.
+    #[serde(default)]
+    pub mix_shape: Option<[f32; 2]>,
+    /// Per-channel gain on the music pair (channel B, `[left, right]`); default `[1, 1]`
+    /// with a bed and `[0, 0]` without one.
+    #[serde(default)]
+    pub mix_music: Option<[f32; 2]>,
+    /// Bed frame index (`mixFrame`); `None` reads the bed at the request's own frame
+    /// (the Rack's frame counter), so a playing loop advances the bed in step.
+    #[serde(default)]
+    pub mix_frame: Option<u64>,
     /// Built-in animation: `off`, `sway`, `spin`, `pulse`.
     #[serde(default = "default_animate")]
     pub animate: String,
     /// Frames per animation loop.
     #[serde(default = "default_loop")]
     pub loop_frames: u64,
+    /// Rack motion preset (`motion.preset` registry value, 0 = off). `Some` makes the
+    /// engine evaluate that preset's transform tracks at the frame's beat and write the
+    /// transform node parameters per frame — the graph stays static, so playing an
+    /// animation never recompiles the plan or rewinds/replays the simulator history.
+    /// `None` keeps the graph-baked path (no engine-side motion).
+    #[serde(default)]
+    pub motion_preset: Option<f64>,
+    /// Motion amplitude (`motion.amp`); resolved through the registry spec.
+    #[serde(default)]
+    pub motion_amp: Option<f64>,
+    /// Motion period in beats (`motion.period_beats`).
+    #[serde(default)]
+    pub motion_period_beats: Option<f64>,
+    /// Motion phase (`motion.phase`).
+    #[serde(default)]
+    pub motion_phase: Option<f64>,
+    /// Tempo the motion beat grid runs at (`bpm`, default 120, the Rack's clock).
+    #[serde(default)]
+    pub bpm: Option<f64>,
     /// Rebuild simulator state and start at frame 0.
     #[serde(default)]
     pub reset: bool,
@@ -329,6 +374,24 @@ pub struct RenderRequest {
     /// from it would overwrite the user's parameters with an animated frame.
     #[serde(default)]
     pub seed_params: bool,
+    /// Live MIDI CC opt-in (Rack preview requests): the engine applies the app's CC
+    /// bindings to the registry values at the top of the render tick, rebuilding the
+    /// Rack graph from `cc_values` with the overridden values so a bound knob reaches
+    /// the frame with no front-end round trip.
+    #[serde(default)]
+    pub cc_apply: bool,
+    /// Registry values the preview graph was built from — the base the CC bindings
+    /// override at the tick (`ccApply`).
+    #[serde(default)]
+    pub cc_values: Option<BTreeMap<String, f64>>,
+    /// Rack source the preview graph was built from (`ccSource`); the CC override
+    /// rebuilds the Rack graph from it.
+    #[serde(default)]
+    pub cc_source: Option<RackSource>,
+    /// Rack mixer block of the preview request (`ccMix`); the CC override rebuilds the
+    /// Rack graph with it.
+    #[serde(default)]
+    pub cc_mix: Option<RackMix>,
 }
 
 fn default_profile() -> String {
@@ -354,6 +417,22 @@ fn default_loop() -> u64 {
 }
 fn default_true() -> bool {
     true
+}
+
+impl RenderRequest {
+    /// Replay edit policy: set `fast_seek` from the edited registry id's [`params::EditClass`]
+    /// and the interaction that produced the request. Only a moving signal edit (knob
+    /// drag or MIDI CC) may use fast seek; look/tube edits and the idle/stop/export
+    /// exact replays always build `fast_seek = false`.
+    ///
+    /// The webview computes the same flag in `editClassOf` / `noteParamEdit`; this
+    /// method is the Rust-side statement of the policy and the unit-test seam.
+    pub fn with_edit_policy(mut self, id: &str, interaction: params::EditInteraction) -> Self {
+        self.fast_seek = params::EditClass::of(id)
+            .map(|class| class.allows_fast_seek(interaction))
+            .unwrap_or(false);
+        self
+    }
 }
 
 /// Debug payload for the canvas debug view: the scanner's frame samples in
@@ -509,18 +588,119 @@ pub struct CueInfo {
     pub index: usize,
     /// The oscillation this cue plays (`Project::cues[i].oscillation`).
     pub oscillation: String,
+    /// The scene this cue shows (`Project::cues[i].scene`).
+    pub scene: Option<String>,
+    /// The oscillation the cue resolves to: its own, or the one its scene supplies
+    /// (`Project::cue_oscillation`). Empty when the cue resolves to nothing.
+    pub resolved_oscillation: String,
     /// Beats before this cue (`Project::cue_start_beats`).
     pub start_beat: f64,
     pub length_beats: f64,
     pub end_beat: f64,
     /// `cut` | `blend` | `morph` — the transition on the incoming cue.
     pub transition_kind: String,
-    /// The transition's stored window in beats (`cut` spans zero).
+    /// The transition's span in beats (`cut` spans zero).
     pub transition_beats: f64,
+    /// The transition's stored `beats` field (kept by a `cut`).
+    pub transition_stored_beats: f64,
     /// `linear` | `in` | `out` | `in_out`.
     pub transition_ease: String,
     /// The cue's tube profile.
     pub profile: String,
+}
+
+/// One scene of the open document: parameter overrides, look and motion.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneInfo {
+    pub name: String,
+    pub oscillation: Option<String>,
+    pub params: BTreeMap<String, f64>,
+    pub look: Option<LookInfo>,
+    pub motion: Option<MotionInfo>,
+}
+
+/// The tube look of a scene or oscillation (the `OscLook` fields, camelCase).
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LookInfo {
+    pub exposure: f64,
+    pub bloom: f64,
+    pub halo: f64,
+    pub slow_frac: f64,
+    pub slow_tau_ms: f64,
+}
+
+impl LookInfo {
+    fn from_look(look: &OscLook) -> Self {
+        Self {
+            exposure: look.exposure,
+            bloom: look.bloom,
+            halo: look.halo,
+            slow_frac: look.slow_frac,
+            slow_tau_ms: look.slow_tau_ms,
+        }
+    }
+}
+
+/// A beat-driven motion override (the `OscMotion` fields, camelCase).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotionInfo {
+    pub mode: String,
+    pub period_beats: f64,
+    pub amp: f64,
+    pub phase: f64,
+}
+
+impl MotionInfo {
+    fn from_motion(motion: &OscMotion) -> Self {
+        Self {
+            mode: motion_name(motion.mode).to_string(),
+            period_beats: motion.period_beats,
+            amp: motion.amp,
+            phase: motion.phase,
+        }
+    }
+}
+
+fn mix_law_name(law: MixLaw) -> &'static str {
+    match law {
+        MixLaw::Linear => "linear",
+        MixLaw::EqualPower => "equal_power",
+        MixLaw::Smooth => "smooth",
+    }
+}
+
+/// The read-only mixer block of one embedded oscillation.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MixInfo {
+    /// `none` | `file` | `stream`.
+    pub source: String,
+    pub path: Option<String>,
+    pub device: Option<String>,
+    /// `linear` | `equal_power` | `smooth`.
+    pub law: String,
+    pub gain_a: f64,
+    pub gain_b: f64,
+    pub xfade: f64,
+    pub mute: bool,
+}
+
+impl MixInfo {
+    fn from_mix(mix: &OscMix) -> Self {
+        Self {
+            source: mix.source.name().to_string(),
+            path: mix.path.clone(),
+            device: mix.device.clone(),
+            law: mix_law_name(mix.law).to_string(),
+            gain_a: mix.gain_a,
+            gain_b: mix.gain_b,
+            xfade: mix.xfade,
+            mute: mix.mute,
+        }
+    }
 }
 
 /// One embedded oscillation, summarized for the cue inspector.
@@ -539,6 +719,8 @@ pub struct OscInfo {
     pub halo: f64,
     pub slow_frac: f64,
     pub slow_tau_ms: f64,
+    /// The oscillation's mixer block, when the document sets one.
+    pub mix: Option<MixInfo>,
     /// The graph document, pretty-printed for the inspector's read-only pane.
     pub graph_json: String,
     pub nodes: usize,
@@ -564,6 +746,8 @@ pub struct ProjectDoc {
     pub samples_per_frame: u32,
     pub cues: Vec<CueInfo>,
     pub oscillations: Vec<OscInfo>,
+    /// The document's named scenes (parameter / look / motion overrides).
+    pub scenes: Vec<SceneInfo>,
     /// The document's own trigger rows (`{"on":{"note":60},"action":"next"}`): the
     /// frontend edits exactly the JSON the file holds and `project_save` parses it
     /// back through `owb_project`'s validation, so no second trigger dialect exists.
@@ -571,6 +755,10 @@ pub struct ProjectDoc {
 }
 
 /// An edit of the open document (`project_save`). Absent fields are left alone.
+///
+/// `ops` are applied in order and validate through `owb_project`'s cue/scene edit API:
+/// any invalid op returns its validation error and the file is not written, so a Save of
+/// the cue field is one atomic write + re-open and the reply is what the file now holds.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProjectEdits {
@@ -580,6 +768,304 @@ pub struct ProjectEdits {
     pub cue_length_beats: Option<Vec<f64>>,
     /// Replacement trigger map, in the document's own JSON shape.
     pub triggers: Option<Vec<Trigger>>,
+    /// Ordered validated cue / scene edits (see [`ProjectEdit`]).
+    pub ops: Vec<ProjectEdit>,
+}
+
+/// One cue / scene edit, tagged `"op"` with camelCase variant names.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum ProjectEdit {
+    /// Insert a cue after index `after` (`null` appends).
+    CueAdd {
+        #[serde(default)]
+        after: Option<usize>,
+        #[serde(default)]
+        oscillation: String,
+        #[serde(default)]
+        scene: Option<String>,
+        #[serde(rename = "lengthBeats")]
+        length_beats: f64,
+        #[serde(default)]
+        transition: Option<TransitionEdit>,
+    },
+    CueRemove {
+        index: usize,
+    },
+    CueMove {
+        from: usize,
+        to: usize,
+    },
+    CueLength {
+        index: usize,
+        beats: f64,
+    },
+    CueTransition {
+        index: usize,
+        kind: String,
+        beats: f64,
+        ease: String,
+    },
+    CueOscillation {
+        index: usize,
+        oscillation: String,
+    },
+    CueScene {
+        index: usize,
+        #[serde(default)]
+        scene: Option<String>,
+    },
+    SceneEnsure {
+        name: String,
+        #[serde(default)]
+        oscillation: Option<String>,
+    },
+    SceneRemove {
+        name: String,
+    },
+    SceneParam {
+        name: String,
+        id: String,
+        value: f64,
+    },
+    /// Set or clear (`look: null`) the scene's tube look; a partial patch keeps the
+    /// other fields of the current look (the scene's oscillation look when it sets none).
+    SceneLook {
+        name: String,
+        #[serde(default)]
+        look: Option<LookEdit>,
+    },
+    /// Set or clear (`motion: null`) the scene's motion; a partial patch keeps the other
+    /// fields of the current motion (the scene's oscillation motion when it sets none).
+    SceneMotion {
+        name: String,
+        #[serde(default)]
+        motion: Option<MotionEdit>,
+    },
+}
+
+/// A transition on a new cue (`kind` defaults to `cut`, `ease` to `linear`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TransitionEdit {
+    pub kind: Option<String>,
+    pub beats: Option<f64>,
+    pub ease: Option<String>,
+}
+
+/// A look override patch: only the given fields change.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LookEdit {
+    pub exposure: Option<f64>,
+    pub bloom: Option<f64>,
+    pub halo: Option<f64>,
+    pub slow_frac: Option<f64>,
+    pub slow_tau_ms: Option<f64>,
+}
+
+/// A motion override patch: only the given fields change.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MotionEdit {
+    pub mode: Option<String>,
+    pub period_beats: Option<f64>,
+    pub amp: Option<f64>,
+    pub phase: Option<f64>,
+}
+
+fn parse_transition_kind(name: &str) -> Result<TransitionKind, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "cut" => Ok(TransitionKind::Cut),
+        "blend" => Ok(TransitionKind::Blend),
+        "morph" => Ok(TransitionKind::Morph),
+        other => Err(format!(
+            "unknown transition kind {other:?} (cut, blend, morph)"
+        )),
+    }
+}
+
+fn parse_ease(name: &str) -> Result<Ease, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "linear" => Ok(Ease::Linear),
+        "in" => Ok(Ease::In),
+        "out" => Ok(Ease::Out),
+        "in_out" => Ok(Ease::InOut),
+        other => Err(format!(
+            "unknown transition ease {other:?} (linear, in, out, in_out)"
+        )),
+    }
+}
+
+fn parse_motion_mode(name: &str) -> Result<MotionMode, String> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "off" => Ok(MotionMode::Off),
+        "sway" => Ok(MotionMode::Sway),
+        "spin" => Ok(MotionMode::Spin),
+        "pulse" => Ok(MotionMode::Pulse),
+        other => Err(format!(
+            "unknown motion mode {other:?} (off, sway, spin, pulse)"
+        )),
+    }
+}
+
+fn tube_default_look() -> OscLook {
+    OscLook {
+        exposure: 3.6,
+        bloom: 0.35,
+        halo: 0.06,
+        slow_frac: 0.04,
+        slow_tau_ms: 50.0,
+    }
+}
+
+fn default_motion() -> OscMotion {
+    OscMotion {
+        mode: MotionMode::Off,
+        period_beats: 2.0,
+        amp: 0.1,
+        phase: 0.0,
+    }
+}
+
+/// The look a partial [`ProjectEdit::SceneLook`] patches when the scene sets none: its
+/// oscillation's look, or the tube defaults for a scene with no oscillation.
+fn scene_look_base(project: &Project, name: &str) -> Result<OscLook, String> {
+    let scene = project
+        .scene(name)
+        .ok_or_else(|| format!("scene {name:?}: this project has no scene by that name"))?;
+    Ok(scene
+        .oscillation
+        .as_deref()
+        .and_then(|osc| project.oscillation(osc))
+        .map(|osc| osc.look)
+        .unwrap_or_else(tube_default_look))
+}
+
+/// The motion a partial [`ProjectEdit::SceneMotion`] patches when the scene sets none.
+fn scene_motion_base(project: &Project, name: &str) -> Result<OscMotion, String> {
+    let scene = project
+        .scene(name)
+        .ok_or_else(|| format!("scene {name:?}: this project has no scene by that name"))?;
+    Ok(scene
+        .oscillation
+        .as_deref()
+        .and_then(|osc| project.oscillation(osc))
+        .map(|osc| osc.motion)
+        .unwrap_or_else(default_motion))
+}
+
+/// Apply one validated edit to the candidate project; on error nothing has been written.
+fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), String> {
+    match edit {
+        ProjectEdit::CueAdd {
+            after,
+            oscillation,
+            scene,
+            length_beats,
+            transition,
+        } => {
+            let transition = match transition {
+                Some(edit) => Transition {
+                    kind: match edit.kind.as_deref() {
+                        Some(kind) => parse_transition_kind(kind)?,
+                        None => TransitionKind::Cut,
+                    },
+                    beats: edit.beats.unwrap_or(0.0),
+                    ease: match edit.ease.as_deref() {
+                        Some(ease) => parse_ease(ease)?,
+                        None => Ease::Linear,
+                    },
+                },
+                None => Transition::cut(),
+            };
+            let mut cue = Cue::new(oscillation.clone(), *length_beats, transition);
+            if let Some(name) = scene {
+                cue.scene = Some(name.clone());
+            }
+            project.add_cue(*after, cue)?;
+        }
+        ProjectEdit::CueRemove { index } => {
+            project.remove_cue(*index)?;
+        }
+        ProjectEdit::CueMove { from, to } => project.move_cue(*from, *to)?,
+        ProjectEdit::CueLength { index, beats } => project.set_cue_length(*index, *beats)?,
+        ProjectEdit::CueTransition {
+            index,
+            kind,
+            beats,
+            ease,
+        } => {
+            let kind = parse_transition_kind(kind)?;
+            let ease = parse_ease(ease)?;
+            project.set_cue_transition(*index, kind, *beats, ease)?;
+        }
+        ProjectEdit::CueOscillation { index, oscillation } => {
+            project.set_cue_oscillation(*index, oscillation)?;
+        }
+        ProjectEdit::CueScene { index, scene } => {
+            project.set_cue_scene(*index, scene.as_deref())?;
+        }
+        ProjectEdit::SceneEnsure { name, oscillation } => {
+            project.ensure_scene(name, oscillation.as_deref())?;
+        }
+        ProjectEdit::SceneRemove { name } => {
+            project.remove_scene(name)?;
+        }
+        ProjectEdit::SceneParam { name, id, value } => {
+            project.set_scene_param(name, id, *value)?;
+        }
+        ProjectEdit::SceneLook { name, look } => match look {
+            None => project.set_scene_look(name, None)?,
+            Some(edit) => {
+                let base = scene_look_base(project, name)?;
+                let mut next = project
+                    .scene(name)
+                    .and_then(|scene| scene.look)
+                    .unwrap_or(base);
+                if let Some(value) = edit.exposure {
+                    next.exposure = value;
+                }
+                if let Some(value) = edit.bloom {
+                    next.bloom = value;
+                }
+                if let Some(value) = edit.halo {
+                    next.halo = value;
+                }
+                if let Some(value) = edit.slow_frac {
+                    next.slow_frac = value;
+                }
+                if let Some(value) = edit.slow_tau_ms {
+                    next.slow_tau_ms = value;
+                }
+                project.set_scene_look(name, Some(next))?;
+            }
+        },
+        ProjectEdit::SceneMotion { name, motion } => match motion {
+            None => project.set_scene_motion(name, None)?,
+            Some(edit) => {
+                let base = scene_motion_base(project, name)?;
+                let mut next = project
+                    .scene(name)
+                    .and_then(|scene| scene.motion)
+                    .unwrap_or(base);
+                if let Some(mode) = edit.mode.as_deref() {
+                    next.mode = parse_motion_mode(mode)?;
+                }
+                if let Some(value) = edit.period_beats {
+                    next.period_beats = value;
+                }
+                if let Some(value) = edit.amp {
+                    next.amp = value;
+                }
+                if let Some(value) = edit.phase {
+                    next.phase = value;
+                }
+                project.set_scene_motion(name, Some(next))?;
+            }
+        },
+    }
+    Ok(())
 }
 
 /// One beat of the timeline, rendered (`project_render`).
@@ -673,6 +1159,11 @@ pub struct ProjectFrameMeta {
     pub transition_amount: f64,
     /// The cue being faded out during a transition window.
     pub outgoing_cue: Option<usize>,
+    /// The document mixer gains the frame carries (`[shape_x, shape_y, music_l, music_r]`
+    /// from the cue's oscillation `mix` block); `None` when the frame skipped the
+    /// document mixer (a request-carried show bed is applied instead and the header uses
+    /// its own pairs).
+    pub gains: Option<[f32; 4]>,
 }
 
 /// What a trigger does to the playhead (`project_trigger`, the #31 wiring point).
@@ -855,6 +1346,14 @@ impl ProjectSession {
 
     fn parse(path: &str, text: &str) -> Result<Self, String> {
         let project = parse_project(text)?;
+        Self::from_project(path.to_string(), project)
+    }
+
+    /// Build a session from an already-validated project: resolve its asset paths against
+    /// the document's directory, read every import once, bound the sample budget and
+    /// compile the project engine. This is the tail of [`ProjectSession::parse`] without
+    /// the file read/parse, so `project_save` can rebuild the open session in memory.
+    fn from_project(path: String, project: Project) -> Result<Self, String> {
         // Import paths are the document's, not the process CWD's (issue #90): opened from
         // the workbench, `assets/logo.svg` used to be read against whatever directory the
         // app was launched from, so the badge cue compiled to empty geometry and the scope
@@ -864,8 +1363,11 @@ impl ProjectSession {
         // parsed, because `project_save` writes this one back and must not pin absolute
         // paths into the document.
         let mut resolved = project.clone();
-        let base = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        let base = Path::new(&path).parent().unwrap_or_else(|| Path::new(""));
         resolve_import_paths(&mut resolved, base);
+        // The oscillation mixer beds follow the same asset rule: a relative `mix.path`
+        // (`assets/bed.wav` in the showcase) is the document's, not the CWD's.
+        resolve_mix_paths(&mut resolved, base);
         let import_error = check_imports(&resolved).err();
         // Issue #74: a cue's scan node may pin `n` (up to the spec's 65 536) and
         // `settings.resolution` is the budget the rest inherit; both are bounded by the
@@ -875,7 +1377,7 @@ impl ProjectSession {
         // (`ProjectEngine::new`), so a beat renders the same pixels here and in the CLI.
         let engine = ProjectEngine::new(&resolved)?;
         Ok(Self {
-            path: path.to_string(),
+            path,
             project,
             engine,
             import_error,
@@ -895,18 +1397,20 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
         .enumerate()
         .map(|(index, cue)| {
             let start_beat = project.cue_start_beats(index);
-            let profile = project
-                .oscillation(&cue.oscillation)
-                .map(|osc| osc.profile.clone())
-                .unwrap_or_default();
+            let resolved = project.cue_oscillation(cue);
+            let resolved_oscillation = resolved.map(|osc| osc.name.clone()).unwrap_or_default();
+            let profile = resolved.map(|osc| osc.profile.clone()).unwrap_or_default();
             CueInfo {
                 index,
                 oscillation: cue.oscillation.clone(),
+                scene: cue.scene.clone(),
+                resolved_oscillation,
                 start_beat,
                 length_beats: cue.length_beats,
                 end_beat: start_beat + cue.length_beats,
                 transition_kind: transition_kind_name(cue.transition.kind).to_string(),
                 transition_beats: cue.transition.span_beats(),
+                transition_stored_beats: cue.transition.beats,
                 transition_ease: ease_name(cue.transition.ease).to_string(),
                 profile,
             }
@@ -932,9 +1436,21 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
                 halo: osc.look.halo,
                 slow_frac: osc.look.slow_frac,
                 slow_tau_ms: osc.look.slow_tau_ms,
+                mix: osc.mix.as_ref().map(MixInfo::from_mix),
                 graph_json,
                 nodes: osc.graph.nodes.len(),
             }
+        })
+        .collect();
+    let scenes = project
+        .scenes
+        .iter()
+        .map(|scene| SceneInfo {
+            name: scene.name.clone(),
+            oscillation: scene.oscillation.clone(),
+            params: scene.params.clone(),
+            look: scene.look.as_ref().map(LookInfo::from_look),
+            motion: scene.motion.as_ref().map(MotionInfo::from_motion),
         })
         .collect();
     Ok(ProjectDoc {
@@ -955,6 +1471,7 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
         samples_per_frame: session.engine.samples_per_frame(),
         cues,
         oscillations,
+        scenes,
         triggers: project.triggers.clone(),
     })
 }
@@ -1603,14 +2120,15 @@ impl Engine {
     }
 
     /// Apply the built-in transform animation for this frame (`animate`: `off`, `sway`,
-    /// `spin`, `pulse`) to the graph's `transform` node. Always writes the base transform
-    /// back first, so switching animation off restores the graph.
+    /// `spin`, `pulse`) and the Rack's registry motion tracks (`motion_*`, evaluated at
+    /// the frame's beat) to the graph's `transform` node. Always writes the base
+    /// transform back first, so switching animation off restores the graph.
     ///
     /// The write goes through only when the compiled plan actually has a node named
     /// `xform`: a custom graph without one renders unchanged (the computed params are
-    /// still reported). The animation math works on the `transform` node's 2D parameter
-    /// set — `tx, ty, rot_deg, sx, sy` ([`params::XFORM_SLOTS`]) — padded to five slots
-    /// when the base is the identity fallback.
+    /// still reported). The animation math works on the `transform` node's 12-parameter
+    /// set, padded from the module defaults (`tx, ty, rot_deg, sx, sy, tz, rx, ry, sz,
+    /// sh_xy, sh_xz, sh_yz`).
     fn apply_animation(&mut self, req: &RenderRequest) -> Result<Vec<f64>, String> {
         let plan = self.plan.as_mut().ok_or("no compiled plan")?;
         let mut p = self.base_xform.clone();
@@ -1639,6 +2157,74 @@ impl Engine {
             }
             _ => {}
         }
+        // Rack motion tracks: evaluated per frame here instead of being baked into a
+        // per-frame graph. The graph stays identical across frames, so `ensure_plan`
+        // keeps the compiled plan and the simulator keeps its beam history (no reset +
+        // replay from frame 0 on every frame; that was ~1 fps with a motion preset on).
+        if let Some(raw_preset) = req.motion_preset {
+            let preset_label = params::discrete_label(
+                "motion.preset",
+                params::resolve("motion.preset", raw_preset),
+            )
+            .unwrap_or("off");
+            let preset = owb_project::rack::preset_for(preset_label);
+            let motion_value = |raw: Option<f64>, id: &str| -> f64 {
+                let v = match raw {
+                    Some(v) => v,
+                    None => params::spec(id).map_or(0.0, |s| s.default),
+                };
+                params::resolve(id, v)
+            };
+            let amp = motion_value(req.motion_amp, "motion.amp");
+            let period = motion_value(req.motion_period_beats, "motion.period_beats");
+            let motion_phase = motion_value(req.motion_phase, "motion.phase");
+            let bpm = match req.bpm {
+                Some(v) if v.is_finite() && v > 0.0 => v,
+                _ => 120.0,
+            };
+            // The beat grid mirrors `owb_project::rack::rack_graph`: n is the scan node's
+            // pinned sample count when it is >= 1, otherwise the request's frame budget.
+            let scan_n = plan
+                .params("scan")
+                .and_then(|v| v.first())
+                .copied()
+                .unwrap_or(0.0);
+            let n = if scan_n >= 1.0 {
+                scan_n.round().max(1.0) as u32
+            } else {
+                req.samples.clamp(1, MAX_SAMPLES)
+            };
+            let beats_per_frame = (f64::from(n) / req.stream_fs) * (bpm / 60.0);
+            let beat = req.frame as f64 * beats_per_frame;
+            let tracks = owb_project::motion::preset_tracks(preset, amp, period, motion_phase);
+            let writes = owb_project::motion::eval_tracks(&tracks, beat);
+
+            const XFORM_DEFAULTS: [f64; 12] =
+                [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+            let mut full = XFORM_DEFAULTS;
+            let copy = p.len().min(full.len());
+            full[..copy].copy_from_slice(&p[..copy]);
+            for (id, value, mode) in writes {
+                let Some(slot) = owb_project::motion::xform_index(&id) else {
+                    continue;
+                };
+                if slot >= full.len() {
+                    continue;
+                }
+                // `Add` is relative to the base transform value (the same base
+                // `rack_graph` adds to), not to the previous frame's animated value.
+                let base = self
+                    .base_xform
+                    .get(slot)
+                    .copied()
+                    .unwrap_or(XFORM_DEFAULTS[slot]);
+                full[slot] = match mode {
+                    owb_project::motion::TrackMode::Add => base + value,
+                    owb_project::motion::TrackMode::Set => value,
+                };
+            }
+            p = full.to_vec();
+        }
         // Only a graph with a `transform` node can take the write: `Plan::set_params` is
         // an error for an unknown id, so an unguarded call failed every render of a graph
         // that names its transform differently (or has none).
@@ -1651,6 +2237,96 @@ impl Engine {
             }
         }
         Ok(p)
+    }
+
+    /// The preview request with the app's MIDI CC bindings applied at the tick.
+    ///
+    /// A Rack preview snapshot carries the registry values and the source the graph
+    /// was built from (`ccValues`, `ccSource`, `ccMix`). At the top of every frame the
+    /// bindings' resolved CC values replace those values and the Rack graph is rebuilt
+    /// from them — the same graph the front end would get from `rack_graph`, without a
+    /// round trip — so a bound knob reaches the frame within the next tick. The motion
+    /// preset is forced off in the graph and the engine's per-frame motion fields carry
+    /// the (possibly CC-bound) motion values. While CC messages keep arriving the
+    /// request is fast-seeked; once they stop for 300 ms the exact replay runs on the
+    /// next frame. `None` when the request does not opt in, no CC has been seen, or the
+    /// graph cannot be rebuilt (the unmodified request is rendered then).
+    fn cc_override_request(&self, req: &RenderRequest) -> Option<RenderRequest> {
+        if !req.cc_apply {
+            return None;
+        }
+        let cc = self.cc.as_ref()?;
+        if cc.bindings().is_empty() {
+            return None;
+        }
+        let overrides = cc.overrides();
+        if overrides.is_empty() {
+            return None;
+        }
+        let mut values = req.cc_values.clone()?;
+        for (id, value) in &overrides {
+            values.insert(id.clone(), *value);
+        }
+        let source = req.cc_source.clone()?;
+        let mut graph_values = values.clone();
+        // The preview graph stays static: the engine's motion path evaluates the
+        // preset tracks per frame from `motion_*` fields (see `previewRackGraphRequest`).
+        graph_values.insert("motion.preset".to_string(), 0.0);
+        let rack_req = owb_project::rack::RackRequest {
+            source,
+            values: graph_values,
+            frame: 0,
+            samples: req.samples,
+            fs: req.stream_fs,
+            bpm: req.bpm.unwrap_or(120.0),
+            mix: req.cc_mix.clone(),
+        };
+        let graph = owb_project::rack::rack_graph(&rack_req).ok()?;
+        let json = graph.to_json().ok()?;
+        let mut out = req.clone();
+        out.graph = json;
+        out.cc_apply = false;
+        if out.motion_preset.is_some() {
+            if let Some(v) = values.get("motion.preset") {
+                out.motion_preset = Some(*v);
+            }
+        }
+        if out.motion_amp.is_some() {
+            if let Some(v) = values.get("motion.amp") {
+                out.motion_amp = Some(*v);
+            }
+        }
+        if out.motion_period_beats.is_some() {
+            if let Some(v) = values.get("motion.period_beats") {
+                out.motion_period_beats = Some(*v);
+            }
+        }
+        if out.motion_phase.is_some() {
+            if let Some(v) = values.get("motion.phase") {
+                out.motion_phase = Some(*v);
+            }
+        }
+        // The mixer's gains come from the same registry values the graph does: a CC bound
+        // to `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law` must move the frame the
+        // way it moves the play thread (`rack_play::RackRunner::target_gains`), not just
+        // the header echo. Same rule: `has_b` = a file bed is attached; `mute` zeroes all
+        // four gains.
+        if out.mix_shape.is_some() || out.mix_music.is_some() || out.music.is_some() {
+            let mute = req.cc_mix.as_ref().is_some_and(|m| m.mute);
+            let has_b = req
+                .cc_mix
+                .as_ref()
+                .is_some_and(|m| m.source == MixSource::File);
+            let gains = if mute {
+                owb_dsp::mix::MixGains::new([0.0, 0.0], [0.0, 0.0])
+            } else {
+                owb_project::rack::mix_gains(&values, has_b)
+            };
+            out.mix_shape = Some(gains.shape);
+            out.mix_music = Some(gains.music);
+        }
+        out.fast_seek = req.fast_seek || cc.is_moving(Duration::from_millis(300));
+        Some(out)
     }
 
     /// Render one frame — advance, evaluate, composite, and wrap the image the way
@@ -1666,6 +2342,8 @@ impl Engine {
     /// the debug sample payload (~12.8 KB/frame). `req.debug` is still honoured
     /// when `lean` is false.
     fn render_frame(&mut self, req: &RenderRequest, lean: bool) -> Result<FrameOut, String> {
+        let overridden = self.cc_override_request(req);
+        let req = overridden.as_ref().unwrap_or(req);
         let samples = req.samples.clamp(1, MAX_SAMPLES);
         let res = req.resolution.clamp(MIN_RES, MAX_RES);
         if !(req.stream_fs.is_finite() && req.stream_fs > 0.0) {
@@ -1693,15 +2371,26 @@ impl Engine {
 
         self.ensure_plan(&req.graph, req.seed_params)?;
         let xform_params = self.apply_animation(req)?;
-        let anim_key = (req.animate.clone(), req.loop_frames);
+        let opt_bits = |v: Option<f64>| v.map(f64::to_bits).unwrap_or(u64::MAX);
+        let anim_key = (
+            req.animate.clone(),
+            req.loop_frames,
+            [
+                opt_bits(req.motion_preset),
+                opt_bits(req.motion_amp),
+                opt_bits(req.motion_period_beats),
+                opt_bits(req.motion_phase),
+                opt_bits(req.bpm),
+            ],
+        );
         if self
             .last_anim
             .as_ref()
             .map(|k| k != &anim_key)
             .unwrap_or(false)
         {
-            // Animation mode/loop changed under the same graph: rewind state.
-            // Per-frame sway values are not a rewind trigger.
+            // Animation mode/loop or a motion parameter changed under the same graph:
+            // rewind state. Per-frame sway/motion values are not a rewind trigger.
             self.sim = None;
             self.sim_key = None;
             self.last_frame = None;
@@ -1811,7 +2500,33 @@ impl Engine {
                 return Err(err);
             }
         };
+        let mut frame = frame;
         self.seek_frames = seek_frames;
+
+        // The mixer (`music` / `mixShape` / `mixMusic` / `mixFrame`): channel A (the
+        // graph) is scaled by `mixShape`, and a bed (`music`) is summed through the same
+        // `mix_into` the Show preview and the live runner run. A request with none of the
+        // fields skips this block, so the default path is unchanged; `[0, 0]` pairs give
+        // the muted flat trace.
+        if req.music.is_some() || req.mix_shape.is_some() || req.mix_music.is_some() {
+            let music_gain = req
+                .mix_music
+                .unwrap_or(if req.music.is_some() { [1.0, 1.0] } else { [0.0, 0.0] });
+            let gains = owb_dsp::mix::MixGains::new(
+                req.mix_shape.unwrap_or([1.0, 1.0]),
+                music_gain,
+            )
+            .sanitised();
+            if let Some(path) = req.music.as_deref() {
+                let k = req.mix_frame.unwrap_or(req.frame);
+                let bed = music_bed_for(&mut self.music_bed, path)?;
+                owb_dsp::mix::mix_into(&mut frame.xy, bed.frame(k, frame.n), gains);
+            } else {
+                for (i, x) in frame.xy.iter_mut().enumerate() {
+                    *x *= gains.shape[i % 2];
+                }
+            }
+        }
 
         // ---- composite and encode ----
         let composed = {
@@ -2290,6 +3005,11 @@ impl Engine {
             let session = self.project.as_ref().ok_or("no project open")?;
             session.project.clone()
         };
+        // Cue/scene ops validate on every step (an invalid one changes nothing) and run
+        // before the flat fields so a removed/reordered cue is reflected in `cue_length_beats`.
+        for op in &edits.ops {
+            apply_project_edit(&mut project, op)?;
+        }
         if let Some(bpm) = edits.bpm {
             project.bpm = bpm;
         }
@@ -2313,7 +3033,18 @@ impl Engine {
         }
         let text = to_project_json(&project)?;
         write_atomic(path, text.as_bytes())?;
-        let reopened = ProjectSession::open(path)?;
+        // The open session's own file: rebuild the session from the project already in
+        // memory (no disk re-read, no JSON re-parse). A save-as to another path still
+        // re-opens the written file.
+        let same_path = self
+            .project
+            .as_ref()
+            .is_some_and(|session| session.path == path);
+        let reopened = if same_path {
+            ProjectSession::from_project(path.to_string(), project)?
+        } else {
+            ProjectSession::open(path)?
+        };
         let doc = project_doc(&reopened)?;
         self.project = Some(reopened);
         Ok(doc)
@@ -2324,10 +3055,19 @@ impl Engine {
         self.project.as_ref().map(|session| &session.project)
     }
 
-    /// Render the project frame at `req.beat` (`project_render`) and return the binary
-    /// preview payload: `[u32 LE meta_len][ProjectFrameMeta JSON][RGB8 pixels]` — the
-    /// `render_raw` layout, so the workbench blits it with the editor's parser and
-    /// `ImageData` cache.
+    /// Preview-only transport override for the open document's engine: bpm and loop
+    /// from the SEQ deck before SAVE (the file and the parsed document stay as read;
+    /// `project_save` writes the deck's values when the user saves).
+    pub fn project_transport(&mut self, bpm: f64, looping: bool) -> Result<(), String> {
+        let Some(session) = self.project.as_mut() else {
+            return Err("project: no document is open".to_string());
+        };
+        session.engine.set_transport(bpm, looping)
+    }
+
+    /// Render one beat of the open project to its RGB8 image and metadata — the body
+    /// [`Engine::project_frame_raw`] wraps, and the frame the preview thread pushes
+    /// through its RGBA8 transport (`preview.rs`).
     ///
     /// Composition is the editor's, not a second one:
     ///
@@ -2346,7 +3086,10 @@ impl Engine {
     /// so a paused/scrubbed beat is pixel-identical to the CLI's render of that beat.
     /// Playback sends `reset: false`, so the phosphor carries from beat to beat exactly
     /// as `owb project render --video` does while a cue's look is unchanged.
-    pub fn project_frame_raw(&mut self, req: &ProjectRenderRequest) -> Result<Vec<u8>, String> {
+    pub fn project_frame_image(
+        &mut self,
+        req: &ProjectRenderRequest,
+    ) -> Result<(Vec<u8>, ProjectFrameMeta), String> {
         let total_start = Instant::now();
         if !req.beat.is_finite() {
             return Err(format!("beat must be finite, got {}", req.beat));
@@ -2386,17 +3129,34 @@ impl Engine {
             .get(cue_index)
             .ok_or_else(|| format!("project has no cue {cue_index}"))?
             .clone();
+        let (scene_look, resolved_osc) = session.project.appearance_at(req.beat);
+        let cue_look: OscLook = match scene_look {
+            Some(look) => *look,
+            None => session
+                .project
+                .oscillation(resolved_osc)
+                .map(|osc| osc.look)
+                .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {resolved_osc:?}"))?,
+        };
+        let resolved_osc = resolved_osc.to_string();
         let osc_index = session
             .project
             .oscillations
             .iter()
-            .position(|osc| osc.name == cue.oscillation)
-            .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {:?}", cue.oscillation))?;
-        let cue_look: OscLook = session.project.oscillations[osc_index].look;
-        let cue_start = session.project.cue_start_beats(cue_index);
-        let total_beats = session.project.total_beats();
-        let bpm = session.project.bpm;
-        let looping = session.project.looping;
+            .position(|osc| osc.name == resolved_osc)
+            .ok_or_else(|| format!("cue {cue_index}: unknown oscillation {resolved_osc:?}"))?;
+        // Transport values come from the engine's project: `project_transport` overrides
+        // the engine's bpm / looping for the preview before SAVE (the parsed document and
+        // the file are untouched until `project_save` carries the deck's values).
+        let (cue_start, total_beats, bpm, looping) = {
+            let transport = session.engine.project();
+            (
+                transport.cue_start_beats(cue_index),
+                transport.total_beats(),
+                transport.bpm,
+                transport.looping,
+            )
+        };
         let profile_name = match &req.profile {
             Some(name) => name.clone(),
             // `owb project render` plays one profile for the whole set: the first cue's.
@@ -2404,7 +3164,7 @@ impl Engine {
                 .project
                 .cues
                 .first()
-                .and_then(|first| session.project.oscillation(&first.oscillation))
+                .and_then(|first| session.project.cue_oscillation(first))
                 .map(|osc| osc.profile.clone())
                 .ok_or_else(|| {
                     format!(
@@ -2535,7 +3295,7 @@ impl Engine {
             bpm,
             looping,
             cue_index,
-            cue_oscillation: cue.oscillation,
+            cue_oscillation: resolved_osc,
             cue_start_beat: cue_start,
             cue_length_beats: cue.length_beats,
             beat_in_cue: pos.beat_in_cue,
@@ -2545,7 +3305,23 @@ impl Engine {
             transition_progress: pos.transition_progress,
             transition_amount: pos.amount(cue.transition.ease),
             outgoing_cue: pos.outgoing,
+            // The document mixer gains the cue's oscillation applied (the request-carried
+            // show bed path is reported from its own pairs instead).
+            gains: if req.music.is_some() {
+                None
+            } else {
+                Some(session.engine.last_mix_gains())
+            },
         };
+        Ok((image, meta))
+    }
+
+    /// Render the project frame at `req.beat` (`project_render`) and return the binary
+    /// preview payload: `[u32 LE meta_len][ProjectFrameMeta JSON][RGB8 pixels]` — the
+    /// `render_raw` layout, so the workbench blits it with the editor's parser and
+    /// `ImageData` cache.
+    pub fn project_frame_raw(&mut self, req: &ProjectRenderRequest) -> Result<Vec<u8>, String> {
+        let (image, meta) = self.project_frame_image(req)?;
         let meta_json = serde_json::to_vec(&meta).map_err(|e| format!("project meta JSON: {e}"))?;
         let meta_len = u32::try_from(meta_json.len())
             .map_err(|_| "project meta JSON exceeds the 4-byte length header".to_string())?;
@@ -2970,9 +3746,28 @@ impl LiveRunner {
     /// [`LiveRunner::prepare`] plus the MIDI input a `clock: "midi"` run follows.
     /// A dead port is an error naming the port and listing what the host could hear
     /// instead, the CLI's rule.
+    #[cfg(test)]
     fn open(path: &str, options: &LiveOptions) -> Result<Self, String> {
+        Self::open_with_cc(path, options, None)
+    }
+
+    /// [`LiveRunner::open`] with the app's MIDI CC runtime: when the MIDI-IN reader
+    /// already owns the port the run wants to follow, the clock/transport messages are
+    /// taken from it instead of opening the device a second time.
+    fn open_with_cc(
+        path: &str,
+        options: &LiveOptions,
+        cc: Option<&CcRuntime>,
+    ) -> Result<Self, String> {
         let mut runner = Self::prepare(path, options)?;
         if runner.clock == ClockKind::Midi {
+            if let Some(cc) = cc {
+                if let Some(pump) = cc.shared_clock_pump(options.midi_port.as_deref()) {
+                    let name = cc.input_port().unwrap_or_default();
+                    runner.midi = Some((Box::new(pump) as Box<dyn MidiPump>, name));
+                    return Ok(runner);
+                }
+            }
             match MidirSource::open(options.midi_port.as_deref()) {
                 Ok((source, name)) => {
                     runner.midi = Some((Box::new(source) as Box<dyn MidiPump>, name));
@@ -3242,8 +4037,9 @@ fn live_thread(
     options: LiveOptions,
     shared: Arc<LiveShared>,
     ready: mpsc::Sender<Result<LiveStatus, String>>,
+    cc: Option<CcRuntime>,
 ) {
-    let mut runner = match LiveRunner::open(&path, &options) {
+    let mut runner = match LiveRunner::open_with_cc(&path, &options, cc.as_ref()) {
         Ok(runner) => runner,
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -3408,6 +4204,9 @@ fn live_thread(
 #[derive(Clone, Default)]
 pub struct LiveHandle {
     slot: Arc<Mutex<LiveSlot>>,
+    /// The app's MIDI CC runtime: a `clock: "midi"` run follows the port its reader
+    /// already opened instead of opening the device twice.
+    cc: Option<CcRuntime>,
 }
 
 #[derive(Default)]
@@ -3417,8 +4216,16 @@ struct LiveSlot {
 }
 
 impl LiveHandle {
+    #[cfg(test)]
     fn new() -> Self {
         Self::default()
+    }
+
+    fn with_cc(cc: Option<CcRuntime>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(LiveSlot::default())),
+            cc,
+        }
     }
 
     /// Start a run and return its first snapshot. Blocks until the thread has opened
@@ -3433,9 +4240,10 @@ impl LiveHandle {
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
+        let thread_cc = self.cc.clone();
         let thread = std::thread::Builder::new()
             .name("owb-live".into())
-            .spawn(move || live_thread(path, options, thread_shared, ready_tx))
+            .spawn(move || live_thread(path, options, thread_shared, ready_tx, thread_cc))
             .map_err(|err| format!("live: cannot spawn the transport thread: {err}"))?;
         {
             let mut slot = self
@@ -3520,6 +4328,12 @@ enum Job {
         expect_frame: Option<u64>,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    /// Preview transport (`preview.rs`): one frame for the preview thread, through
+    /// the same engine state as the Rack / project commands.
+    Preview(
+        crate::preview::PreviewJob,
+        mpsc::Sender<Result<crate::preview::PreviewFrame, String>>,
+    ),
     /// Project screen (issue #30): open / save a `.owb`, render a beat, fire a trigger.
     ProjectOpen(String, mpsc::Sender<Result<ProjectDoc, String>>),
     ProjectSave {
@@ -3528,6 +4342,13 @@ enum Job {
         reply: mpsc::Sender<Result<ProjectDoc, String>>,
     },
     ProjectRender(ProjectRenderRequest, mpsc::Sender<Result<Vec<u8>, String>>),
+    /// Preview-only transport override: bpm / loop of the open document's engine (no
+    /// file write).
+    ProjectTransport {
+        bpm: f64,
+        looping: bool,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     ProjectTrigger {
         beat: f64,
         trigger: Trigger,
@@ -3602,12 +4423,18 @@ struct EngineHandle {
 }
 
 impl EngineHandle {
+    #[cfg(test)]
     fn start() -> Self {
+        Self::start_with_cc(None)
+    }
+
+    fn start_with_cc(cc: Option<CcRuntime>) -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("owb-render".into())
             .spawn(move || {
                 let mut engine = Engine::new();
+                engine.cc = cc;
                 // The loop outlives every job (issue #73): `guarded` turns a panic into an error
                 // reply, so `recv()` keeps answering until the last sender is dropped.
                 while let Ok(job) = rx.recv() {
@@ -3627,6 +4454,9 @@ impl EngineHandle {
                         } => guarded(&mut engine, "save_png", reply, |e| {
                             e.save_last_png_for(&path, expect_frame)
                         }),
+                        Job::Preview(job, reply) => {
+                            guarded(&mut engine, "preview", reply, |e| e.preview_frame(job))
+                        }
                         Job::ProjectOpen(path, reply) => {
                             guarded(&mut engine, "project_open", reply, |e| {
                                 e.project_open(&path)
@@ -3640,6 +4470,11 @@ impl EngineHandle {
                         Job::ProjectRender(req, reply) => {
                             guarded(&mut engine, "project_render", reply, |e| {
                                 e.project_frame_raw(&req)
+                            })
+                        }
+                        Job::ProjectTransport { bpm, looping, reply } => {
+                            guarded(&mut engine, "project_transport", reply, |e| {
+                                e.project_transport(bpm, looping)
                             })
                         }
                         Job::ProjectTrigger {
@@ -3792,15 +4627,22 @@ fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
     Ok(settings::load(&dir))
 }
 
-/// Normalize and save the app settings to `<app config dir>/settings.json` atomically.
+/// Normalize and save the app settings to `<app config dir>/settings.json` atomically,
+/// then apply the MIDI-IN choice to the CC runtime (open / close the input reader).
 /// `Err` when the config directory cannot be resolved or the write fails.
 #[tauri::command]
-fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
+fn save_settings(
+    app: tauri::AppHandle,
+    cc: State<'_, CcRuntime>,
+    settings: AppSettings,
+) -> Result<(), String> {
     let dir = app
         .path()
         .app_config_dir()
         .map_err(|e| format!("app config dir: {e}"))?;
-    crate::settings::save(&dir, &settings)
+    crate::settings::save(&dir, &settings)?;
+    cc.apply_midi_settings(settings.midi_in_enabled, settings.midi_in_port.as_deref());
+    Ok(())
 }
 
 #[tauri::command]
@@ -3876,6 +4718,23 @@ async fn project_save(
     on_worker(&handle, move |reply| Job::ProjectSave {
         path,
         edits,
+        reply,
+    })
+    .await?
+}
+
+/// Preview-only transport override: the SEQ deck's bpm / loop edits applied to the open
+/// document's engine without writing the file (the preview follows the deck before SAVE;
+/// `project_save` writes the same values when the user saves).
+#[tauri::command]
+async fn project_transport(
+    handle: State<'_, EngineHandle>,
+    bpm: f64,
+    looping: bool,
+) -> Result<(), String> {
+    on_worker(&handle, move |reply| Job::ProjectTransport {
+        bpm,
+        looping,
         reply,
     })
     .await?
@@ -3971,6 +4830,723 @@ fn live_devices() -> Result<Vec<LiveDevice>, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// MIDI CC control: MIDI-IN input → lock-free CC tap → document bindings
+
+/// One learn request's outcome (returned once by `midi_learn_status`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiLearnResult {
+    pub ok: bool,
+    pub cc: Option<u8>,
+    pub param_id: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The MIDI-IN / CC-learn status polled by the Settings sheet and the learn gesture.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiLearnStatus {
+    /// The registry id a learn is armed for (`None` when not learning).
+    pub learning: Option<String>,
+    /// A completed learn outcome, returned once.
+    pub result: Option<MidiLearnResult>,
+    /// The port the MIDI-IN reader thread opened, when one is running.
+    pub input_port: Option<String>,
+    /// The last error opening or running the MIDI-IN input, when one failed.
+    pub input_error: Option<String>,
+}
+
+/// Change-detection state behind [`CcRuntime::is_moving`].
+struct CcActivity {
+    seq: u64,
+    last_change: Option<Instant>,
+}
+
+struct CcLearnSlot {
+    target: Option<String>,
+    result: Option<MidiLearnResult>,
+}
+
+/// A running MIDI-IN reader thread: the port it opened, its stop flag and its handle.
+struct CcInputThread {
+    port: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct CcRuntimeInner {
+    tap: CcTap,
+    bindings: Mutex<Arc<Vec<CcBinding>>>,
+    learn: Mutex<CcLearnSlot>,
+    activity: Mutex<CcActivity>,
+    /// Last resolved value echoed per bound id: the frame header only carries ids whose
+    /// CC value changed since the previous echo.
+    last_echo: Mutex<BTreeMap<String, f64>>,
+    /// The current Rack preview snapshot, kept so the CC watcher can ask for one more
+    /// frame while the preview is paused.
+    preview: Mutex<Option<preview::PreviewRequest>>,
+    input: Mutex<Option<CcInputThread>>,
+    input_error: Mutex<Option<String>>,
+    /// Clock / transport messages the reader thread is receiving, handed to a live
+    /// transport that follows the same port (so the MIDI device is opened once).
+    clock: Mutex<Option<Arc<Mutex<Vec<MidiMsg>>>>>,
+}
+
+/// The pump a `clock: "midi"` live run reads when the app's MIDI-IN reader already
+/// owns the port: the clock/transport messages the reader thread forwards.
+struct SharedClockPump {
+    queue: Arc<Mutex<Vec<MidiMsg>>>,
+}
+
+impl MidiPump for SharedClockPump {
+    fn drain_messages(&mut self) -> Vec<MidiMsg> {
+        let mut queue = match self.queue.lock() {
+            Ok(queue) => queue,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *queue)
+    }
+}
+
+/// The app's one MIDI CC runtime: a lock-free [`CcTap`] fed by the MIDI-IN reader
+/// thread, the open document's [`CcBinding`] list, the learn state, the last-echo
+/// values and the current preview snapshot. Cloned handles share one runtime.
+#[derive(Clone)]
+pub struct CcRuntime {
+    inner: Arc<CcRuntimeInner>,
+}
+
+impl Default for CcRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CcRuntime {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CcRuntimeInner {
+                tap: CcTap::new(),
+                bindings: Mutex::new(Arc::new(Vec::new())),
+                learn: Mutex::new(CcLearnSlot {
+                    target: None,
+                    result: None,
+                }),
+                activity: Mutex::new(CcActivity {
+                    seq: 0,
+                    last_change: None,
+                }),
+                last_echo: Mutex::new(BTreeMap::new()),
+                preview: Mutex::new(None),
+                input: Mutex::new(None),
+                input_error: Mutex::new(None),
+                clock: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// The lock-free latest-CC table (the render/play ticks and the tests read it).
+    pub fn tap(&self) -> &CcTap {
+        &self.inner.tap
+    }
+
+    /// The current document's bindings (a cheap clone of the shared list).
+    pub fn bindings(&self) -> Arc<Vec<CcBinding>> {
+        match self.inner.bindings.lock() {
+            Ok(slot) => Arc::clone(&slot),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Replace the binding list with a validated one (the open document's list).
+    pub fn set_bindings(&self, bindings: Vec<CcBinding>) -> Result<Vec<CcBinding>, String> {
+        validate_cc_bindings(bindings.as_slice(), "midi")?;
+        match self.inner.bindings.lock() {
+            Ok(mut slot) => *slot = Arc::new(bindings.clone()),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(bindings.clone()),
+        }
+        self.forget_echo();
+        Ok(bindings)
+    }
+
+    fn forget_echo(&self) {
+        if let Ok(mut last) = self.inner.last_echo.lock() {
+            last.clear();
+        }
+    }
+
+    /// Resolved CC overrides for the bound ids whose controller has been seen:
+    /// `id → value` (`owb_project::apply_cc_overrides` over an empty map — the tap is
+    /// the only input, the caller merges these onto its own registry values).
+    pub fn overrides(&self) -> BTreeMap<String, f64> {
+        let bindings = self.bindings();
+        let mut values = BTreeMap::new();
+        if !bindings.is_empty() {
+            apply_cc_overrides(&mut values, bindings.as_slice(), &self.inner.tap);
+        }
+        values
+    }
+
+    fn note_activity(&self, seq: u64, now: Instant) {
+        let mut act = match self.inner.activity.lock() {
+            Ok(act) => act,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if act.seq != seq {
+            act.seq = seq;
+            act.last_change = Some(now);
+        }
+    }
+
+    /// `true` while control changes were seen within `window` — the T8 "moving" state
+    /// of a CC stream (fast seek while it moves, exact replay once it stops).
+    pub fn is_moving(&self, window: Duration) -> bool {
+        let seq = self.inner.tap.sequence();
+        let now = Instant::now();
+        self.note_activity(seq, now);
+        match self.inner.activity.lock() {
+            Ok(act) => act
+                .last_change
+                .map(|at| now.saturating_duration_since(at) < window)
+                .unwrap_or(false),
+            Err(poisoned) => {
+                let act = poisoned.into_inner();
+                act.last_change
+                    .map(|at| now.saturating_duration_since(at) < window)
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    /// The echo entries for the next preview frame header: one per bound id whose
+    /// resolved CC value changed since the previous echo. Empty when no CC moved, so
+    /// the steady-state header stays the same size.
+    pub fn take_echo(&self) -> Vec<preview::CcEcho> {
+        let overrides = self.overrides();
+        if overrides.is_empty() {
+            return Vec::new();
+        }
+        let bound: HashSet<String> = self
+            .bindings()
+            .iter()
+            .map(|binding| binding.param_id.clone())
+            .collect();
+        let mut out = Vec::new();
+        let mut last = match self.inner.last_echo.lock() {
+            Ok(last) => last,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (id, value) in overrides {
+            if !bound.contains(&id) {
+                continue;
+            }
+            let changed = last.get(&id).map(|prev| *prev != value).unwrap_or(true);
+            if changed {
+                last.insert(id.clone(), value);
+                out.push(preview::CcEcho { id, value });
+            }
+        }
+        last.retain(|id, _| bound.contains(id));
+        out
+    }
+
+    /// Arm (`Some(id)`) or cancel (`None`) MIDI learn. The target id is validated with
+    /// the document rules; the next control change on the input binds to it.
+    pub fn learn(&self, id: Option<String>) -> Result<MidiLearnStatus, String> {
+        match id {
+            Some(id) => {
+                CcBinding::new(0, id.clone()).validate("midi")?;
+                let mut slot = match self.inner.learn.lock() {
+                    Ok(slot) => slot,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                slot.target = Some(id);
+                slot.result = None;
+            }
+            None => {
+                let mut slot = match self.inner.learn.lock() {
+                    Ok(slot) => slot,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                slot.target = None;
+                slot.result = None;
+            }
+        }
+        Ok(self.learn_status())
+    }
+
+    /// The learn target, a completed outcome (returned once) and the input state.
+    pub fn learn_status(&self) -> MidiLearnStatus {
+        let (learning, result) = match self.inner.learn.lock() {
+            Ok(mut slot) => (slot.target.clone(), slot.result.take()),
+            Err(poisoned) => {
+                let mut slot = poisoned.into_inner();
+                (slot.target.clone(), slot.result.take())
+            }
+        };
+        MidiLearnStatus {
+            learning,
+            result,
+            input_port: self.input_port(),
+            input_error: match self.inner.input_error.lock() {
+                Ok(err) => err.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            },
+        }
+    }
+
+    fn input_port(&self) -> Option<String> {
+        match self.inner.input.lock() {
+            Ok(input) => input.as_ref().map(|thread| thread.port.clone()),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_ref()
+                .map(|thread| thread.port.clone()),
+        }
+    }
+
+    /// Process a new control change: refresh the moving timestamp and complete an
+    /// armed learn. Called by the MIDI-IN reader thread (and by the tests).
+    fn on_cc(&self) {
+        let seq = self.inner.tap.sequence();
+        self.note_activity(seq, Instant::now());
+        self.try_complete_learn(seq);
+    }
+
+    fn try_complete_learn(&self, seq: u64) {
+        let target = match self.inner.learn.lock() {
+            Ok(slot) => slot.target.clone(),
+            Err(poisoned) => poisoned.into_inner().target.clone(),
+        };
+        let Some(id) = target else {
+            return;
+        };
+        let Some(cc) = latest_cc_at(&self.inner.tap, seq) else {
+            return;
+        };
+        // Learning a parameter that is already bound re-binds it to the new CC; moving a
+        // CC that was bound to another parameter moves it here (one CC drives one id).
+        let current = self.bindings();
+        let mut next: Vec<CcBinding> = current
+            .iter()
+            .filter(|binding| binding.param_id != id && binding.cc != cc)
+            .cloned()
+            .collect();
+        next.push(CcBinding::new(cc, id.clone()));
+        let outcome = match validate_cc_bindings(&next, "midi") {
+            Ok(()) => {
+                match self.inner.bindings.lock() {
+                    Ok(mut slot) => *slot = Arc::new(next),
+                    Err(poisoned) => *poisoned.into_inner() = Arc::new(next),
+                }
+                self.forget_echo();
+                MidiLearnResult {
+                    ok: true,
+                    cc: Some(cc),
+                    param_id: Some(id),
+                    error: None,
+                }
+            }
+            Err(err) => MidiLearnResult {
+                ok: false,
+                cc: Some(cc),
+                param_id: Some(id),
+                error: Some(err),
+            },
+        };
+        let mut slot = match self.inner.learn.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.target = None;
+        slot.result = Some(outcome);
+    }
+
+    /// Open (or close) the MIDI-IN reader thread from the persisted settings. A port
+    /// that cannot be opened is kept in `input_error`, never a panic or a failed save.
+    pub fn apply_midi_settings(&self, enabled: bool, port: Option<&str>) {
+        let want = if enabled {
+            port.map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let mut slot = match self.inner.input.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !enabled {
+            stop_cc_input(&self.inner, &mut slot);
+            return;
+        }
+        let keep = match slot.as_ref() {
+            Some(running) => match &want {
+                Some(name) => running.port == *name,
+                None => true,
+            },
+            None => false,
+        };
+        if keep {
+            return;
+        }
+        stop_cc_input(&self.inner, &mut slot);
+        match spawn_cc_reader(Arc::clone(&self.inner), want) {
+            Ok(input) => {
+                if let Ok(mut err) = self.inner.input_error.lock() {
+                    *err = None;
+                }
+                *slot = Some(input);
+            }
+            Err(err) => {
+                let mut slot_err = match self.inner.input_error.lock() {
+                    Ok(slot_err) => slot_err,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *slot_err = Some(err);
+            }
+        }
+    }
+
+    fn remember_preview(&self, req: &preview::PreviewRequest) {
+        let mut slot = match self.inner.preview.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = if req.surface == preview::PreviewSurface::Rack {
+            Some(req.clone())
+        } else {
+            None
+        };
+    }
+
+    fn preview_snapshot(&self) -> Option<preview::PreviewRequest> {
+        match self.inner.preview.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The pump a `clock: "midi"` live run can follow on the port the MIDI-IN reader
+    /// already owns (`want`: the run's `midi_port`; `None` = the first input port).
+    /// `None` when no input is open or it is a different port — the run opens its own.
+    fn shared_clock_pump(&self, want: Option<&str>) -> Option<SharedClockPump> {
+        let port = self.input_port()?;
+        let same_port = match want {
+            Some(name) => name == port.as_str(),
+            None => MidirSource::ports()
+                .map(|ports| ports.first().map(String::as_str) == Some(port.as_str()))
+                .unwrap_or(false),
+        };
+        if !same_port {
+            return None;
+        }
+        let slot = match self.inner.clock.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.as_ref().map(|queue| SharedClockPump {
+            queue: Arc::clone(queue),
+        })
+    }
+}
+
+/// Stop and join a MIDI-IN reader thread (the loop sleeps 2 ms, so the join is quick).
+fn stop_cc_input(inner: &CcRuntimeInner, slot: &mut Option<CcInputThread>) {
+    if let Some(mut input) = slot.take() {
+        input.stop.store(true, Ordering::Release);
+        if let Some(thread) = input.thread.take() {
+            let _ = thread.join();
+        }
+    }
+    let mut clock = match inner.clock.lock() {
+        Ok(clock) => clock,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *clock = None;
+}
+
+/// Spawn the MIDI-IN reader: open the port (or the first available), then drain it
+/// into the shared tap every 2 ms. Clock and transport messages are forwarded to the
+/// clock queue a `clock: "midi"` live run follows on the same port. Opening happens on
+/// the caller's thread so a dead port or a missing MIDI subsystem is the caller's `Err`.
+fn spawn_cc_reader(
+    inner: Arc<CcRuntimeInner>,
+    port: Option<String>,
+) -> Result<CcInputThread, String> {
+    let (mut source, name) = MidirSource::open(port.as_deref())?;
+    let clock_queue: Arc<Mutex<Vec<MidiMsg>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut slot = match inner.clock.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(Arc::clone(&clock_queue));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_inner = Arc::clone(&inner);
+    let thread = std::thread::Builder::new()
+        .name("owb-midi-cc".into())
+        .spawn(move || {
+            let runtime = CcRuntime {
+                inner: Arc::clone(&thread_inner),
+            };
+            while !thread_stop.load(Ordering::Acquire) {
+                let msgs = source.drain_messages();
+                let busy = !msgs.is_empty();
+                if busy {
+                    let before = thread_inner.tap.sequence();
+                    thread_inner.tap.absorb_messages(&msgs);
+                    let clockish: Vec<MidiMsg> = msgs
+                        .iter()
+                        .copied()
+                        .filter(|msg| {
+                            matches!(
+                                msg,
+                                MidiMsg::Clock | MidiMsg::Start | MidiMsg::Continue | MidiMsg::Stop
+                            )
+                        })
+                        .collect();
+                    if !clockish.is_empty() {
+                        let mut queue = match clock_queue.lock() {
+                            Ok(queue) => queue,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        queue.extend(clockish);
+                        // A live run that stops draining must not grow the queue forever.
+                        let excess = queue.len().saturating_sub(512);
+                        if excess > 0 {
+                            queue.drain(0..excess);
+                        }
+                    }
+                    if thread_inner.tap.sequence() != before {
+                        runtime.on_cc();
+                    }
+                }
+                // Idle backoff: 2 ms while messages are arriving (twitchy CC streams),
+                // 10 ms once the port is quiet — the thread no longer wakes 500×/s
+                // forever on a laptop.
+                std::thread::sleep(Duration::from_millis(if busy { 2 } else { 10 }));
+            }
+        })
+        .map_err(|err| format!("cannot spawn the MIDI reader thread: {err}"))?;
+    Ok(CcInputThread {
+        port: name,
+        stop,
+        thread: Some(thread),
+    })
+}
+
+/// The controller number whose write produced sequence `seq` (the newest CC in the
+/// tap), or `None` when the sequence did not come from a control change.
+fn latest_cc_at(tap: &CcTap, seq: u64) -> Option<u8> {
+    if seq == 0 {
+        return None;
+    }
+    for cc in 0..128u8 {
+        for channel in 0..16u8 {
+            if tap.last_sequence(channel, cc) == seq {
+                return Some(cc);
+            }
+        }
+    }
+    None
+}
+
+/// Rewrite one raw preview payload's header: the `cc` echo entries for changed bound
+/// ids and — while a binding drives a mixer id — the `gains` echo of the overridden
+/// values. Non-Rack frames and payloads with nothing to add are returned untouched.
+fn patch_preview_header(bytes: Vec<u8>, cc: &CcRuntime) -> Vec<u8> {
+    if bytes.len() < 4 || cc.bindings().is_empty() {
+        return bytes;
+    }
+    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let Some(end) = 4usize.checked_add(len) else {
+        return bytes;
+    };
+    if bytes.len() < end {
+        return bytes;
+    }
+    // Cheap surface gate before the JSON parse: `encode_frame` writes the header with
+    // serde_json (compact, `"surface":"rack"`), so a project frame is skipped without
+    // deserialising its header on every tick.
+    if !bytes[4..end]
+        .windows(b"\"surface\":\"rack\"".len())
+        .any(|w| w == b"\"surface\":\"rack\"")
+    {
+        return bytes;
+    }
+    let mut header: serde_json::Value = match serde_json::from_slice(&bytes[4..end]) {
+        Ok(header) => header,
+        Err(_) => return bytes,
+    };
+    if header.get("surface").and_then(|s| s.as_str()) != Some("rack") {
+        return bytes;
+    }
+    let echo = cc.take_echo();
+    let overrides = cc.overrides();
+    if echo.is_empty() && overrides.is_empty() {
+        return bytes;
+    }
+    let mut changed = false;
+    if !echo.is_empty() {
+        if let Ok(value) = serde_json::to_value(&echo) {
+            header["cc"] = value;
+            changed = true;
+        }
+    }
+    if !overrides.is_empty() {
+        if let Some(snap) = cc.preview_snapshot() {
+            let mut values = snap.values.clone();
+            for (id, value) in &overrides {
+                values.insert(id.clone(), *value);
+            }
+            let gains = preview::mix_echo(&values, snap.has_b, snap.mute);
+            let same = header
+                .get("gains")
+                .and_then(|g| g.as_array())
+                .is_some_and(|arr| {
+                    arr.len() == 4
+                        && arr
+                            .iter()
+                            .zip(gains.iter())
+                            .all(|(have, want)| have.as_f64().is_some_and(|v| v == *want))
+                });
+            if !same {
+                if let Ok(value) = serde_json::to_value(gains) {
+                    header["gains"] = value;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return bytes;
+    }
+    let json = match serde_json::to_vec(&header) {
+        Ok(json) => json,
+        Err(_) => return bytes,
+    };
+    let Ok(json_len) = u32::try_from(json.len()) else {
+        return bytes;
+    };
+    let mut out = Vec::with_capacity(4 + json.len() + (bytes.len() - end));
+    out.extend_from_slice(&json_len.to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&bytes[end..]);
+    out
+}
+
+/// Wrap the preview channel so every Rack frame header carries the CC echo and the
+/// CC overridden mixer gains; everything else forwards unchanged.
+fn preview_channel_with_cc(
+    channel: Channel<InvokeResponseBody>,
+    cc: CcRuntime,
+) -> Channel<InvokeResponseBody> {
+    Channel::new(move |body| match body {
+        InvokeResponseBody::Raw(bytes) => {
+            let patched = patch_preview_header(bytes, &cc);
+            channel.send(InvokeResponseBody::Raw(patched))
+        }
+        other => channel.send(other),
+    })
+}
+
+/// Keep a paused preview following the CC stream: when a control change moved (or
+/// 300 ms after the stream stopped, for the exact replay) ask the preview thread for
+/// one more frame of the current Rack snapshot. Playing previews tick on their own.
+fn cc_watch_loop(cc: CcRuntime, preview: preview::PreviewHandle) {
+    let mut last_seq = 0u64;
+    let mut was_moving = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(16));
+        let seq = cc.tap().sequence();
+        let moving = cc.is_moving(Duration::from_millis(300));
+        let fire = seq != last_seq || (was_moving && !moving);
+        last_seq = seq;
+        was_moving = moving;
+        if !fire || cc.bindings().is_empty() {
+            continue;
+        }
+        let Some(snap) = cc.preview_snapshot() else {
+            continue;
+        };
+        if snap.playing {
+            continue;
+        }
+        preview.update(snap);
+    }
+}
+
+/// Start the preview thread (same wire contract as `preview::preview_start`): the
+/// channel is wrapped so Rack frame headers carry the CC echo, and the snapshot is
+/// kept for the CC watcher while the preview is paused. Registered under the wire name
+/// `preview_start` (`rename`) so the contract with the front end is unchanged while
+/// the Rust name cannot collide with `preview::preview_start`'s command macro.
+#[tauri::command(rename = "preview_start")]
+async fn cc_preview_start(
+    handle: State<'_, preview::PreviewHandle>,
+    cc: State<'_, CcRuntime>,
+    channel: Channel<InvokeResponseBody>,
+    req: preview::PreviewRequest,
+) -> Result<(), String> {
+    let handle = handle.inner().clone();
+    let runtime = cc.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.remember_preview(&req);
+        let wrapped = preview_channel_with_cc(channel, runtime.clone());
+        handle.start(wrapped, req)
+    })
+    .await
+    .map_err(|err| format!("preview start task failed: {err}"))?
+}
+
+/// Replace the preview snapshot (keeps the Rack snapshot for the CC watcher); wire
+/// name `preview_update`.
+#[tauri::command(rename = "preview_update")]
+fn cc_preview_update(
+    handle: State<'_, preview::PreviewHandle>,
+    cc: State<'_, CcRuntime>,
+    req: preview::PreviewRequest,
+) {
+    cc.remember_preview(&req);
+    handle.update(req);
+}
+
+/// The host's MIDI input ports for the Settings MIDI-IN picker (`[]` when none).
+#[tauri::command]
+fn midi_ports() -> Result<Vec<String>, String> {
+    MidirSource::ports()
+}
+
+/// Arm (`id: Some`) or cancel (`id: None`) MIDI learn; the next control change on the
+/// MIDI-IN input binds to `id` (validated with the document rules).
+#[tauri::command]
+fn midi_learn(cc: State<'_, CcRuntime>, id: Option<String>) -> Result<MidiLearnStatus, String> {
+    cc.learn(id)
+}
+
+/// Poll the MIDI-IN / learn state; a completed learn outcome is returned once.
+#[tauri::command]
+fn midi_learn_status(cc: State<'_, CcRuntime>) -> MidiLearnStatus {
+    cc.learn_status()
+}
+
+/// Read (`bindings: null`) or replace the runtime's CC bindings (the open document's
+/// list — `osc_open`, `osc_save`, learn and unbind all share it).
+#[tauri::command]
+fn midi_bindings(
+    cc: State<'_, CcRuntime>,
+    bindings: Option<Vec<CcBinding>>,
+) -> Result<Vec<CcBinding>, String> {
+    match bindings {
+        Some(list) => cc.set_bindings(list),
+        None => Ok(cc.bindings().as_ref().clone()),
+    }
+}
+
 #[tauri::command]
 fn profile_note(line: String) {
     if let Ok(path) = std::env::var("OWB_GUI_PROFILE_LOG") {
@@ -3986,6 +5562,37 @@ fn profile_note(line: String) {
 #[tauri::command]
 fn load_project(path: String) -> Result<String, String> {
     fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))
+}
+
+/// `osc_open` reply: the parsed oscillation plus the two pieces the Rack applies —
+/// its `mix` block (absent = off) and its graph.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OscOpen {
+    pub oscillation: owb_project::osc::Oscillation,
+    pub mix: Option<owb_project::osc::OscMix>,
+    pub graph: Graph,
+}
+
+/// Open a `.osc` oscillation document: parse (format tag + field validation) and
+/// return the oscillation, its mixer block and its graph for the Rack.
+#[tauri::command]
+fn osc_open(path: String) -> Result<OscOpen, String> {
+    let src = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+    let oscillation = owb_project::osc::parse_osc(&src)?;
+    Ok(OscOpen {
+        mix: oscillation.mix.clone(),
+        graph: oscillation.graph.clone(),
+        oscillation,
+    })
+}
+
+/// Write an oscillation to `path` as a `.osc` document (`to_osc_json`, validated first)
+/// through the same atomic write the graph and project writers use.
+#[tauri::command]
+fn osc_save(path: String, oscillation: owb_project::osc::Oscillation) -> Result<(), String> {
+    let json = owb_project::osc::to_osc_json(&oscillation)?;
+    write_atomic(&path, format!("{json}\n").as_bytes())
 }
 
 #[tauri::command]
@@ -4006,13 +5613,14 @@ fn save_project(path: String, graph: String) -> Result<(), String> {
 
 /// The dialog filter for a `pick_file` kind — `(label, extensions)` in filter order.
 ///
-/// Split by what the caller can read: `graph` is the Rack's top-bar Open (graph JSON
-/// only — a `.owb` project document is not a graph and belongs to the Show), `project`
-/// is the Show's open (`.owb` first), `source` is the import source picker. An unknown
-/// kind opens an unfiltered dialog.
+/// Split by what the caller can read: `graph` is the Rack's Open (oscillation `.osc`
+/// documents and bare graph JSON — a `.owb` project document is not a graph and belongs
+/// to the Show), `project` is the Show's open (`.owb` first), `source` is the import
+/// source picker, `music` is the mixer's channel-B WAV bed. An unknown kind opens an
+/// unfiltered dialog.
 fn pick_file_filter(kind: &str) -> Option<(&'static str, &'static [&'static str])> {
     match kind {
-        "graph" => Some(("Graph JSON", &["json", "owbproj"])),
+        "graph" => Some(("Graph or oscillation", &["osc", "json", "owbproj"])),
         "project" => Some(("OWB project", &["owb", "owbproj"])),
         "source" => Some((
             "Scope source",
@@ -4020,6 +5628,7 @@ fn pick_file_filter(kind: &str) -> Option<(&'static str, &'static [&'static str]
                 "svg", "dxf", "gcode", "nc", "stl", "obj", "glb", "png", "jpg", "jpeg", "csv",
             ],
         )),
+        "music" => Some(("Audio bed", &["wav"])),
         _ => None,
     }
 }
@@ -4075,6 +5684,19 @@ async fn pick_save_path(
         .map(|p| ensure_extension(&p.display().to_string(), &extension)))
 }
 
+/// Toggle the main window's fullscreen state (Stage surface, `F`).
+#[tauri::command]
+fn set_fullscreen(app: tauri::AppHandle, fullscreen: bool) -> Result<bool, String> {
+    use tauri::Manager;
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| format!("fullscreen: {e}"))?;
+    Ok(fullscreen)
+}
+
 /// Small helper so the UI can flag unused-looking modules? Kept for tests.
 #[allow(dead_code)]
 fn module_map() -> HashMap<String, ModuleInfo> {
@@ -4086,20 +5708,56 @@ fn module_map() -> HashMap<String, ModuleInfo> {
 }
 
 pub fn run() {
+    let cc = CcRuntime::new();
+    let engine = EngineHandle::start_with_cc(Some(cc.clone()));
+    let preview = preview::PreviewHandle::new(engine.sender().ok());
+    let watch_preview = preview.clone();
+    let watch_cc = cc.clone();
+    let boot_cc = cc.clone();
+    let _ = std::thread::Builder::new()
+        .name("owb-cc-tick".into())
+        .spawn(move || cc_watch_loop(watch_cc, watch_preview));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(EngineHandle::start())
-        .manage(LiveHandle::new())
+        .manage(engine)
+        .manage(preview)
+        .manage(cc)
+        .manage(rack_play::RackPlayHandle::with_cc(Some(boot_cc.clone())))
+        .manage(LiveHandle::with_cc(Some(boot_cc.clone())))
         .manage(render::RenderHandle::default())
+        .setup(move |app| {
+            // Open the MIDI-IN input when the saved settings ask for it.
+            if let Ok(dir) = app.path().app_config_dir() {
+                let saved = settings::load(&dir);
+                boot_cc.apply_midi_settings(saved.midi_in_enabled, saved.midi_in_port.as_deref());
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
         .invoke_handler(tauri::generate_handler![
             boot,
             render,
             render_raw,
+            cc_preview_start,
+            cc_preview_update,
+            preview::preview_stop,
+            preview::preview_ack,
+            midi_ports,
+            midi_learn,
+            midi_learn_status,
+            midi_bindings,
+            rack_play::rack_play_start,
+            rack_play::rack_play_update,
+            rack_play::rack_play_mute,
+            rack_play::rack_play_stop,
+            rack_play::rack_play_status,
             save_rendered_png,
             load_project,
             save_project,
+            osc_open,
+            osc_save,
             project_open,
             project_save,
+            project_transport,
             project_render,
             project_trigger,
             live_start,
@@ -4109,6 +5767,7 @@ pub fn run() {
             live_devices,
             pick_file,
             pick_save_path,
+            set_fullscreen,
             profile_note,
             param_registry,
             get_params,
@@ -4165,15 +5824,71 @@ mod tests {
             bloom: None,
             halo: None,
             persistence: None,
+            music: None,
+            mix_shape: None,
+            mix_music: None,
+            mix_frame: None,
             animate: "off".into(),
             loop_frames: 120,
+            motion_preset: None,
+            motion_amp: None,
+            motion_period_beats: None,
+            motion_phase: None,
+            bpm: None,
             reset: false,
             debug: true,
             preview: false,
             preview_resolution: None,
             fast_seek: false,
             seed_params: true,
+            cc_apply: false,
+            cc_values: None,
+            cc_source: None,
+            cc_mix: None,
         }
+    }
+
+    /// Edit policy: the built request carries `fast_seek` only for a moving signal-class edit;
+    /// every look/tube edit and every idle/stop/export replay stays exact.
+    #[test]
+    fn edit_policy_sets_fast_seek_only_for_moving_signal_edits() {
+        let base = req(test_graph("text", "HI"));
+        let drag = base.clone().with_edit_policy("fit.margin", params::EditInteraction::Dragging);
+        assert!(drag.fast_seek, "signal drag must use fast seek");
+        let cc = base.clone().with_edit_policy("scan.samples", params::EditInteraction::Cc);
+        assert!(cc.fast_seek, "signal CC edit must use fast seek");
+        for (label, interaction) in [
+            ("idle", params::EditInteraction::Idle),
+            ("stop", params::EditInteraction::Stop),
+            ("export", params::EditInteraction::Export),
+        ] {
+            let exact = base.clone().with_edit_policy("fit.margin", interaction);
+            assert!(!exact.fast_seek, "signal {label} replay must be exact");
+        }
+        for id in ["look.exposure", "look.halo", "render.preview_fps", "profile.kind", "scan.blanking"] {
+            for interaction in [
+                params::EditInteraction::Dragging,
+                params::EditInteraction::Cc,
+                params::EditInteraction::Idle,
+                params::EditInteraction::Stop,
+                params::EditInteraction::Export,
+            ] {
+                let look = base.clone().with_edit_policy(id, interaction);
+                assert!(!look.fast_seek, "look-class {id} {interaction:?} must be exact");
+            }
+        }
+        for interaction in [
+            params::EditInteraction::Dragging,
+            params::EditInteraction::Cc,
+            params::EditInteraction::Idle,
+            params::EditInteraction::Stop,
+            params::EditInteraction::Export,
+        ] {
+            let tube = base.clone().with_edit_policy("render.raster", interaction);
+            assert!(!tube.fast_seek, "tube/raster edit must be exact");
+        }
+        let unknown = base.with_edit_policy("no.such_id", params::EditInteraction::Dragging);
+        assert!(!unknown.fast_seek, "unclassified id must stay exact");
     }
 
     #[test]
@@ -5183,6 +6898,27 @@ mod tests {
             .join("../../tests/data/showcase/showcase.owb")
     }
 
+    /// Copy the showcase into its own scratch directory together with every asset its
+    /// import nodes name (imports resolve against the document's directory), so the
+    /// project opens and renders its frames from anywhere.
+    fn scratch_showcase(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("owb-gui-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("tests/data/showcase/assets");
+        fs::create_dir_all(&assets).expect("create the asset tree");
+        let src_assets = showcase_path()
+            .parent()
+            .expect("showcase dir")
+            .join("assets");
+        for entry in fs::read_dir(&src_assets).expect("read the showcase assets") {
+            let entry = entry.expect("asset entry");
+            fs::copy(entry.path(), assets.join(entry.file_name())).expect("copy the asset");
+        }
+        let path = dir.join("showcase.owb");
+        fs::copy(showcase_path(), &path).expect("copy the showcase");
+        path
+    }
+
     fn project_req(beat: f64) -> ProjectRenderRequest {
         ProjectRenderRequest {
             beat,
@@ -5425,6 +7161,7 @@ mod tests {
             looping: Some(false),
             cue_length_beats: Some(vec![4.0, 8.0, 8.0, 8.0, 8.0, 6.0, 8.0, 8.0, 8.0]),
             triggers: Some(triggers.clone()),
+            ops: Vec::new(),
         };
         let path =
             std::env::temp_dir().join(format!("owb-gui-test-project-{}.owb", std::process::id()));
@@ -5496,7 +7233,576 @@ mod tests {
         let _ = fs::remove_file(&path);
     }
 
-    // ---- one composite scratch per raster (issue #71) --------------------------------------
+    /// The cue-field ops: every `ProjectEdits::ops` variant round-trips a temp `.owb`
+    /// through one atomic write + re-open, and `ProjectDoc` carries the new fields.
+    #[test]
+    fn project_save_cue_and_scene_ops_round_trip() {
+        let path = scratch_showcase("test-ops");
+        let mut e = Engine::new();
+        let doc = e.project_open(path.to_str().unwrap()).expect("the showcase opens");
+        assert_eq!(doc.cues.len(), 9);
+        assert!(doc.scenes.is_empty());
+        assert_eq!(doc.cues[0].scene, None);
+        assert_eq!(doc.cues[0].resolved_oscillation, doc.cues[0].oscillation);
+        assert_eq!(doc.cues[0].transition_stored_beats, doc.cues[0].transition_beats);
+
+        // CueAdd: a crystal cue after cue 1 (start 12), 6 beats, morph 2 in_out; the flat
+        // fields in the same save still apply.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    bpm: Some(100.0),
+                    looping: Some(false),
+                    ops: vec![ProjectEdit::CueAdd {
+                        after: Some(1),
+                        oscillation: "crystal".into(),
+                        scene: None,
+                        length_beats: 6.0,
+                        transition: Some(TransitionEdit {
+                            kind: Some("morph".into()),
+                            beats: Some(2.0),
+                            ease: Some("in_out".into()),
+                        }),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueAdd saves");
+        assert_eq!(saved.bpm, 100.0, "old field in the same save");
+        assert!(!saved.looping, "old field in the same save");
+        assert_eq!(saved.cues.len(), 10);
+        assert_eq!(saved.total_beats, 74.0);
+        let added = &saved.cues[2];
+        assert_eq!(added.oscillation, "crystal");
+        assert_eq!(added.scene, None);
+        assert_eq!(added.resolved_oscillation, "crystal");
+        assert_eq!(added.start_beat, 12.0);
+        assert_eq!(added.length_beats, 6.0);
+        assert_eq!(added.end_beat, 18.0);
+        assert_eq!(added.transition_kind, "morph");
+        assert_eq!(added.transition_beats, 2.0);
+        assert_eq!(added.transition_stored_beats, 2.0);
+        assert_eq!(added.transition_ease, "in_out");
+        assert_eq!(saved.cues[3].start_beat, 18.0, "later cues re-flow");
+
+        // CueLength.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueLength { index: 2, beats: 7.5 }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueLength saves");
+        assert_eq!(saved.cues[2].length_beats, 7.5);
+        assert_eq!(saved.cues[2].end_beat, 19.5);
+        assert_eq!(saved.cues[3].start_beat, 19.5);
+        assert_eq!(saved.total_beats, 75.5);
+
+        // CueTransition: a cut spans 0 beats while keeping its stored beats.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueTransition {
+                        index: 2,
+                        kind: "cut".into(),
+                        beats: 1.0,
+                        ease: "linear".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueTransition saves");
+        assert_eq!(saved.cues[2].transition_kind, "cut");
+        assert_eq!(saved.cues[2].transition_beats, 0.0);
+        assert_eq!(saved.cues[2].transition_stored_beats, 1.0);
+        assert_eq!(saved.cues[2].transition_ease, "linear");
+
+        // SceneEnsure + SceneParam + SceneLook + SceneMotion + CueScene + CueOscillation(""):
+        // a scene-only cue resolves its oscillation, look and motion through the scene.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneEnsure {
+                            name: "solo-crystal".into(),
+                            oscillation: Some("crystal".into()),
+                        },
+                        ProjectEdit::SceneParam {
+                            name: "solo-crystal".into(),
+                            id: "fit.margin".into(),
+                            value: 0.25,
+                        },
+                        ProjectEdit::SceneLook {
+                            name: "solo-crystal".into(),
+                            look: Some(LookEdit {
+                                exposure: Some(4.5),
+                                bloom: Some(0.4),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::SceneMotion {
+                            name: "solo-crystal".into(),
+                            motion: Some(MotionEdit {
+                                mode: Some("spin".into()),
+                                period_beats: Some(6.0),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::CueScene {
+                            index: 2,
+                            scene: Some("solo-crystal".into()),
+                        },
+                        ProjectEdit::CueOscillation {
+                            index: 2,
+                            oscillation: String::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("scene ops save");
+        assert_eq!(saved.scenes.len(), 1);
+        let scene = &saved.scenes[0];
+        assert_eq!(scene.name, "solo-crystal");
+        assert_eq!(scene.oscillation.as_deref(), Some("crystal"));
+        assert_eq!(scene.params.get("fit.margin"), Some(&0.25));
+        let crystal = saved
+            .oscillations
+            .iter()
+            .find(|osc| osc.name == "crystal")
+            .expect("crystal is embedded");
+        let look = scene.look.expect("scene look is carried");
+        assert_eq!(look.exposure, 4.5);
+        assert_eq!(look.bloom, 0.4);
+        assert_eq!(look.halo, crystal.halo, "unpatched field seeded from the oscillation");
+        assert_eq!(look.slow_frac, crystal.slow_frac);
+        assert_eq!(look.slow_tau_ms, crystal.slow_tau_ms);
+        let motion = scene.motion.clone().expect("scene motion is carried");
+        assert_eq!(motion.mode, "spin");
+        assert_eq!(motion.period_beats, 6.0);
+        assert_eq!(motion.amp, crystal.motion_amp, "unpatched field seeded from the oscillation");
+        assert_eq!(motion.phase, crystal.motion_phase);
+        assert_eq!(saved.cues[2].oscillation, "");
+        assert_eq!(saved.cues[2].scene.as_deref(), Some("solo-crystal"));
+        assert_eq!(saved.cues[2].resolved_oscillation, "crystal");
+        assert_eq!(saved.cues[2].profile, crystal.profile);
+        // A scene-only cue renders through the scene's oscillation (not "" unknown).
+        e.project_frame_raw(&project_req(12.0))
+            .expect("the scene cue renders");
+
+        // Partial patches keep the other fields.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneLook {
+                            name: "solo-crystal".into(),
+                            look: Some(LookEdit {
+                                halo: Some(0.12),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::SceneMotion {
+                            name: "solo-crystal".into(),
+                            motion: Some(MotionEdit {
+                                amp: Some(0.25),
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("partial patches save");
+        let look = saved.scenes[0].look.expect("look");
+        assert_eq!(look.exposure, 4.5, "unpatched exposure kept");
+        assert_eq!(look.bloom, 0.4);
+        assert_eq!(look.halo, 0.12);
+        let motion = saved.scenes[0].motion.clone().expect("motion");
+        assert_eq!(motion.mode, "spin", "unpatched mode kept");
+        assert_eq!(motion.period_beats, 6.0);
+        assert_eq!(motion.amp, 0.25);
+
+        // SceneRemove is refused while the cue references the scene, and writes nothing.
+        let before = fs::read(&path).expect("the file is readable");
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::SceneRemove {
+                        name: "solo-crystal".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a referenced scene cannot be removed");
+        assert!(err.contains("uses it"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).expect("still readable"), before);
+
+        // A cue left with neither an oscillation nor a scene is refused too.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueScene {
+                        index: 2,
+                        scene: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a cue with no oscillation and no scene is invalid");
+        assert!(err.contains("no oscillation"), "unexpected error: {err}");
+        assert_eq!(fs::read(&path).expect("still readable"), before);
+
+        // Give the cue its own oscillation back, clear the scene, remove it, reorder and
+        // drop the added cue.
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::CueOscillation {
+                            index: 2,
+                            oscillation: "blueprint".into(),
+                        },
+                        ProjectEdit::CueScene {
+                            index: 2,
+                            scene: None,
+                        },
+                        ProjectEdit::SceneRemove {
+                            name: "solo-crystal".into(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("clear and remove the scene");
+        assert!(saved.scenes.is_empty());
+        assert_eq!(saved.cues[2].oscillation, "blueprint");
+        assert_eq!(saved.cues[2].scene, None);
+
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueMove { from: 2, to: 0 }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueMove saves");
+        assert_eq!(saved.cues[0].oscillation, "blueprint");
+        assert_eq!(saved.cues[0].start_beat, 0.0);
+        assert_eq!(saved.cues[1].oscillation, "boot-title");
+        assert_eq!(saved.cues[1].start_beat, 7.5);
+
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueRemove { index: 0 }],
+                    ..Default::default()
+                },
+            )
+            .expect("CueRemove saves");
+        assert_eq!(saved.cues.len(), 9);
+        assert_eq!(saved.cues[0].oscillation, "boot-title");
+        assert_eq!(saved.cues[0].start_beat, 0.0);
+        assert_eq!(saved.total_beats, 68.0);
+        assert_eq!(saved.bpm, 100.0);
+        assert!(!saved.looping);
+
+        // A fresh engine opens exactly what the reply reported.
+        let reopened = Engine::new()
+            .project_open(path.to_str().unwrap())
+            .expect("the saved file re-opens");
+        assert_eq!(reopened.cues.len(), 9);
+        assert_eq!(reopened.total_beats, 68.0);
+        assert_eq!(reopened.cues[0].oscillation, "boot-title");
+        assert!(reopened.scenes.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A rejected op (or a later op of a batch) leaves the file byte-identical and the
+    /// previously open document in memory.
+    #[test]
+    fn project_save_invalid_ops_write_nothing() {
+        let path = scratch_showcase("test-badops");
+        let mut e = Engine::new();
+        let doc = e.project_open(path.to_str().unwrap()).expect("the showcase opens");
+        let opened = fs::read_to_string(&path).expect("readable");
+        let _ = doc;
+
+        // One valid op then one invalid: the batch is atomic and no byte is written.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::CueLength { index: 0, beats: 5.0 },
+                        ProjectEdit::CueLength { index: 0, beats: -1.0 },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect_err("a non-positive cue length is invalid");
+        assert!(err.contains("length_beats"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened, "no byte written");
+        let after = e.project_open(path.to_str().unwrap()).expect("re-open");
+        assert_eq!(after.cues[0].length_beats, 4.0, "the old document is intact");
+        assert_eq!(after.total_beats, 68.0);
+
+        // Unknown transition kind.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueTransition {
+                        index: 0,
+                        kind: "wipe".into(),
+                        beats: 1.0,
+                        ease: "linear".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("an unknown transition kind is invalid");
+        assert!(err.contains("unknown transition kind"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened);
+
+        // Transition beats beyond the cue's length.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::CueTransition {
+                        index: 0,
+                        kind: "blend".into(),
+                        beats: 99.0,
+                        ease: "in".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("beats beyond length_beats are invalid");
+        assert!(err.contains("exceed length_beats"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened);
+
+        // A batch that creates a scene and then names an unknown registry id writes nothing.
+        let err = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneEnsure {
+                            name: "bad-scene".into(),
+                            oscillation: Some("boot-title".into()),
+                        },
+                        ProjectEdit::SceneParam {
+                            name: "bad-scene".into(),
+                            id: "fit.no_such_param".into(),
+                            value: 0.2,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect_err("an unknown registry id is invalid");
+        assert!(err.contains("fit.no_such_param"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), opened, "no byte written");
+        let after = e.project_open(path.to_str().unwrap()).expect("re-open");
+        assert!(after.scenes.is_empty(), "the scene was not created");
+
+        // The in-memory project still renders the untouched showcase.
+        assert!(e.project_frame_raw(&project_req(0.5)).is_ok());
+        let _ = fs::remove_file(&path);
+    }
+
+    /// `ProjectDoc` carries the cue/scene fields and the embedded mixer block; the scene
+    /// look patches its oscillation's look, and the frame renders through the scene.
+    #[test]
+    fn project_doc_carries_scene_cue_and_mix_fields() {
+        let path = scratch_showcase("test-doc");
+        let text = fs::read_to_string(showcase_path()).expect("the showcase is readable");
+        let mut project = parse_project(&text).expect("the showcase parses");
+        project.oscillations[0].mix = Some(OscMix {
+            source: owb_project::MixSource::File,
+            path: Some("bed.wav".into()),
+            device: None,
+            law: owb_project::MixLaw::Smooth,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: true,
+        });
+        fs::write(&path, to_project_json(&project).unwrap()).expect("write the fixture");
+        let mut e = Engine::new();
+        let doc = e.project_open(path.to_str().unwrap()).expect("the fixture opens");
+        let mix = doc.oscillations[0].mix.as_ref().expect("the mix block is carried");
+        assert_eq!(mix.source, "file");
+        assert_eq!(mix.path.as_deref(), Some("bed.wav"));
+        assert_eq!(mix.device, None);
+        assert_eq!(mix.law, "smooth");
+        assert_eq!(mix.gain_a, 0.0);
+        assert_eq!(mix.gain_b, -1.9);
+        assert_eq!(mix.xfade, 0.25);
+        assert!(mix.mute);
+        assert_eq!(doc.oscillations[0].name, "boot-title");
+
+        let saved = e
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::SceneEnsure {
+                            name: "intro-scene".into(),
+                            oscillation: Some("boot-title".into()),
+                        },
+                        ProjectEdit::SceneParam {
+                            name: "intro-scene".into(),
+                            id: "fit.margin".into(),
+                            value: 0.2,
+                        },
+                        ProjectEdit::SceneLook {
+                            name: "intro-scene".into(),
+                            look: Some(LookEdit {
+                                exposure: Some(4.2),
+                                halo: Some(0.1),
+                                slow_frac: Some(0.06),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::SceneMotion {
+                            name: "intro-scene".into(),
+                            motion: Some(MotionEdit {
+                                mode: Some("sway".into()),
+                                period_beats: Some(3.0),
+                                amp: Some(0.3),
+                                phase: Some(0.25),
+                                ..Default::default()
+                            }),
+                        },
+                        ProjectEdit::CueScene {
+                            index: 0,
+                            scene: Some("intro-scene".into()),
+                        },
+                        ProjectEdit::CueOscillation {
+                            index: 0,
+                            oscillation: String::new(),
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("scene edits save");
+        let cue = &saved.cues[0];
+        assert_eq!(cue.oscillation, "");
+        assert_eq!(cue.scene.as_deref(), Some("intro-scene"));
+        assert_eq!(cue.resolved_oscillation, "boot-title");
+        assert_eq!(cue.profile, doc.oscillations[0].profile);
+        let scene = &saved.scenes[0];
+        assert_eq!(scene.name, "intro-scene");
+        assert_eq!(scene.oscillation.as_deref(), Some("boot-title"));
+        assert_eq!(scene.params.get("fit.margin"), Some(&0.2));
+        let look = scene.look.expect("look");
+        assert_eq!(look.exposure, 4.2);
+        assert_eq!(look.halo, 0.1);
+        assert_eq!(look.slow_frac, 0.06);
+        assert_eq!(look.slow_tau_ms, doc.oscillations[0].slow_tau_ms);
+        assert_eq!(look.bloom, doc.oscillations[0].bloom);
+        let motion = scene.motion.clone().expect("motion");
+        assert_eq!(motion.mode, "sway");
+        assert_eq!(motion.period_beats, 3.0);
+        assert_eq!(motion.amp, 0.3);
+        assert_eq!(motion.phase, 0.25);
+        e.project_frame_raw(&project_req(0.5))
+            .expect("the scene-only cue renders its frame");
+        let _ = fs::remove_file(&path);
+    }
+
+    /// The `project_save` wire shape: camelCase op names, `lengthBeats`, camelCase look
+    /// and motion patch fields, and explicit nulls clearing look/motion.
+    #[test]
+    fn project_edits_parse_camel_case_ops() {
+        let edits: ProjectEdits = serde_json::from_str(
+            r#"{
+                "bpm": 110.0,
+                "ops": [
+                    {"op":"cueAdd","after":1,"oscillation":"crystal","lengthBeats":4.0,
+                     "transition":{"kind":"blend","beats":2.0,"ease":"in"}},
+                    {"op":"cueLength","index":2,"beats":6.0},
+                    {"op":"cueTransition","index":2,"kind":"morph","beats":3.0,"ease":"in_out"},
+                    {"op":"cueMove","from":2,"to":0},
+                    {"op":"cueRemove","index":0},
+                    {"op":"cueOscillation","index":0,"oscillation":"badge"},
+                    {"op":"cueScene","index":0,"scene":"s"},
+                    {"op":"sceneEnsure","name":"s","oscillation":"badge"},
+                    {"op":"sceneParam","name":"s","id":"fit.margin","value":0.2},
+                    {"op":"sceneLook","name":"s","look":{"exposure":4.0,"slowFrac":0.05,"slowTauMs":40.0}},
+                    {"op":"sceneMotion","name":"s","motion":{"mode":"sway","periodBeats":4.0}},
+                    {"op":"sceneLook","name":"s","look":null},
+                    {"op":"sceneMotion","name":"s","motion":null},
+                    {"op":"sceneRemove","name":"s"}
+                ]
+            }"#,
+        )
+        .expect("camelCase edits parse");
+        assert_eq!(edits.bpm, Some(110.0));
+        assert_eq!(edits.ops.len(), 14);
+        match &edits.ops[0] {
+            ProjectEdit::CueAdd {
+                after: Some(1),
+                oscillation,
+                length_beats,
+                transition: Some(transition),
+                ..
+            } => {
+                assert_eq!(oscillation, "crystal");
+                assert_eq!(*length_beats, 4.0);
+                assert_eq!(transition.kind.as_deref(), Some("blend"));
+                assert_eq!(transition.beats, Some(2.0));
+                assert_eq!(transition.ease.as_deref(), Some("in"));
+            }
+            other => panic!("unexpected first op: {other:?}"),
+        }
+        match &edits.ops[9] {
+            ProjectEdit::SceneLook {
+                name,
+                look: Some(look),
+            } => {
+                assert_eq!(name, "s");
+                assert_eq!(look.exposure, Some(4.0));
+                assert_eq!(look.slow_frac, Some(0.05));
+                assert_eq!(look.slow_tau_ms, Some(40.0));
+            }
+            other => panic!("unexpected sceneLook op: {other:?}"),
+        }
+        match &edits.ops[10] {
+            ProjectEdit::SceneMotion {
+                motion: Some(motion),
+                ..
+            } => {
+                assert_eq!(motion.mode.as_deref(), Some("sway"));
+                assert_eq!(motion.period_beats, Some(4.0));
+            }
+            other => panic!("unexpected sceneMotion op: {other:?}"),
+        }
+        assert!(matches!(
+            &edits.ops[11],
+            ProjectEdit::SceneLook { look: None, .. }
+        ));
+        assert!(matches!(
+            &edits.ops[12],
+            ProjectEdit::SceneMotion { motion: None, .. }
+        ));
+        assert!(matches!(&edits.ops[13], ProjectEdit::SceneRemove { .. }));
+    }
 
     /// #71: the preview composite (256²) and the pause composite (512²) shared one
     /// `CrtScratch`, and `CrtScratch::prepare` only returns early for the *same* raster — so every
@@ -6433,13 +8739,13 @@ mod tests {
 
     // ------------------------------------------------------------- parameter IPC
 
-    /// `param_registry` is the `owb-params` table, serialised in order: 58 entries,
-    /// 43 signal / 9 screen / 6 verb, lowercase class strings, and a stepped entry
+    /// `param_registry` is the `owb-params` table, serialised in order: 62 entries,
+    /// 47 signal / 9 screen / 6 verb, lowercase class strings, and a stepped entry
     /// carries its ordered value list while a continuous one carries `null`.
     #[test]
     fn param_registry_serialises_the_table_in_order() {
         let views = param_registry();
-        assert_eq!(views.len(), 58);
+        assert_eq!(views.len(), 62);
         assert_eq!(views[0].id, "source.height");
         assert_eq!(views.last().unwrap().id, "show.resume");
 
@@ -6454,7 +8760,7 @@ mod tests {
                 other => panic!("class {other:?} is not lowercase signal|screen|verb"),
             }
         }
-        assert_eq!((signal, screen, verb), (43, 9, 6));
+        assert_eq!((signal, screen, verb), (47, 9, 6));
 
         let motion = views.iter().find(|v| v.id == "motion.preset").unwrap();
         let presets = motion.discrete.as_ref().expect("motion.preset is stepped");
@@ -6508,7 +8814,7 @@ mod tests {
         let values = engine.params();
         let registry = owb_params::table::registry();
         assert_eq!(values.len(), registry.len());
-        assert_eq!(values.len(), 58);
+        assert_eq!(values.len(), 62);
         for spec in registry.iter() {
             assert_eq!(values.get(spec.id), Some(&spec.default), "{}", spec.id);
         }
@@ -6529,7 +8835,7 @@ mod tests {
             .set_param("not.a_param", 1.0)
             .expect_err("an unknown id must be refused");
         assert!(err.contains("not.a_param"), "unexpected error: {err}");
-        assert_eq!(engine.params().len(), 58);
+        assert_eq!(engine.params().len(), 62);
     }
 
     /// A wired id reaches the live document: the compiled graph's `xform` seed
@@ -6670,13 +8976,14 @@ mod tests {
     }
 
     /// R3: the dialog filter table is split by what the caller can read — the Rack's Open
-    /// (`graph`) offers graph JSON only, the Show's open (`project`) offers `.owb` and
-    /// `.owbproj` (no `.json`), the source picker keeps its import extensions.
+    /// (`graph`) offers oscillation documents and graph JSON, the Show's open (`project`)
+    /// offers `.owb` and `.owbproj` (no `.json`), the source picker keeps its import
+    /// extensions, the mixer's channel-B picker offers WAV beds.
     #[test]
     fn pick_file_filters_split_graph_and_project_kinds() {
         let (graph_label, graph_exts) = pick_file_filter("graph").expect("graph has a filter");
-        assert_eq!(graph_label, "Graph JSON");
-        assert_eq!(graph_exts, &["json", "owbproj"][..]);
+        assert_eq!(graph_label, "Graph or oscillation");
+        assert_eq!(graph_exts, &["osc", "json", "owbproj"][..]);
         assert!(
             !graph_exts.contains(&"owb"),
             "a .owb document is not a graph JSON"
@@ -6695,6 +9002,10 @@ mod tests {
         assert_eq!(source_label, "Scope source");
         assert_eq!(source_exts.len(), 11);
         assert!(source_exts.contains(&"svg") && source_exts.contains(&"csv"));
+
+        let (music_label, music_exts) = pick_file_filter("music").expect("music has a filter");
+        assert_eq!(music_label, "Audio bed");
+        assert_eq!(music_exts, &["wav"][..]);
 
         assert!(
             pick_file_filter("nope").is_none(),
@@ -6807,7 +9118,7 @@ mod tests {
         let thread_shared = Arc::clone(&shared);
         let path = live_path();
         let thread = std::thread::spawn(move || {
-            live_thread(path, live_dry("internal"), thread_shared, ready_tx)
+            live_thread(path, live_dry("internal"), thread_shared, ready_tx, None)
         });
         thread
             .join()
@@ -7069,6 +9380,513 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The Rack request builder shape (`rack` job and preview): the mixer block travels
+    /// on `RackRequest.mix` and the four `mix.*` ids travel in `values`; the gains and
+    /// the preview mixer echo resolve them through the same registry rule the renderer
+    /// uses (smooth at xfade 0.25 with B at −1.9 dB; mute zeroes all four gains).
+    #[test]
+    fn rack_request_carries_mix_block_and_the_four_mix_values() {
+        use owb_dsp::mix::{fader, FaderLaw};
+        use owb_project::osc::MixSource;
+
+        let mut map: std::collections::BTreeMap<String, f64> =
+            crate::params::default_values().into_iter().collect();
+        map.insert("mix.gain_a".into(), 0.0);
+        map.insert("mix.gain_b".into(), -1.9);
+        map.insert("mix.xfade".into(), 0.25);
+        map.insert("mix.law".into(), 2.0);
+        let payload = serde_json::json!({
+            "source": {"kind": "text", "text": "OWB", "height": 1.0},
+            "values": map,
+            "frame": 0,
+            "samples": 1600,
+            "fs": 96000.0,
+            "bpm": 120.0,
+            "mix": {"source": "file", "path": "/tmp/bed.wav", "mute": false}
+        });
+        let req: owb_project::rack::RackRequest =
+            serde_json::from_value(payload).expect("the Rack request payload parses");
+        let mix = req.mix.as_ref().expect("the mix block");
+        assert_eq!(mix.source, MixSource::File);
+        assert_eq!(mix.path.as_deref(), Some("/tmp/bed.wav"));
+        assert!(!mix.mute);
+        assert_eq!(req.values.get("mix.gain_a"), Some(&0.0));
+        assert_eq!(req.values.get("mix.gain_b"), Some(&-1.9));
+        assert_eq!(req.values.get("mix.xfade"), Some(&0.25));
+        assert_eq!(req.values.get("mix.law"), Some(&2.0));
+
+        let gains = owb_project::rack::mix_gains(&req.values, true);
+        let (a, b) = fader(FaderLaw::Smooth, 0.25);
+        let db_b = 10f32.powf(-1.9 / 20.0);
+        assert!((gains.shape[0] - a).abs() < 1e-6, "{:?}", gains.shape);
+        assert!((gains.shape[1] - a).abs() < 1e-6, "{:?}", gains.shape);
+        assert!((gains.music[0] - db_b * b).abs() < 1e-6, "{:?}", gains.music);
+        assert!((gains.music[1] - db_b * b).abs() < 1e-6, "{:?}", gains.music);
+
+        // The preview snapshot carries `values` + `hasB` + `mute`; its echo is the same
+        // four gains, channel B is silent without a source, and mute zeroes them.
+        let echo = crate::preview::mix_echo(&req.values, true, false);
+        assert!((echo[0] - f64::from(a)).abs() < 1e-6, "{echo:?}");
+        assert!((echo[2] - f64::from(db_b * b)).abs() < 1e-6, "{echo:?}");
+        let no_b = crate::preview::mix_echo(&req.values, false, false);
+        assert_eq!(no_b[2], 0.0);
+        assert_eq!(no_b[3], 0.0);
+        assert_eq!(crate::preview::mix_echo(&req.values, true, true), [0.0; 4]);
+    }
+
+    /// The Rack preview's mix fields on `RenderRequest`: `mixShape` scales the graph
+    /// frame before the tube (0.5 halves the trace), `[0, 0]` pairs give the muted flat
+    /// trace, and a request with none of the fields is the unchanged identity.
+    #[test]
+    fn render_mix_fields_scale_the_frame_before_the_tube() {
+        let mut e = Engine::new();
+        let q = req(test_graph("text", "HI"));
+        let base = e.render(&q).expect("the base frame renders");
+        let base_xy = base.debug.as_ref().unwrap().xy.clone();
+        assert!(
+            base_xy.iter().any(|v| v.abs() > 1e-6),
+            "the test trace must have deflection to scale"
+        );
+
+        let mut half = q.clone();
+        half.mix_shape = Some([0.5, 0.5]);
+        let half_x = e.render(&half).expect("the half-gain frame renders");
+        let half_xy = half_x.debug.as_ref().unwrap().xy.clone();
+        for (a, b) in base_xy.iter().zip(&half_xy) {
+            assert!(
+                (a * 0.5 - b).abs() < 1e-5,
+                "mixShape 0.5 must halve the trace: {a} -> {b}"
+            );
+        }
+
+        let mut muted = q.clone();
+        muted.mix_shape = Some([0.0, 0.0]);
+        muted.mix_music = Some([0.0, 0.0]);
+        let flat = e.render(&muted).expect("the muted frame renders");
+        assert!(
+            flat.debug.unwrap().xy.iter().all(|v| v.abs() < 1e-9),
+            "zero mix gains must silence the trace (the flat centre trace)"
+        );
+    }
+
+    /// `osc_save` writes a validated `.osc` document and `osc_open` returns the same
+    /// oscillation — graph, mixer fields and mute; an invalid mixer block never writes.
+    #[test]
+    fn osc_save_open_round_trips_the_mixer_and_graph() {
+        use owb_project::osc::{MixLaw, MixSource, OscMix, Oscillation, OscMotion};
+
+        let dir = std::env::temp_dir().join(format!("owb-gui-osc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("intro.osc");
+        let path_str = path.to_str().unwrap().to_string();
+
+        let graph = Graph::from_json(&test_graph("text", "HI")).expect("the graph parses");
+        let mut osc = Oscillation::new("intro", graph.clone());
+        osc.profile = "ideal-dc".into();
+        osc.motion = OscMotion {
+            mode: MotionMode::Sway,
+            period_beats: 3.0,
+            amp: 0.2,
+            phase: 0.25,
+        };
+        osc.look = OscLook {
+            exposure: 3.2,
+            bloom: 0.3,
+            halo: 0.05,
+            slow_frac: 0.04,
+            slow_tau_ms: 50.0,
+        };
+        osc.mix = Some(OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            device: None,
+            law: MixLaw::Smooth,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: true,
+        });
+
+        osc_save(path_str.clone(), osc.clone()).expect("osc_save writes");
+        assert!(path.exists());
+        let text = fs::read_to_string(&path).expect("the document is readable");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(json["format"], "owb.osc/1");
+        assert_eq!(json["mix"]["source"], "file");
+        assert_eq!(json["mix"]["path"], "bed.wav");
+        assert_eq!(json["mix"]["law"], "smooth");
+        assert_eq!(json["mix"]["mute"], true);
+        assert!((json["mix"]["gain_b"].as_f64().unwrap() + 1.9).abs() < 1e-9);
+        assert!(
+            !dir.join("intro.osc.tmp").exists(),
+            "the atomic write must not leave a temp sibling"
+        );
+
+        let opened = osc_open(path_str.clone()).expect("osc_open reads the document");
+        assert_eq!(opened.oscillation, osc);
+        assert_eq!(opened.graph, graph);
+        let mix = opened.mix.expect("the mix block");
+        assert_eq!(mix.source, MixSource::File);
+        assert_eq!(mix.path.as_deref(), Some("bed.wav"));
+        assert_eq!(mix.law, MixLaw::Smooth);
+        assert_eq!(mix.gain_a, 0.0);
+        assert_eq!(mix.gain_b, -1.9);
+        assert_eq!(mix.xfade, 0.25);
+        assert!(mix.mute);
+
+        // An out-of-range mixer block is refused before the file is touched.
+        let bad_path = dir.join("bad.osc");
+        let mut bad = osc.clone();
+        bad.mix.as_mut().unwrap().gain_b = 99.0;
+        let err = osc_save(bad_path.to_str().unwrap().to_string(), bad)
+            .expect_err("an invalid gain must not save");
+        assert!(err.contains("mix.gain_b"), "unexpected error: {err}");
+        assert!(!bad_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `osc_save` → `osc_open` carries the oscillation's `cc_bindings`; a reserved or
+    /// non-signal binding is refused before the file is written.
+    #[test]
+    fn osc_save_open_round_trips_cc_bindings() {
+        use owb_project::osc::Oscillation;
+
+        let dir = std::env::temp_dir().join(format!("owb-gui-osc-cc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("cc.osc");
+        let path_str = path.to_str().unwrap().to_string();
+
+        let graph = Graph::from_json(&test_graph("text", "HI")).expect("the graph parses");
+        let mut osc = Oscillation::new("cc", graph);
+        osc.cc_bindings = vec![CcBinding::new(74, "xform.tx"), CcBinding::new(75, "mix.xfade")];
+
+        osc_save(path_str.clone(), osc.clone()).expect("osc_save writes");
+        let text = fs::read_to_string(&path).expect("the document is readable");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(json["cc_bindings"][0]["cc"], 74);
+        assert_eq!(json["cc_bindings"][0]["param_id"], "xform.tx");
+        assert_eq!(json["cc_bindings"][1]["cc"], 75);
+        assert_eq!(json["cc_bindings"][1]["param_id"], "mix.xfade");
+
+        let opened = osc_open(path_str.clone()).expect("osc_open reads the document");
+        assert_eq!(opened.oscillation.cc_bindings, osc.cc_bindings);
+
+        // CC 20 is reserved for the mixer: refused before writing.
+        let bad_path = dir.join("reserved.osc");
+        let mut bad = osc.clone();
+        bad.cc_bindings = vec![CcBinding::new(20, "xform.tx")];
+        let err = osc_save(bad_path.to_str().unwrap().to_string(), bad)
+            .expect_err("a reserved CC must not save");
+        assert!(err.contains("reserved"), "unexpected error: {err}");
+        assert!(!bad_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `midi_ports` answers without a device: a list (possibly empty) or an error
+    /// naming the MIDI subsystem — never a panic.
+    #[test]
+    fn midi_ports_lists_without_hardware() {
+        match midi_ports() {
+            Ok(names) => {
+                let _ = names;
+            }
+            Err(msg) => assert!(msg.to_ascii_lowercase().contains("midi"), "{msg}"),
+        }
+    }
+
+    fn cc_msg(channel: u8, cc: u8, value: u8) -> MidiMsg {
+        MidiMsg::ControlChange {
+            channel,
+            cc,
+            value,
+        }
+    }
+
+    /// Learn binds the next control change to the armed id; a reserved CC is refused
+    /// with the document's validation message; screen-class and unknown ids are
+    /// refused when the learn is armed.
+    #[test]
+    fn midi_learn_binds_the_next_cc_and_refuses_reserved_and_screen_ids() {
+        let cc = CcRuntime::new();
+        cc.learn(Some("xform.tx".to_string())).expect("signal id arms");
+        cc.tap().absorb(&cc_msg(2, 74, 127));
+        cc.on_cc();
+        let status = cc.learn_status();
+        assert_eq!(status.learning, None, "learn completes on the first CC");
+        let result = status.result.expect("a learn outcome");
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.cc, Some(74));
+        assert_eq!(result.param_id.as_deref(), Some("xform.tx"));
+        assert_eq!(
+            cc.bindings().as_ref(),
+            &vec![CcBinding::new(74, "xform.tx")]
+        );
+        // The outcome is returned once.
+        assert!(cc.learn_status().result.is_none());
+
+        // A reserved CC (20–23) is refused with the m1 validation message.
+        cc.learn(Some("fit.margin".to_string())).expect("arms");
+        cc.tap().absorb(&cc_msg(0, 20, 64));
+        cc.on_cc();
+        let refused = cc.learn_status().result.expect("a learn outcome");
+        assert!(!refused.ok);
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("reserved for the mixer")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            cc.bindings().as_ref(),
+            &vec![CcBinding::new(74, "xform.tx")],
+            "a refused learn leaves the binding list alone"
+        );
+
+        // A screen-class id and an unknown id are refused when the learn is armed.
+        let err = cc
+            .learn(Some("look.exposure".to_string()))
+            .expect_err("screen-class cannot be learned");
+        assert!(err.contains("screen-class"), "{err}");
+        let err = cc
+            .learn(Some("no.such.id".to_string()))
+            .expect_err("unknown id cannot be learned");
+        assert!(err.contains("not a registry parameter"), "{err}");
+
+        // Cancel clears an armed learn.
+        cc.learn(Some("xform.ty".to_string())).expect("arms");
+        let status = cc.learn(None).expect("cancels");
+        assert_eq!(status.learning, None);
+    }
+
+    /// The preview frame header carries the `cc` echo entries for changed bound ids
+    /// only (a second frame with the same CC stays untouched), plus the mixer gains of
+    /// the overridden values.
+    #[test]
+    fn preview_header_echo_carries_changed_bound_ids_and_gains() {
+        let cc = CcRuntime::new();
+        cc.set_bindings(vec![
+            CcBinding::new(74, "xform.tx"),
+            CcBinding::new(75, "mix.gain_a"),
+        ])
+        .expect("valid bindings");
+        let mut values = BTreeMap::new();
+        values.insert("mix.gain_a".to_string(), 0.0);
+        values.insert("mix.xfade".to_string(), 0.0);
+        values.insert("mix.law".to_string(), 2.0);
+        cc.remember_preview(&preview::PreviewRequest {
+            surface: preview::PreviewSurface::Rack,
+            fps: 60.0,
+            playing: false,
+            loop_play: true,
+            preview_res: 256,
+            sim_res: 512,
+            values,
+            has_b: false,
+            mute: false,
+            rack: None,
+            path: None,
+            project: None,
+        });
+        cc.tap().absorb(&cc_msg(0, 74, 64));
+        cc.tap().absorb(&cc_msg(0, 75, 127));
+
+        let header = serde_json::json!({
+            "v": 1,
+            "surface": "rack",
+            "frame": 3,
+            "gains": [1.0, 1.0, 0.0, 0.0],
+            "mute": false,
+            "cc": [],
+        });
+        let raw = |header: &serde_json::Value| {
+            let json = serde_json::to_vec(header).expect("header JSON");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&json);
+            bytes.push(0);
+            bytes
+        };
+        let parse = |bytes: &[u8]| -> serde_json::Value {
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            serde_json::from_slice(&bytes[4..4 + len]).expect("patched header parses")
+        };
+
+        let patched = patch_preview_header(raw(&header), &cc);
+        let body = parse(&patched);
+        let echo = body["cc"].as_array().expect("cc entries");
+        let ids: Vec<&str> = echo.iter().filter_map(|e| e["id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["mix.gain_a", "xform.tx"],
+            "both bound ids changed and are echoed (BTreeMap id order)"
+        );
+        // mix.gain_a at CC 127 is the +12 dB registry max: the mixer echo follows the
+        // overridden value rather than the stale snapshot.
+        let gains = body["gains"].as_array().expect("gains");
+        assert_eq!(gains.len(), 4);
+        assert!(
+            gains[0].as_f64().unwrap() > 1.5,
+            "mix.gain_a at 127 must raise the shape echo: {gains:?}"
+        );
+
+        // The same CC again: no bound id changed and the mixer echo already matches the
+        // computed gains -> the payload passes through untouched.
+        let settled = parse(&patched);
+        let raw2 = raw(&settled);
+        let untouched = patch_preview_header(raw2.clone(), &cc);
+        assert_eq!(untouched, raw2, "steady-state frames carry the same header");
+
+        // A project-surface frame is never rewritten.
+        let project = serde_json::json!({
+            "v": 1,
+            "surface": "project",
+            "frame": 0,
+            "gains": [1.0, 1.0, 0.0, 0.0],
+            "mute": false,
+            "cc": [],
+        });
+        let raw3 = raw(&project);
+        assert_eq!(patch_preview_header(raw3.clone(), &cc), raw3);
+
+        // A new CC value is echoed again.
+        cc.tap().absorb(&cc_msg(0, 74, 127));
+        let body = parse(&patch_preview_header(raw(&header), &cc));
+        let echo = body["cc"].as_array().expect("cc entries");
+        assert_eq!(echo.len(), 1);
+        assert_eq!(echo[0]["id"], "xform.tx");
+    }
+
+    /// The preview render tick applies the CC bindings to the request's registry
+    /// values: the rebuilt graph equals `rack_graph` with the overridden value, and the
+    /// request is fast-seeked while the CC stream is live.
+    #[test]
+    fn cc_override_request_rebuilds_the_rack_graph_from_cc_values() {
+        let cc = CcRuntime::new();
+        cc.set_bindings(vec![CcBinding::new(74, "xform.tx")])
+            .expect("valid bindings");
+        cc.tap().absorb(&cc_msg(0, 74, 127));
+        let mut engine = Engine::new();
+        engine.cc = Some(cc);
+
+        let base_values: BTreeMap<String, f64> = params::default_values().into_iter().collect();
+        let source = RackSource::Text {
+            text: "OWB".to_string(),
+            height: 1.0,
+        };
+        let mut req = req(test_graph("text", "HI"));
+        req.cc_apply = true;
+        req.cc_values = Some(base_values.clone());
+        req.cc_source = Some(source.clone());
+        req.cc_mix = None;
+
+        let out = engine
+            .cc_override_request(&req)
+            .expect("the override applies once a CC was seen");
+        let spec = params::spec("xform.tx").expect("xform.tx spec");
+        let mut overridden = base_values.clone();
+        overridden.insert("xform.tx".to_string(), owb_params::resolve(spec, spec.max));
+        let want = owb_project::rack::rack_graph(&owb_project::rack::RackRequest {
+            source: source.clone(),
+            values: overridden,
+            frame: 0,
+            samples: req.samples,
+            fs: req.stream_fs,
+            bpm: req.bpm.unwrap_or(120.0),
+            mix: None,
+        })
+        .expect("the rack graph builds")
+        .to_json()
+        .expect("graph JSON");
+        assert_eq!(out.graph, want);
+        assert!(out.fast_seek, "a live CC stream fast-seeks");
+        assert!(!out.cc_apply, "the override is applied once");
+
+        // No CC has been seen for a fresh binding -> the request is unchanged.
+        let empty = CcRuntime::new();
+        empty
+            .set_bindings(vec![CcBinding::new(74, "xform.tx")])
+            .expect("valid bindings");
+        let mut engine = Engine::new();
+        engine.cc = Some(empty);
+        assert!(engine.cc_override_request(&req).is_none());
+    }
+
+    /// A CC bound to a mixer row moves the preview frame the way it moves the play
+    /// thread: `cc_override_request` recomputes `mix_shape` / `mix_music` from the
+    /// overridden registry values instead of forwarding the snapshot's stale pairs.
+    #[test]
+    fn cc_override_request_recomputes_the_mix_gains_from_the_overridden_values() {
+        let cc = CcRuntime::new();
+        let bindings = vec![CcBinding::new(74, "mix.gain_a")];
+        cc.set_bindings(bindings.clone()).expect("valid bindings");
+        cc.tap().absorb(&cc_msg(0, 74, 64));
+        let base_values: BTreeMap<String, f64> = params::default_values().into_iter().collect();
+        // The value the override resolves, computed independently.
+        let mut overridden = base_values.clone();
+        apply_cc_overrides(&mut overridden, &bindings, cc.tap());
+        assert_ne!(
+            overridden.get("mix.gain_a"),
+            base_values.get("mix.gain_a"),
+            "the CC must move mix.gain_a for this test to bite"
+        );
+        let want = owb_project::rack::mix_gains(&overridden, false);
+
+        let mut engine = Engine::new();
+        engine.cc = Some(cc);
+        let mut req = req(test_graph("text", "HI"));
+        req.cc_apply = true;
+        req.cc_values = Some(base_values);
+        req.cc_source = Some(RackSource::Text {
+            text: "OWB".to_string(),
+            height: 1.0,
+        });
+        req.cc_mix = Some(owb_project::rack::RackMix {
+            source: MixSource::None,
+            path: None,
+            device: None,
+            mute: false,
+        });
+        req.mix_shape = Some([1.0, 1.0]);
+        req.mix_music = Some([0.0, 0.0]);
+
+        let out = engine
+            .cc_override_request(&req)
+            .expect("the override applies once a CC was seen");
+        assert_eq!(out.mix_shape, Some(want.shape));
+        assert_eq!(out.mix_music, Some(want.music));
+        assert_ne!(
+            out.mix_shape,
+            Some([1.0, 1.0]),
+            "the stale snapshot pair must not be forwarded"
+        );
+    }
+
+    /// A `.json` Rack save still writes the bare graph (nodes + edges only, no `.osc`
+    /// format tag and no mixer block).
+    #[test]
+    fn bare_json_save_writes_graph_json_without_a_mix_block() {
+        let dir = std::env::temp_dir().join(format!("owb-gui-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("rack.json");
+        save_project(path.to_str().unwrap().to_string(), test_graph("text", "HI"))
+            .expect("the bare graph saves");
+        let text = fs::read_to_string(&path).expect("the graph is readable");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert!(parsed.get("nodes").is_some() && parsed.get("edges").is_some());
+        assert!(
+            parsed.get("format").is_none(),
+            "bare graph JSON carries no .osc format tag"
+        );
+        assert!(
+            parsed.get("mix").is_none(),
+            "bare graph JSON carries no mixer block"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// R15: `downsample_energy` tiles the source rows/columns exactly for a non-integer
     /// ratio, so a constant 1.0 buffer averages to exactly 1.0 in every cell (a boundary
     /// row used to be counted in two cells).
@@ -7299,6 +10117,17 @@ mod tests {
             { "on": {"note": 37}, "action": "goto", "cue": "a", "quantise": "now" }
         ]
     }"#;
+
+    /// `project_transport` is the preview-only bpm/loop override: it refuses with no
+    /// document open instead of panicking or touching a project.
+    #[test]
+    fn project_transport_refuses_without_an_open_document() {
+        let mut engine = Engine::new();
+        let err = engine
+            .project_transport(120.0, true)
+            .expect_err("no document open");
+        assert!(err.contains("no document"), "{err}");
+    }
 
     #[test]
     fn project_save_keeps_rich_trigger_rows() {
@@ -7541,5 +10370,107 @@ mod tests {
         req.music = Some("/nonexistent/owb-preview-bed.wav".to_string());
         assert!(e.project_frame_raw(&req).is_err());
         let _ = std::fs::remove_file(&bed);
+    }
+
+    fn rack_request_with_motion(preset: f64, frame: u64) -> owb_project::rack::RackRequest {
+        use owb_project::rack::{RackRequest, RackSource};
+        let mut values: std::collections::BTreeMap<String, f64> =
+            crate::params::default_values().into_iter().collect();
+        values.insert("motion.preset".into(), preset);
+        values.insert("motion.amp".into(), 0.76);
+        values.insert("motion.period_beats".into(), 2.0);
+        values.insert("motion.phase".into(), 0.0);
+        RackRequest {
+            source: RackSource::Text {
+                text: "OWB".into(),
+                height: 1.0,
+            },
+            values,
+            frame,
+            samples: 400,
+            fs: 96_000.0,
+            bpm: 120.0,
+            mix: None,
+        }
+    }
+
+    /// The engine-side motion path (static graph + `motion*` request fields) must render
+    /// byte-identical frames to the old baked path (`rack_graph` evaluated at the frame's
+    /// beat) for every preset formula family: sine (sway/orbit/pulse), ramp (spin/tumble)
+    /// and `Set` (flip).
+    #[test]
+    fn engine_motion_matches_the_baked_rack_graph() {
+        for &(name, idx) in &[
+            ("sway", 1.0),
+            ("spin_x", 2.0),
+            ("tumble", 5.0),
+            ("orbit", 6.0),
+            ("pulse", 8.0),
+            ("flip_x", 10.0),
+        ] {
+            for &frame in &[0u64, 7, 45] {
+                let baked_graph =
+                    owb_project::rack::rack_graph(&rack_request_with_motion(idx, frame))
+                        .unwrap()
+                        .to_json()
+                        .unwrap();
+                let mut baked = Engine::new();
+                let mut q = req(baked_graph);
+                q.frame = frame;
+                let a = baked.render(&q).unwrap();
+
+                let static_graph = owb_project::rack::rack_graph(&rack_request_with_motion(0.0, 0))
+                    .unwrap()
+                    .to_json()
+                    .unwrap();
+                let mut perf = Engine::new();
+                let mut q2 = req(static_graph);
+                q2.frame = frame;
+                q2.motion_preset = Some(idx);
+                q2.motion_amp = Some(0.76);
+                q2.motion_period_beats = Some(2.0);
+                q2.motion_phase = Some(0.0);
+                q2.bpm = Some(120.0);
+                let b = perf.render(&q2).unwrap();
+                assert_eq!(
+                    a.png_base64, b.png_base64,
+                    "{name} frame {frame}: engine motion differs from the baked rack_graph"
+                );
+            }
+        }
+    }
+
+    /// Playing a motion preset keeps the plan and simulator history: frames 1.. must
+    /// advance one frame (no replay), and only a motion parameter edit rewinds.
+    #[test]
+    fn engine_motion_playback_never_replays_history() {
+        let static_graph = owb_project::rack::rack_graph(&rack_request_with_motion(0.0, 0))
+            .unwrap()
+            .to_json()
+            .unwrap();
+        let mut e = Engine::new();
+        let mut q = req(static_graph);
+        q.motion_preset = Some(6.0);
+        q.motion_amp = Some(0.76);
+        q.motion_period_beats = Some(2.0);
+        q.motion_phase = Some(0.0);
+        q.bpm = Some(120.0);
+        for frame in 0..10u64 {
+            q.frame = frame;
+            let out = e.render(&q).unwrap();
+            if frame > 0 {
+                assert!(
+                    out.advance_ms < 1.0,
+                    "frame {frame} replayed {:.1} ms with motion active",
+                    out.advance_ms
+                );
+            }
+        }
+        // A motion parameter change is an animation change: rewind and replay history
+        // (the paused edit path), so the paused picture reflects the new motion.
+        q.frame = 9;
+        q.motion_preset = Some(2.0);
+        let rewound = e.render(&q).unwrap();
+        assert!(rewound.advance_ms > 0.0);
     }
 }

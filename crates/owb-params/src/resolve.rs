@@ -37,7 +37,7 @@
 //!
 //! A store is built once from a [`Registry`]: one dense `Vec<f64>` per layer plus a
 //! `Vec<bool>` presence mask, both pre-sized to `registry.len()` and indexed by
-//! [`Registry::index`]. Ids are found by a linear scan over the 58-entry table — no
+//! [`Registry::index`]. Ids are found by a linear scan over the 62-entry table — no
 //! `HashMap`, no hashing, no allocation; [`ParamStore::set_index`] /
 //! [`ParamStore::resolved_index`] skip even that scan for callers that cache an index
 //! (`Registry::index` is the bridge). Nothing allocates after construction except

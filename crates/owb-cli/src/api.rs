@@ -16,14 +16,16 @@
 //! output files named in the options are removed (a partial WAV/MP4 is not a render) and
 //! the error text is the CLI's own wording.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use owb_audio::music::MusicBed;
 use owb_core::frame::Frame;
-use owb_dsp::mix::MixGains;
+use owb_dsp::mix::{mix_into, MixGains};
 use owb_graph::{FrameCtx, Registry};
-use owb_project::rack::{frame_samples, rack_graph, RackRequest};
-use owb_project::{parse_project, OscLook};
+use owb_project::rack::{frame_samples, mix_gains, rack_graph, RackMix, RackRequest};
+use owb_project::{parse_project, MixSource, OscLook};
 
 use crate::cmd::args::{Fail, Look};
 use crate::cmd::osc::{check_beat_in_span, refuse_nothing_to_draw};
@@ -216,6 +218,54 @@ pub fn render_project_file(
     }
 }
 
+/// The channel-B mixer block prepared for one `render_rack` run (`docs/rack-mixer.md` §7).
+struct RackMixRender {
+    /// The loaded stereo WAV bed for `source = file` (`None` for `none`).
+    bed: Option<MusicBed>,
+    /// The constant gains every frame is mixed with (`rack::mix_gains`, all-zero when muted).
+    gains: MixGains,
+    /// `mix.mute`: the output is exact silence whatever the source says.
+    mute: bool,
+}
+
+/// Validate a request's optional mix block and load its bed once, before any output is
+/// written: `stream` cannot be rendered offline, a `file` source needs a readable stereo
+/// WAV, and `mute` zeroes the gains. Errors use the Rack's `rack: …` wording (the stream
+/// refusal carries the render's own sentence).
+fn prepare_rack_mix(
+    mix: Option<&RackMix>,
+    values: &BTreeMap<String, f64>,
+    fs: f64,
+) -> Result<RackMixRender, Fail> {
+    let source = mix.map_or(MixSource::None, |mix| mix.source);
+    let mute = mix.is_some_and(|mix| mix.mute);
+    let bed =
+        match source {
+            MixSource::None => None,
+            MixSource::Stream => return Err(Fail::failed(
+                "rack render: a stream cannot be rendered — choose a file or turn channel B off"
+                    .to_string(),
+            )),
+            MixSource::File => {
+                let path = mix
+                    .and_then(|mix| mix.path.as_deref())
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+                    .ok_or_else(|| Fail::failed("rack: mix file path is empty".to_string()))?;
+                let bed = MusicBed::load(Path::new(path), fs)
+                    .map_err(|err| Fail::failed(format!("rack: mix file {err}")))?;
+                Some(bed)
+            }
+        };
+    let gains = if mute {
+        // `rack_gains(mute = true)` zeroes all four gains: exact silence everywhere.
+        MixGains::new([0.0, 0.0], [0.0, 0.0])
+    } else {
+        mix_gains(values, bed.is_some())
+    };
+    Ok(RackMixRender { bed, gains, mute })
+}
+
 /// Render the Rack (`opts.request`) for `opts.frames` frames, reporting progress to `hook`
 /// (one call per frame; `false` stops the render).
 ///
@@ -254,6 +304,10 @@ pub fn render_rack(
         let fps = fs / f64::from(n);
         let total = opts.frames;
         let mut done = 0u64;
+
+        // The mixer: validate the request's optional block and load its bed once, before
+        // any output file is created (`stream` is refused; `mute` zeroes the gains).
+        let mix = prepare_rack_mix(opts.request.mix.as_ref(), &opts.request.values, fs)?;
 
         // One simulator for the whole clip: the phosphor and analog state carry over
         // frame to frame exactly as in the live run and in `project render`'s video pass.
@@ -294,9 +348,19 @@ pub fn render_rack(
                 .compile(&registry)
                 .map_err(|e| Fail::failed(format!("cannot compile the rack graph: {e}")))?;
             let ctx = FrameCtx::new(k, n, fs);
-            let frame = plan
+            let mut frame = plan
                 .eval_frame(&ctx)
                 .map_err(|e| Fail::failed(format!("frame {k}: {e}")))?;
+            // The Rack mixer before the tube: channel B is the bed slice `k·n..k·n+n`, the
+            // gains constant (no ramp — offline parity), `mute` exact silence. The video
+            // and the WAV both carry the post-mix frame.
+            if mix.mute {
+                mix_into(&mut frame.xy, &[], mix.gains);
+            } else if mix.bed.is_some() || mix.gains != MixGains::SHAPE_ONLY {
+                let frame_n = frame.n;
+                let music: &[f32] = mix.bed.as_ref().map_or(&[], |bed| bed.frame(k, frame_n));
+                mix_into(&mut frame.xy, music, mix.gains);
+            }
             if let Some(sim) = sim.as_mut() {
                 let image = pipeline::render_frame(sim, &frame, look);
                 pipeline::check_image(&image, res, look)?;
@@ -374,7 +438,7 @@ mod tests {
 
     fn showcase() -> String {
         format!(
-            "{}/../../examples/apex-live-showcase/apex-live-showcase.owb",
+            "{}/../../tests/data/showcase/showcase.owb",
             env!("CARGO_MANIFEST_DIR")
         )
     }
@@ -390,6 +454,7 @@ mod tests {
             samples: 1600,
             fs: 96_000.0,
             bpm: 120.0,
+            mix: None,
         }
     }
 
@@ -553,5 +618,303 @@ mod tests {
         assert!(size > 512, "mp4 holds a clip, got {size} bytes");
         let _ = std::fs::remove_file(&video);
         let _ = std::fs::remove_file(&wav);
+    }
+
+    // ---- the Rack mixer in `render_rack` (`docs/rack-mixer.md` §7) ----------------------
+
+    /// A stereo 16-bit PCM WAV at `rate` with `pairs` deterministic sample pairs.
+    fn write_bed(path: &Path, rate: u32, pairs: usize) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).expect("create the bed wav");
+        for i in 0..pairs {
+            let l = (i % 101) as f32 / 128.0 - 0.39;
+            let r = 0.4 - (i % 97) as f32 / 128.0;
+            writer
+                .write_sample((l * 32767.0).round() as i16)
+                .expect("write left");
+            writer
+                .write_sample((r * 32767.0).round() as i16)
+                .expect("write right");
+        }
+        writer.finalize().expect("finalise the bed wav");
+    }
+
+    /// A mono 16-bit PCM WAV (not a valid channel-B bed).
+    fn write_mono_wav(path: &Path, rate: u32, samples: usize) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).expect("create the mono wav");
+        for i in 0..samples {
+            writer
+                .write_sample(((i % 64) as i16 - 32) * 100)
+                .expect("write sample");
+        }
+        writer.finalize().expect("finalise the mono wav");
+    }
+
+    /// The raw Rack frames for `0..frames` (no mixer), the build `render_rack` runs.
+    fn rack_frames(req: &RackRequest, frames: u64) -> Vec<Frame> {
+        let registry = Registry::builtin();
+        let n = frame_samples(req);
+        let fs = req.fs;
+        let mut out = Vec::new();
+        for k in 0..frames {
+            let mut r = req.clone();
+            r.frame = k;
+            let graph = rack_graph(&r).expect("the rack graph builds");
+            let mut plan = graph.compile(&registry).expect("the rack graph compiles");
+            let ctx = FrameCtx::new(k, n, fs);
+            out.push(plan.eval_frame(&ctx).expect("the rack frame evaluates"));
+        }
+        out
+    }
+
+    /// Render `req` for `frames` frames to a WAV and return the scratch path.
+    fn render_rack_wav(req: &RackRequest, frames: u64, wav: &Path) {
+        let opts = RackRenderOptions {
+            request: req.clone(),
+            frames,
+            res: 64,
+            look: "scope".to_string(),
+            profile: "ideal-dc".to_string(),
+            exposure: 1.0,
+            bloom: 0.5,
+            halo: 0.3,
+            persistence: 0.04,
+            wav: Some(wav.to_path_buf()),
+            video: None,
+        };
+        render_rack(&opts, &mut |_| true).expect("the rack render succeeds");
+    }
+
+    #[test]
+    fn rack_render_without_mix_is_bit_identical_to_the_pure_graph() {
+        let wav_none = scratch("rack-none.wav");
+        let wav_empty_block = scratch("rack-empty-mix.wav");
+        let reference = scratch("rack-none-ref.wav");
+        let req = rack_request();
+
+        render_rack_wav(&req, 3, &wav_none);
+
+        // An explicit empty mix block (source none, unmuted) and default values is the
+        // same output: the mixer is the identity.
+        let mut with_none = req.clone();
+        with_none.mix = Some(RackMix {
+            source: MixSource::None,
+            path: None,
+            device: None,
+            mute: false,
+        });
+        render_rack_wav(&with_none, 3, &wav_empty_block);
+
+        // The pre-mixer golden bytes: the raw graph frames written by the same WAV writer.
+        let frames = rack_frames(&req, 3);
+        write_wav(&reference, &frames, req.fs).expect("write the reference wav");
+
+        let plain = std::fs::read(&wav_none).expect("plain wav");
+        assert_eq!(
+            plain,
+            std::fs::read(&reference).expect("reference wav"),
+            "no mix block = the pure graph frames"
+        );
+        assert_eq!(
+            plain,
+            std::fs::read(&wav_empty_block).expect("empty mix wav"),
+            "source none with default values is the identity"
+        );
+        for path in [&wav_none, &wav_empty_block, &reference] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn rack_render_with_a_bed_matches_hand_computed_mix_into_for_every_law() {
+        let n = 1600u32; // `rack_request()`: no scan values, samples = 1600
+        for (law_idx, law) in [
+            (0.0, owb_dsp::mix::FaderLaw::Linear),
+            (1.0, owb_dsp::mix::FaderLaw::EqualPower),
+            (2.0, owb_dsp::mix::FaderLaw::Smooth),
+        ] {
+            let tag = format!("law{}", law_idx as u32);
+            let wav = scratch(&format!("rack-mix-{tag}.wav"));
+            let reference = scratch(&format!("rack-mix-{tag}-ref.wav"));
+            let bed_path = scratch(&format!("rack-bed-{tag}.wav"));
+            write_bed(&bed_path, 96_000, 3 * n as usize);
+
+            let mut req = rack_request();
+            req.values.insert("mix.gain_a".to_string(), -6.0);
+            req.values.insert("mix.gain_b".to_string(), 0.0);
+            req.values.insert("mix.xfade".to_string(), 0.5);
+            req.values.insert("mix.law".to_string(), law_idx);
+            req.mix = Some(RackMix {
+                source: MixSource::File,
+                path: Some(bed_path.display().to_string()),
+                device: None,
+                mute: false,
+            });
+            render_rack_wav(&req, 3, &wav);
+
+            // Hand-computed expectation: the plain frames through `mix_into` with the same
+            // gains (the registry resolves to the same f32 literals).
+            let bed = MusicBed::load(&bed_path, req.fs).expect("load the bed");
+            let gains = mix_gains(&req.values, true);
+            assert_eq!(
+                gains,
+                owb_dsp::mix::rack_gains(-6.0, 0.0, 0.5, law, true, false),
+                "{law:?}: mix_gains resolves the four ids through the registry"
+            );
+            let mut expected = rack_frames(&req, 3);
+            for (k, frame) in expected.iter_mut().enumerate() {
+                let frame_n = frame.n;
+                let music = bed.frame(k as u64, frame_n).to_vec();
+                mix_into(&mut frame.xy, &music, gains);
+            }
+            write_wav(&reference, &expected, req.fs).expect("write the reference wav");
+
+            let got = std::fs::read(&wav).expect("mixed wav");
+            let want = std::fs::read(&reference).expect("reference wav");
+            assert_eq!(got, want, "{law:?}: post-mix frame must be bit-identical");
+            // The mixed output differs from the plain render (channel A is gained, B summed).
+            let plain = scratch(&format!("rack-mix-{tag}-plain.wav"));
+            render_rack_wav(&rack_request(), 3, &plain);
+            assert_ne!(
+                got,
+                std::fs::read(&plain).expect("plain wav"),
+                "{law:?}: the bed must change the rendered output"
+            );
+            for path in [&wav, &reference, &bed_path, &plain] {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    #[test]
+    fn rack_render_mute_zeroes_the_output() {
+        let bed_path = scratch("rack-mute-bed.wav");
+        write_bed(&bed_path, 96_000, 3 * 1600);
+        for (tag, source) in [("file", MixSource::File), ("none", MixSource::None)] {
+            let wav = scratch(&format!("rack-mute-{tag}.wav"));
+            let mut req = rack_request();
+            req.values.insert("mix.gain_a".to_string(), 0.0);
+            req.values.insert("mix.gain_b".to_string(), 6.0);
+            req.values.insert("mix.xfade".to_string(), 0.5);
+            req.mix = Some(RackMix {
+                source,
+                path: if source == MixSource::File {
+                    Some(bed_path.display().to_string())
+                } else {
+                    None
+                },
+                device: None,
+                mute: true,
+            });
+            render_rack_wav(&req, 3, &wav);
+            let (samples, _) = crate::wav::read_stereo(&wav).expect("read the muted wav");
+            assert!(
+                samples.iter().all(|&s| s == 0.0),
+                "{tag}: mute must write silence (first non-zero: {:?})",
+                samples.iter().find(|&&s| s != 0.0)
+            );
+            let _ = std::fs::remove_file(&wav);
+        }
+        let _ = std::fs::remove_file(&bed_path);
+    }
+
+    #[test]
+    fn rack_render_refuses_a_stream_mix_offline() {
+        let wav = scratch("rack-stream.wav");
+        let mut req = rack_request();
+        req.mix = Some(RackMix {
+            source: MixSource::Stream,
+            path: None,
+            device: Some("alsa:hw:1,0".into()),
+            mute: false,
+        });
+        let opts = RackRenderOptions {
+            request: req,
+            frames: 2,
+            res: 64,
+            look: "scope".to_string(),
+            profile: "ideal-dc".to_string(),
+            exposure: 1.0,
+            bloom: 0.5,
+            halo: 0.3,
+            persistence: 0.04,
+            wav: Some(wav.clone()),
+            video: None,
+        };
+        let err = render_rack(&opts, &mut |_| true).expect_err("a stream cannot be rendered");
+        assert_eq!(
+            err,
+            "rack render: a stream cannot be rendered — choose a file or turn channel B off"
+        );
+        assert!(!wav.exists(), "a refused render leaves no output file");
+    }
+
+    #[test]
+    fn rack_render_mix_file_errors_use_the_rack_wording() {
+        let wav = scratch("rack-badbed.wav");
+        let mono = scratch("rack-mono.wav");
+        write_mono_wav(&mono, 96_000, 256);
+        let missing = "/nonexistent/owb-rack-mix-bed.wav";
+
+        let cases: Vec<(&str, Option<String>, Vec<&str>)> = vec![
+            ("missing path", None, vec!["rack:", "path"]),
+            ("empty path", Some("   ".into()), vec!["rack:", "path"]),
+            (
+                "missing file",
+                Some(missing.into()),
+                vec!["rack: mix file", "cannot read", "owb-rack-mix-bed.wav"],
+            ),
+            (
+                "mono bed",
+                Some(mono.display().to_string()),
+                vec!["rack: mix file", "2-channel"],
+            ),
+        ];
+        for (what, path, needles) in cases {
+            let mut req = rack_request();
+            req.mix = Some(RackMix {
+                source: MixSource::File,
+                path,
+                device: None,
+                mute: false,
+            });
+            let opts = RackRenderOptions {
+                request: req,
+                frames: 1,
+                res: 64,
+                look: "scope".to_string(),
+                profile: "ideal-dc".to_string(),
+                exposure: 1.0,
+                bloom: 0.5,
+                halo: 0.3,
+                persistence: 0.04,
+                wav: Some(wav.clone()),
+                video: None,
+            };
+            let err = render_rack(&opts, &mut |_| true)
+                .expect_err("the bad mix file must fail the render");
+            for needle in needles {
+                assert!(
+                    err.contains(needle),
+                    "{what}: {err:?} must contain {needle:?}"
+                );
+            }
+            assert!(
+                !wav.exists(),
+                "{what}: a failed render leaves no output file"
+            );
+        }
+        let _ = std::fs::remove_file(&mono);
     }
 }

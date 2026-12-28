@@ -6,12 +6,17 @@ does today.
 
 ## Stage output path (D7)
 
-The Stage draws through the app's output-backend seam: `createCanvasSurface(canvas)` in
-`app/web/app.js` returns a surface (`kind: 'window'`) with `present(meta, rgb)`, `clear()` and
-`resize(w, h)`; `enterStage()` creates it as `state.stage.surface`, `applyProjectFrame()` calls
-`present`, and `exitStage()` clears and drops it. Window output is the only surface today — NDI,
-Spout and recording stay out of scope (D7 in `live-design.md`) and would
-be another implementation of the same three methods with no renderer change.
+Stage is an extra target of the preview worker. The preview thread sends
+`[u32 header_len][header JSON][RGBA8]` frames (`surface` `rack` or `project`, or the Stage
+request built from the current surface); `preview-worker.js` registers one `OffscreenCanvas`
+per target (`rack`, `project`, `stage`), draws newest-wins once per animation frame and posts
+`{type:'drawn', frame, drawMs, targets}` back. The Stage surface is the plate ground
+`#stageView` with the 590×602 `#stageTube`, the 512×512 `#stageScreen`/`#stageCanvas` and the
+`#stageHud` / `#stageTag` / `#stageHint` / `#stageErr` overlays; entering Stage registers the
+`stage` target (the request carries `['project','stage']` from SEQ or `['rack','stage']` from
+Rack), and the canvas is contain-fitted in the glass. Window output is the only surface today
+— NDI, Spout and recording stay out of scope (D7 in `live-design.md`) and would be another
+presenter/worker target with no renderer change.
 
 ## Morph and 3D geometry
 
@@ -137,8 +142,11 @@ a variant `cam` group interpolates only its overridden `cam.*` slots per frame.
   descriptor); transform rows are emitted as absolute `Set` writes for all 12 `xform.*`
   ids from `transform_params`, so motion off restores the base transform. Writes are
   batched per node and skipped when unchanged. `motion.*` ids resolve to
-  `ParamTarget::Motion` (scene-state fields, not graph params) and are not routed by the
-  engine yet.
+  `ParamTarget::Motion` (scene-state fields, not graph params); the engine folds
+  `motion.amp` / `motion.period_beats` / `motion.phase` into the scene's `OscMotion`,
+  selects the `MOTION_PRESETS` bundle by rounded index for `motion.preset` and carries the
+  resulting `MotionSpec` into the frame, while `motion.loop` stays a preview loop length
+  (frames) with no effect on a scanned frame.
 
 ### CLI `--param id=value`
 

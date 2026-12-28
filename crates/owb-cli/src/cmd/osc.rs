@@ -477,6 +477,9 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
         music: None,
     };
     let outcome = pipeline::render(&project, &args.input, &request, Subject::Oscillation)?;
+    for note in &outcome.mix_notes {
+        eprintln!("{note}");
+    }
 
     Ok(Summary {
         file: args.input,

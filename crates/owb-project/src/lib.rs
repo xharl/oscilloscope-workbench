@@ -15,6 +15,8 @@
 //! [`check_imports`] on open, so a missing asset is an error rather than a blank beat
 //! (issue #90).
 
+pub mod cc;
+pub mod cue_edit;
 pub mod engine;
 pub mod motion;
 pub mod osc;
@@ -29,11 +31,14 @@ pub mod trigger;
 
 use std::path::Path;
 
+pub use cc::{
+    apply_cc_overrides, is_reserved_cc, validate_cc_bindings, CcBinding, RESERVED_MIXER_CCS,
+};
 pub use engine::{blend_frames, ProjectEngine};
 pub use motion::{MotionPreset, MotionSpec, MotionTrack, TrackMode, TrackSource};
 pub use osc::{
-    parse_osc, to_osc_json, MotionMode, OscCamera, OscCameraMode, OscFile, OscLook, OscMotion,
-    Oscillation, OSC_FORMAT,
+    parse_osc, to_osc_json, MixLaw, MixSource, MotionMode, OscCamera, OscCameraMode, OscFile,
+    OscLook, OscMix, OscMotion, Oscillation, OSC_FORMAT,
 };
 pub use project::{
     oscillation_samples_per_frame, parse_project, to_project_json, AudioBand, AudioKind,
@@ -112,14 +117,74 @@ pub fn check_imports(project: &Project) -> Result<(), String> {
     Ok(())
 }
 
+/// Resolve every file-backed mixer bed path (`OscMix.path`) of `project` against `base_dir`.
+///
+/// The mixer bed follows the import asset rule ([`resolve_import_paths`]): a relative path
+/// resolves against the document's directory (with the trailing sub-path fallback of
+/// `owb_graph::modules::find_import_path`), an absolute path is left alone, and a non-`file`
+/// source has no path to resolve. Calling it twice is the same as calling it once.
+pub fn resolve_mix_paths(project: &mut Project, base_dir: &Path) {
+    for osc in &mut project.oscillations {
+        let Some(mix) = osc.mix.as_mut() else {
+            continue;
+        };
+        if mix.source != MixSource::File {
+            continue;
+        }
+        let Some(path) = mix.path.as_deref() else {
+            continue;
+        };
+        if path.trim().is_empty() {
+            continue;
+        }
+        mix.path = Some(find_import_path(path, base_dir));
+    }
+}
+
+/// Check that every file-backed mixer bed (`OscMix.source = file`) of `project` reads as a
+/// stereo WAV, and report the first failure naming the oscillation.
+///
+/// The bed is checked when the document is prepared — the same open-time rule imports
+/// follow — so a missing, unreadable or non-stereo bed is a load error instead of a silent
+/// channel B. The probe reads the WAV header only ([`owb_audio::music::check_stereo`]): a
+/// long bed is decoded once, when a frame actually mixes it, not on every open/save.
+pub fn check_mix_beds(project: &Project) -> Result<(), String> {
+    for osc in &project.oscillations {
+        let Some(mix) = &osc.mix else {
+            continue;
+        };
+        if mix.source != MixSource::File {
+            continue;
+        }
+        let Some(path) = mix.path.as_deref().filter(|path| !path.trim().is_empty()) else {
+            return Err(format!(
+                "oscillation {:?}: mix.source is \"file\" but mix.path is empty",
+                osc.name
+            ));
+        };
+        owb_audio::music::check_stereo(Path::new(path)).map_err(|err| {
+            format!(
+                "oscillation {:?}: mix file {path:?}: cannot read: {err}",
+                osc.name
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// [`resolve_import_paths`] then [`check_imports`]: the one call a loader makes on an
 /// opened document, so its asset paths resolve against the file and a bad one is an error
 /// rather than a blank beat (issue #90).
 ///
+/// The oscillation mixer's file bed follows the same rule ([`resolve_mix_paths`] then
+/// [`check_mix_beds`]): a missing or non-stereo bed fails the load naming the oscillation.
+///
 /// `base_dir` is the document's directory; see [`resolve_import_paths`].
 pub fn prepare_project(project: &mut Project, base_dir: &Path) -> Result<(), String> {
     resolve_import_paths(project, base_dir);
-    check_imports(project)
+    resolve_mix_paths(project, base_dir);
+    check_imports(project)?;
+    check_mix_beds(project)
 }
 
 #[cfg(test)]
@@ -328,5 +393,131 @@ mod tests {
             ),
             "the error names the path as written, under the document: {err}"
         );
+    }
+
+    /// Write a minimal 16-bit PCM WAV with `channels` channels and `pairs` sample frames.
+    fn write_wav(path: &std::path::Path, channels: u16, rate: u32, pairs: usize) {
+        let data_len = pairs * usize::from(channels) * 2;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+        out.extend_from_slice(&(channels * 2).to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for i in 0..pairs {
+            let v = (((i % 97) as i32) - 48) * 64;
+            for channel in 0..usize::from(channels) {
+                let sample = if channel == 0 { v } else { -v };
+                out.extend_from_slice(&(sample as i16).to_le_bytes());
+            }
+        }
+        std::fs::write(path, out).expect("write the wav");
+    }
+
+    /// A one-oscillation project whose oscillation carries `mix`; one cue, 4 beats.
+    fn mix_project(mix: Option<OscMix>) -> crate::Project {
+        // A minimal text → fit → scan graph, the same shape the import fixtures use.
+        let mut graph = owb_graph::Graph::new();
+        let t = graph.add_node(owb_graph::Node::new("t", "text").with_text("A"));
+        let fit = graph.add_node(owb_graph::Node::new("fit", "fit"));
+        let scan = graph.add_node(owb_graph::Node::new("scan", "scan").with_params(vec![128.0]));
+        graph.connect((t, 0), (fit, 0));
+        graph.connect((fit, 0), (scan, 0));
+        let mut osc = crate::Oscillation::new("intro", graph);
+        osc.mix = mix;
+        let mut project = crate::Project::new("mix");
+        project.oscillations = vec![osc];
+        project.cues = vec![crate::Cue::new("intro", 4.0, crate::Transition::cut())];
+        project
+    }
+
+    #[test]
+    fn prepare_project_resolves_the_mix_bed_and_checks_it_reads() {
+        let dir = Dir::new("mix-bed");
+        write_wav(&dir.path.join("bed.wav"), 2, 96_000, 512);
+        let mut project = mix_project(Some(OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            law: crate::MixLaw::Smooth,
+            gain_b: -1.9,
+            xfade: 0.25,
+            ..OscMix::default()
+        }));
+        prepare_project(&mut project, &dir.path)
+            .expect("a stereo bed beside the document resolves and reads");
+        let resolved = project.oscillations[0]
+            .mix
+            .as_ref()
+            .and_then(|mix| mix.path.clone())
+            .expect("the mix keeps its path");
+        assert_eq!(
+            resolved,
+            dir.path.join("bed.wav").to_string_lossy().to_string(),
+            "the relative path resolves against the document directory"
+        );
+        // Resolving twice is the same as resolving once.
+        let mut again = project.clone();
+        prepare_project(&mut again, &dir.path).expect("resolve twice");
+        assert_eq!(
+            again.oscillations[0].mix.as_ref().unwrap().path,
+            Some(resolved)
+        );
+
+        // A non-file source has no bed to check.
+        let mut stream = mix_project(Some(OscMix {
+            source: MixSource::Stream,
+            device: Some("alsa:hw:1,0".into()),
+            ..OscMix::default()
+        }));
+        prepare_project(&mut stream, &dir.path).expect("a stream mix needs no bed");
+        let mut none = mix_project(Some(OscMix::default()));
+        prepare_project(&mut none, &dir.path).expect("a default mix needs no bed");
+    }
+
+    #[test]
+    fn prepare_project_rejects_a_missing_or_non_stereo_mix_bed_naming_the_oscillation() {
+        let dir = Dir::new("mix-missing");
+        let mut project = mix_project(Some(OscMix {
+            source: MixSource::File,
+            path: Some("missing.wav".into()),
+            ..OscMix::default()
+        }));
+        let err =
+            prepare_project(&mut project, &dir.path).expect_err("a missing bed must fail the load");
+        assert!(err.contains("oscillation \"intro\""), "{err}");
+        assert!(err.contains("mix file"), "{err}");
+        assert!(err.contains("missing.wav"), "{err}");
+        assert!(err.contains("cannot read"), "{err}");
+
+        // A mono WAV is not a stereo bed: the load fails naming the oscillation.
+        write_wav(&dir.path.join("mono.wav"), 1, 96_000, 128);
+        let mut project = mix_project(Some(OscMix {
+            source: MixSource::File,
+            path: Some("mono.wav".into()),
+            ..OscMix::default()
+        }));
+        let err =
+            prepare_project(&mut project, &dir.path).expect_err("a mono bed must fail the load");
+        assert!(err.contains("oscillation \"intro\""), "{err}");
+        assert!(err.contains("mono.wav"), "{err}");
+        assert!(err.contains("2-channel"), "{err}");
+
+        // An empty path is refused rather than reported as an unreadable file.
+        let mut project = mix_project(Some(OscMix {
+            source: MixSource::File,
+            path: Some("   ".into()),
+            ..OscMix::default()
+        }));
+        let err = prepare_project(&mut project, &dir.path).expect_err("an empty path must fail");
+        assert!(err.contains("oscillation \"intro\""), "{err}");
+        assert!(err.contains("mix.path"), "{err}");
     }
 }

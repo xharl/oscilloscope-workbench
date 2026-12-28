@@ -517,6 +517,7 @@ mod tests {
         /// (bend / twist / taper / spherize), not a parameter slot inside a node.
         /// - `inst.*` are instrument-voice parameters (gain, glide, keytrack,
         /// deflection, pitch_mode) on `owb-instrument`; they have no graph node.
+        /// - `mix.*` are mixer gains / law (post-scan audio); no graph node.
         const NON_GRAPH_IDS: &[&str] = &[
             "warp.kind",
             "inst.gain",
@@ -524,6 +525,10 @@ mod tests {
             "inst.keytrack",
             "inst.deflection",
             "inst.pitch_mode",
+            "mix.gain_a",
+            "mix.gain_b",
+            "mix.xfade",
+            "mix.law",
         ];
 
         let graph = full_stack();
@@ -596,7 +601,7 @@ mod tests {
             }
         }
         assert_eq!(
-            total, 43,
+            total, 47,
             "the Signal-class table changed: classify every new id in this test"
         );
         assert_eq!(

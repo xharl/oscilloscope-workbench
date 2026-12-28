@@ -1,0 +1,1694 @@
+//! The Rack's audible play thread: one paced worker renders the Rack frame loop,
+//! mixes channel B into it and feeds the configured audio output (`owb-rack-play`).
+//!
+//! The thread is the live twin of the offline Rack render (`owb_cli::api::render_rack`):
+//! frame `k` is [`rack_graph`] built at `req.frame = k`, compiled, evaluated at
+//! `FrameCtx::new(k, n, fs)`, mixed with [`mix_gains`] (channel A is the generator, channel
+//! B a stereo WAV bed) through a 5 ms [`RampedGains`] ramp, then written to the output
+//! sink — `CpalSink`, whose SPSC ring paces the producer and whose stereo-linked resampler
+//! matches the device rate, or `NullSink` in `dry` mode for host-free tests. The frame loop
+//! is `k = 0, 1, 2, …` continuously: the Rack has no stop bar.
+//!
+//! # Snapshot, mute, status
+//!
+//! `rack_play_start` prepares the run (validates the request, loads the bed, compiles the
+//! first frame) and opens the device before anything runs: a refusal (bad bed, unknown
+//! device, a `stream` source) is its `Err` and no thread is left behind.
+//! `rack_play_update` swaps the request snapshot; the thread adopts it at the next frame
+//! boundary (the graph recompiles when its JSON changes; a gain/fader/law change only
+//! retargets the ramp). `rack_play_mute` is the live mute flag the loop reads each frame:
+//! the gain target goes to zero through the same 5 ms ramp and the frame counter keeps
+//! rising, so un-muting is instant. `RackMix.mute` on the start request seeds the flag (a
+//! document saved muted starts muted).
+//!
+//! `rack_play_status` returns [`RackPlayStatus`]: `running`, `muted`, `dry`, `device`,
+//! `fs`, `n`, `fps`, `frame` (the last rendered absolute frame index), `frames` (frames
+//! rendered since start), `bufferedMs` (device ring fill), `dropouts` (frames the sink
+//! refused), `underruns` (device underrun samples), `error` (a run that ended by itself)
+//! and the `mix` echo (`source`, `gainA` / `gainB` in dB, `xfade`, `law`, `file`, `device`,
+//! `bufferedMs`, `underruns`, `overruns`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tauri::State;
+
+use owb_audio::cpal_sink::CpalSink;
+use owb_audio::device::{AudioSink, NullSink};
+use owb_audio::music::MusicBed;
+use owb_core::frame::Frame;
+use owb_dsp::mix::{MixGains, RampedGains};
+use owb_graph::{FrameCtx, Plan, Registry};
+use owb_project::osc::MixSource;
+use owb_project::rack::{frame_samples, mix_gains, rack_graph, RackRequest};
+use owb_project::apply_cc_overrides;
+
+use crate::CcRuntime;
+
+/// Gain ramp length for a live gain/law/mute change, milliseconds (`RampedGains`).
+const RAMP_MS: f64 = 5.0;
+/// Cushion the real device is prefilled with before the deadline pacing starts (the live
+/// transport's `--lead-ms` default): a render hiccup cannot drain the ring to silence.
+const LEAD_S: f64 = 0.1;
+/// Longest `rack_play_start` waits for the thread to prepare the run and open the device.
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest one frame write waits for ring room before the device is declared wedged.
+const RING_WAIT: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// Wire types
+
+/// `rack_play_start` options (camelCase from the webview; every field optional).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RackPlayOptions {
+    /// cpal output device id or name; absent = the host's default output device.
+    pub device: Option<String>,
+    /// Render and discard every frame through a `NullSink` (no device, host-free tests).
+    pub dry: bool,
+    /// First absolute frame index of the run; absent = `0`.
+    pub from_frame: Option<u64>,
+}
+
+/// The mixer state the running thread echoes in [`RackPlayStatus::mix`].
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RackPlayMix {
+    /// Channel B source (`none` | `file` | `stream`).
+    pub source: String,
+    /// Channel A gain in dB (the resolved `mix.gain_a` registry value).
+    pub gain_a: f64,
+    /// Channel B gain in dB (the resolved `mix.gain_b` registry value).
+    pub gain_b: f64,
+    /// Crossfade position `0..=1` (the resolved `mix.xfade` registry value).
+    pub xfade: f64,
+    /// Crossfade law name (`linear` | `equal_power` | `smooth`).
+    pub law: String,
+    /// The stereo WAV bed path when `source = file`.
+    pub file: Option<String>,
+    /// The input device id when `source = stream`.
+    pub device: Option<String>,
+    /// Buffer fill of the capture stream in ms (0: no capture in this build).
+    pub buffered_ms: f64,
+    /// Capture underruns (0: no capture in this build).
+    pub underruns: u64,
+    /// Capture overruns (0: no capture in this build).
+    pub overruns: u64,
+}
+
+impl Default for RackPlayMix {
+    fn default() -> Self {
+        Self {
+            source: MixSource::None.name().to_string(),
+            gain_a: 0.0,
+            gain_b: 0.0,
+            xfade: 0.0,
+            law: "smooth".to_string(),
+            file: None,
+            device: None,
+            buffered_ms: 0.0,
+            underruns: 0,
+            overruns: 0,
+        }
+    }
+}
+
+/// The running Rack player as `rack_play_status` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RackPlayStatus {
+    /// The play thread is alive (a stopped run keeps its last snapshot).
+    pub running: bool,
+    /// The live mute flag (the `M` key's; seeded from `mix.mute` at start).
+    pub muted: bool,
+    /// The run renders through a null sink (no audio device).
+    pub dry: bool,
+    /// The opened device (`"name" (id)`), `None` in dry mode or before a run.
+    pub device: Option<String>,
+    /// Sample rate of the frame stream, Hz.
+    pub fs: f64,
+    /// Samples per frame of the run.
+    pub n: u32,
+    /// Frame rate of the loop (`fs / n`), frames per second.
+    pub fps: f64,
+    /// The last rendered absolute frame index (the start frame before the first frame).
+    pub frame: u64,
+    /// Frames rendered since the run started.
+    pub frames: u64,
+    /// Device ring fill in milliseconds (`0` in dry mode).
+    pub buffered_ms: f64,
+    /// Frames the output sink refused because the ring was full (`0` in dry mode).
+    pub dropouts: u64,
+    /// Device underrun samples since the run started (`0` in dry mode).
+    pub underruns: u64,
+    /// A run that ended by itself leaves its error here; a `rack_play_update` snapshot
+    /// the runner refused (a bad bed path, a `stream` source) is reported here too while
+    /// the last good request keeps playing. `None` while healthy.
+    pub error: Option<String>,
+    /// The mixer state in force for the run.
+    pub mix: RackPlayMix,
+}
+
+impl Default for RackPlayStatus {
+    fn default() -> Self {
+        Self {
+            running: false,
+            muted: false,
+            dry: false,
+            device: None,
+            fs: 0.0,
+            n: 0,
+            fps: 0.0,
+            frame: 0,
+            frames: 0,
+            buffered_ms: 0.0,
+            dropouts: 0,
+            underruns: 0,
+            error: None,
+            mix: RackPlayMix::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure helpers
+
+/// Lock `mutex`, recovering from a poisoned lock instead of treating it as absent: a
+/// panicked holder leaves a valid snapshot behind, and reporting a stopped run on a live
+/// player (or silently dropping a `rack_play_update`) is worse than reading it.
+fn lock_slot<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+#[inline]
+fn finite(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// Mix channel B (`music`, interleaved L/R) into `xy` (interleaved X/Y) sample by sample
+/// through the gain ramp. The arithmetic is [`owb_dsp::mix::mix_into`]'s, with the gains
+/// taken from [`RampedGains::next`] per sample: once the ramp has settled the two are
+/// bit-identical. A short `music` slice plays the shape alone from its end; non-finite
+/// samples read as silence.
+fn mix_ramped(xy: &mut [f32], music: &[f32], ramped: &mut RampedGains) {
+    let pairs = xy.len() / 2;
+    let mpairs = music.len() / 2;
+    for i in 0..pairs {
+        let gains = ramped.next().sanitised();
+        let sx = finite(xy[2 * i]);
+        let sy = finite(xy[2 * i + 1]);
+        let (ml, mr) = if i < mpairs {
+            (finite(music[2 * i]), finite(music[2 * i + 1]))
+        } else {
+            (0.0, 0.0)
+        };
+        xy[2 * i] = sx * gains.shape[0] + ml * gains.music[0];
+        xy[2 * i + 1] = sy * gains.shape[1] + mr * gains.music[1];
+    }
+}
+
+/// The mixer state a request carries, resolved through the registry specs: the `mix`
+/// echo of [`RackPlayStatus`]. Gains are the dB registry values (the document's units).
+/// `values` is the tick's registry map with the CC overrides applied.
+fn mix_echo(request: &RackRequest, values: &BTreeMap<String, f64>) -> RackPlayMix {
+    let mix = request.mix.as_ref();
+    let source = mix.map_or(MixSource::None, |m| m.source);
+    let table = owb_params::table::registry();
+    let value = |id: &str, default: f64| -> f64 {
+        let raw = values.get(id).copied().unwrap_or(default);
+        match table.get(id) {
+            Some(spec) => owb_params::resolve(spec, raw),
+            None => raw,
+        }
+    };
+    let gain_a = value("mix.gain_a", 0.0);
+    let gain_b = value("mix.gain_b", 0.0);
+    let xfade = value("mix.xfade", 0.0);
+    let laws = owb_params::table::MIX_LAWS;
+    let law_idx = value("mix.law", 2.0)
+        .round()
+        .clamp(0.0, (laws.len().saturating_sub(1)) as f64) as usize;
+    let law = laws.get(law_idx).copied().unwrap_or("smooth").to_string();
+    RackPlayMix {
+        source: source.name().to_string(),
+        gain_a,
+        gain_b,
+        xfade,
+        law,
+        file: mix
+            .and_then(|m| m.path.clone())
+            .filter(|path| !path.trim().is_empty()),
+        device: mix.and_then(|m| m.device.clone()),
+        ..RackPlayMix::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The frame loop core (deterministic, no device, no thread)
+
+/// One Rack play run's frame loop without a device or a thread: the snapshot, the plan
+/// cache, the bed cache, the gain ramp and the frame counter. The play thread and the
+/// tests both drive it, so the tested path is the path that plays.
+pub(crate) struct RackRunner {
+    /// The current request snapshot (its `frame` is ignored: the loop owns `k`).
+    request: RackRequest,
+    /// Samples per frame of the current snapshot (`frame_samples`).
+    n: u32,
+    /// Sample rate of the frame stream, Hz (`request.fs`).
+    fs: f64,
+    /// Next absolute frame index to render.
+    next_frame: u64,
+    /// Last rendered absolute frame index (the start frame before the first frame).
+    last_frame: u64,
+    /// Frames rendered since `prepare`.
+    frames: u64,
+    /// Live mute flag: `true` makes the gain target all zeros.
+    muted: bool,
+    /// Channel B source of the current snapshot.
+    source: MixSource,
+    /// Channel B path of the current snapshot (`source = file`).
+    mix_file: Option<String>,
+    /// Channel B input device of the current snapshot (`source = stream`).
+    mix_device: Option<String>,
+    /// The loaded stereo WAV bed with the path and stream rate it was loaded for
+    /// (`(path, fs bits, bed)`): a rate change reloads it, like the project engine's
+    /// `mix_bed_for`.
+    bed: Option<(String, u64, MusicBed)>,
+    /// The 5 ms gain ramp.
+    gains: RampedGains,
+    /// The compiled plan and the graph JSON it was compiled from.
+    plan: Option<Plan>,
+    graph_key: Option<String>,
+    registry: Registry,
+    /// Registry values of the current snapshot with the CC bindings applied at the top
+    /// of the frame (the graph and the mixer gains both read these).
+    values_eff: BTreeMap<String, f64>,
+    /// MIDI CC runtime shared with the app's MIDI-IN input (`None` = no CC control).
+    cc: Option<CcRuntime>,
+}
+
+impl RackRunner {
+    /// Validate `request`, load its channel-B bed and compile the first frame at
+    /// `from_frame`: everything a run needs except the device.
+    #[cfg(test)]
+    fn prepare(request: RackRequest, from_frame: u64) -> Result<Self, String> {
+        Self::prepare_with_cc(request, from_frame, None)
+    }
+
+    /// [`RackRunner::prepare`] with the app's MIDI CC runtime: the bound CCs override
+    /// the registry values at every frame boundary (the graph and the mixer gains follow
+    /// — a gain/law change through the existing 5 ms ramp, a signal change at the frame
+    /// boundary).
+    fn prepare_with_cc(
+        request: RackRequest,
+        from_frame: u64,
+        cc: Option<CcRuntime>,
+    ) -> Result<Self, String> {
+        let muted = request.mix.as_ref().is_some_and(|mix| mix.mute);
+        let mut runner = Self {
+            request: request.clone(),
+            n: 0,
+            fs: 0.0,
+            next_frame: from_frame,
+            last_frame: from_frame,
+            frames: 0,
+            muted,
+            source: MixSource::None,
+            mix_file: None,
+            mix_device: None,
+            bed: None,
+            gains: RampedGains::new(MixGains::SHAPE_ONLY, 1),
+            plan: None,
+            graph_key: None,
+            registry: Registry::builtin(),
+            values_eff: request.values.clone(),
+            cc,
+        };
+        runner.adopt(request)?;
+        let ramp = runner.ramp_samples();
+        let target = runner.target_gains();
+        runner.gains = RampedGains::new(target, ramp);
+        runner.compile_for(from_frame)?;
+        Ok(runner)
+    }
+
+    /// Swap the request snapshot for the next frame: validate the mixer block, load a
+    /// new bed and adopt the new frame size / sample rate. Gains, fader, law and source
+    /// changes take effect through the ramp at the next `next_frame`.
+    fn update(&mut self, request: RackRequest) -> Result<(), String> {
+        self.adopt(request)
+    }
+
+    /// Sample the shared CC tap at the top of the frame: clone the snapshot's registry
+    /// values and let `apply_cc_overrides` write the bound CCs' resolved values into
+    /// them (no lock held across the render; the tap itself is lock-free).
+    fn sample_cc(&mut self) {
+        let mut values = self.request.values.clone();
+        if let Some(cc) = &self.cc {
+            let bindings = cc.bindings();
+            if !bindings.is_empty() {
+                apply_cc_overrides(&mut values, bindings.as_slice(), cc.tap());
+            }
+        }
+        self.values_eff = values;
+    }
+
+    fn adopt(&mut self, request: RackRequest) -> Result<(), String> {
+        let fs = request.fs;
+        if !fs.is_finite() || fs <= 0.0 {
+            return Err(format!(
+                "rack: sample rate fs must be finite and > 0, got {fs}"
+            ));
+        }
+        let n = frame_samples(&request);
+        if n == 0 {
+            return Err("rack: samples per frame must be at least 1".to_string());
+        }
+        let mix = request.mix.clone();
+        let source = mix.as_ref().map_or(MixSource::None, |m| m.source);
+        let mix_file = mix.as_ref().and_then(|m| m.path.clone());
+        let mix_device = mix.as_ref().and_then(|m| m.device.clone());
+        match source {
+            MixSource::None => self.bed = None,
+            MixSource::Stream => {
+                return Err(
+                    "rack: stream input is not available — choose a file or turn channel B off"
+                        .to_string(),
+                )
+            }
+            MixSource::File => {
+                let path = mix_file.as_deref().map(str::trim).unwrap_or("");
+                if path.is_empty() {
+                    return Err("rack: mix file path is empty".to_string());
+                }
+                let cached = matches!(
+                    &self.bed,
+                    Some((cached_path, cached_fs, _))
+                        if cached_path == path && *cached_fs == fs.to_bits()
+                );
+                if !cached {
+                    let bed = MusicBed::load(Path::new(path), fs)
+                        .map_err(|err| format!("rack: mix file {err}"))?;
+                    self.bed = Some((path.to_string(), fs.to_bits(), bed));
+                }
+            }
+        }
+        let fs_changed = (self.fs - fs).abs() > 1.0e-9;
+        self.n = n;
+        self.fs = fs;
+        self.source = source;
+        self.mix_file = mix_file;
+        self.mix_device = mix_device;
+        self.request = request;
+        if fs_changed {
+            let current = self.gains.current();
+            let ramp = self.ramp_samples();
+            self.gains = RampedGains::new(current, ramp);
+        }
+        self.sample_cc();
+        Ok(())
+    }
+
+    /// Rebuild and compile the graph when its JSON differs from the cached plan. The
+    /// Rack graph bakes motion at the frame's beat, so a motion preset changes the JSON
+    /// per frame (compiled per frame, like the offline render); a static snapshot
+    /// compiles once.
+    fn compile_for(&mut self, frame: u64) -> Result<(), String> {
+        let mut req = self.request.clone();
+        req.frame = frame;
+        req.values = self.values_eff.clone();
+        let graph = rack_graph(&req)?;
+        let json = graph
+            .to_json()
+            .map_err(|err| format!("rack: graph JSON: {err}"))?;
+        if self.graph_key.as_deref() != Some(json.as_str()) {
+            let plan = graph
+                .compile(&self.registry)
+                .map_err(|err| format!("rack: cannot compile the rack graph: {err}"))?;
+            self.plan = Some(plan);
+            self.graph_key = Some(json);
+        }
+        Ok(())
+    }
+
+    /// Render the next frame (post-mix, through the 5 ms ramp) and advance the counter.
+    fn next_frame(&mut self) -> Result<Frame, String> {
+        let k = self.next_frame;
+        let n = self.n;
+        let fs = self.fs;
+        // Top of the frame: sample the lock-free CC tap and apply the bindings to the
+        // registry values before the graph and the mixer gains are built.
+        self.sample_cc();
+        self.compile_for(k)?;
+        let plan = self
+            .plan
+            .as_mut()
+            .ok_or_else(|| "rack: no compiled graph".to_string())?;
+        let ctx = FrameCtx::new(k, n, fs);
+        let mut frame = plan
+            .eval_frame(&ctx)
+            .map_err(|err| format!("frame {k}: {err}"))?;
+        let target = self.target_gains();
+        // A ramp in flight keeps its target across frames: only a changed target
+        // restarts the 5 ms ramp (from where it got to).
+        if self.gains.target() != target {
+            self.gains.set(target);
+        }
+        let music: &[f32] = match (&self.source, self.bed.as_ref()) {
+            (MixSource::File, Some((_, _, bed))) => bed.frame(k, frame.n),
+            _ => &[],
+        };
+        mix_ramped(&mut frame.xy, music, &mut self.gains);
+        self.last_frame = k;
+        self.next_frame = k + 1;
+        self.frames += 1;
+        Ok(frame)
+    }
+
+    fn ramp_samples(&self) -> u32 {
+        if self.fs > 0.0 {
+            ((self.fs * RAMP_MS / 1000.0).round().max(1.0)) as u32
+        } else {
+            1
+        }
+    }
+
+    /// The mixer gains in force for the current snapshot and mute flag: all zeros while
+    /// muted, else `rack::mix_gains` over the registry values (channel B only when a
+    /// file is present).
+    fn target_gains(&self) -> MixGains {
+        if self.muted {
+            MixGains::new([0.0, 0.0], [0.0, 0.0])
+        } else {
+            mix_gains(&self.values_eff, self.source == MixSource::File)
+        }
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+
+    fn muted(&self) -> bool {
+        self.muted
+    }
+
+    fn fps(&self) -> f64 {
+        if self.n > 0 {
+            self.fs / f64::from(self.n)
+        } else {
+            0.0
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sink + thread
+
+/// The play loop's output: the real cpal device or the host-free null sink.
+enum RackSink {
+    Dry(NullSink),
+    Live(CpalSink),
+}
+
+impl RackSink {
+    fn device_label(&self) -> Option<String> {
+        match self {
+            RackSink::Dry(_) => None,
+            RackSink::Live(sink) => {
+                Some(format!("{:?} ({})", sink.device_name(), sink.device_id()))
+            }
+        }
+    }
+
+    /// Ring fill in milliseconds (`0` in dry mode).
+    fn buffered_ms(&self) -> f64 {
+        match self {
+            RackSink::Dry(_) => 0.0,
+            RackSink::Live(sink) => {
+                let rate = f64::from(sink.sample_rate());
+                if rate <= 0.0 {
+                    0.0
+                } else {
+                    sink.queued_samples() as f64 / (2.0 * rate) * 1000.0
+                }
+            }
+        }
+    }
+
+    fn dropouts(&self) -> u64 {
+        match self {
+            RackSink::Dry(_) => 0,
+            RackSink::Live(sink) => sink.rejected_full(),
+        }
+    }
+
+    fn underruns(&self) -> u64 {
+        match self {
+            RackSink::Dry(_) => 0,
+            RackSink::Live(sink) => sink.underrun_samples(),
+        }
+    }
+
+    fn close(&mut self) {
+        match self {
+            RackSink::Dry(sink) => sink.close(),
+            RackSink::Live(sink) => sink.close(),
+        }
+    }
+}
+
+/// Why one frame write stopped: the run is shutting down, or the device failed.
+enum RackPushError {
+    Stopped,
+    Failed(String),
+}
+
+/// Queue one frame on the sink: the null sink takes it directly; the device sink waits
+/// for ring room instead of failing when the producer runs ahead of the callback (the
+/// live transport's rule), giving up only on a stop or a device that stopped draining.
+fn push_rack_frame(
+    sink: &mut RackSink,
+    frame: &Frame,
+    stop: &AtomicBool,
+) -> Result<(), RackPushError> {
+    match sink {
+        RackSink::Dry(sink) => sink
+            .write(frame)
+            .map_err(|err| RackPushError::Failed(format!("rack: cannot write the frame: {err}"))),
+        RackSink::Live(sink) => {
+            let need = sink.slots_for(frame.n as usize);
+            if need > sink.ring_capacity_samples() {
+                return Err(RackPushError::Failed(format!(
+                    "rack: one frame needs {need} ring slots but the ring holds {}",
+                    sink.ring_capacity_samples()
+                )));
+            }
+            let deadline = Instant::now() + RING_WAIT;
+            while sink.queued_samples() + need > sink.ring_capacity_samples() {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(RackPushError::Stopped);
+                }
+                if Instant::now() >= deadline {
+                    return Err(RackPushError::Failed(format!(
+                        "rack: the audio device stopped draining (queued {} of {} samples); \
+                         last error: {:?}",
+                        sink.queued_samples(),
+                        sink.ring_capacity_samples(),
+                        sink.last_error()
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            sink.write(frame).map_err(|err| {
+                RackPushError::Failed(format!("rack: cannot write to the device: {err}"))
+            })
+        }
+    }
+}
+
+/// Open the run's sink: `NullSink` in dry mode, else the configured (or default) cpal
+/// output at the stream's sample rate in stereo. The error names the device, the way the
+/// live transport's refusal does.
+fn open_sink(fs: f64, options: &RackPlayOptions) -> Result<RackSink, String> {
+    if options.dry {
+        let mut sink = NullSink::default();
+        sink.open(fs, 2)
+            .map_err(|err| format!("rack: cannot open the null sink: {err}"))?;
+        return Ok(RackSink::Dry(sink));
+    }
+    let mut sink = CpalSink::new();
+    if let Some(device) = options
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+    {
+        sink = sink.with_device(device.to_string());
+    }
+    if let Err(err) = sink.open(fs, 2) {
+        let label = options
+            .device
+            .as_deref()
+            .map(|device| format!("device {device:?}"))
+            .unwrap_or_else(|| "the default output device".to_string());
+        return Err(format!(
+            "rack: cannot open audio output at {fs} Hz stereo on {label}: {err}"
+        ));
+    }
+    Ok(RackSink::Live(sink))
+}
+
+/// The play thread's shared state: the stop flag, the live mute flag, the request
+/// snapshot `rack_play_update` leaves for the next frame boundary, and the snapshot the
+/// UI polls.
+struct RackPlayShared {
+    stop: AtomicBool,
+    muted: AtomicBool,
+    pending: Mutex<Option<RackRequest>>,
+    status: Mutex<RackPlayStatus>,
+}
+
+fn publish_status(shared: &RackPlayShared, status: RackPlayStatus) {
+    if let Ok(mut slot) = shared.status.lock() {
+        *slot = status;
+    }
+}
+
+/// The error a `rack_play_start` whose thread never completed its ready handshake reports:
+/// a dead thread is not shown as a 15-second timeout.
+fn rack_start_failure(error: &mpsc::RecvTimeoutError, timeout: Duration) -> String {
+    match error {
+        mpsc::RecvTimeoutError::Timeout => format!(
+            "rack: the play thread did not start within {} s",
+            timeout.as_secs()
+        ),
+        mpsc::RecvTimeoutError::Disconnected => {
+            "rack: the play thread exited before it started (a panic in the audio backend?)"
+                .to_string()
+        }
+    }
+}
+
+/// Build a status snapshot from the runner and the sink counters.
+fn runner_status(
+    runner: &RackRunner,
+    running: bool,
+    dry: bool,
+    device: Option<String>,
+    buffered_ms: f64,
+    dropouts: u64,
+    underruns: u64,
+    error: Option<String>,
+) -> RackPlayStatus {
+    RackPlayStatus {
+        running,
+        muted: runner.muted(),
+        dry,
+        device,
+        fs: runner.fs,
+        n: runner.n,
+        fps: runner.fps(),
+        frame: runner.last_frame,
+        frames: runner.frames,
+        buffered_ms,
+        dropouts,
+        underruns,
+        error,
+        mix: mix_echo(&runner.request, &runner.values_eff),
+    }
+}
+
+/// One play run's thread: prepare the runner and open the sink (reporting any refusal
+/// through `ready` before the loop starts), then render and write frame `k` on the frame
+/// grid until stopped.
+fn rack_play_thread(
+    request: RackRequest,
+    options: RackPlayOptions,
+    shared: Arc<RackPlayShared>,
+    ready: mpsc::Sender<Result<RackPlayStatus, String>>,
+    cc: Option<CcRuntime>,
+) {
+    let from_frame = options.from_frame.unwrap_or(0);
+    let mut runner = match RackRunner::prepare_with_cc(request, from_frame, cc) {
+        Ok(runner) => runner,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    let mut sink = match open_sink(runner.fs, &options) {
+        Ok(sink) => sink,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    let dry = options.dry;
+    let device = sink.device_label();
+    let startup = runner_status(&runner, true, dry, device.clone(), 0.0, 0, 0, None);
+    publish_status(&shared, startup.clone());
+    if ready.send(Ok(startup)).is_err() {
+        // The command that asked for this run is gone: do not play on, and leave a
+        // stopped snapshot so `rack_play_status` never reports a dead run as running.
+        sink.close();
+        let final_status = runner_status(
+            &runner,
+            false,
+            dry,
+            device,
+            0.0,
+            0,
+            0,
+            Some("rack: start canceled".to_string()),
+        );
+        publish_status(&shared, final_status);
+        return;
+    }
+
+    // The frame grid: frame n (0-based from the start) is due at max(0, n - lead) . dt.
+    // The lead prefills the device ring; the ring wait paces a slower device.
+    let mut dt = f64::from(runner.n) / runner.fs;
+    let mut lead_frames: u64 = if dry {
+        0
+    } else {
+        (LEAD_S / dt).round().max(0.0) as u64
+    };
+    let mut start = Instant::now();
+    let mut k = from_frame;
+    let mut written = 0u64;
+    let mut error: Option<String> = None;
+    // A snapshot the runner refused (a bad bed path typed mid-run, a `stream` source) is
+    // reported in the status; the last good request keeps playing.
+    let mut update_error: Option<String> = None;
+    loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // Snapshot swap at the frame boundary.
+        let pending = {
+            let mut slot = lock_slot(&shared.pending);
+            slot.take()
+        };
+        if let Some(request) = pending {
+            match runner.update(request) {
+                Ok(()) => {
+                    update_error = None;
+                    // The frame length / rate may have changed: pace the new grid and
+                    // rebase the origin so the frames already written keep their time.
+                    let new_dt = f64::from(runner.n) / runner.fs;
+                    if (new_dt - dt).abs() > f64::EPSILON {
+                        dt = new_dt;
+                        lead_frames = if dry {
+                            0
+                        } else {
+                            (LEAD_S / dt).round().max(0.0) as u64
+                        };
+                        let due = (written as f64 - 1.0 - lead_frames as f64).max(0.0);
+                        start = Instant::now() - Duration::from_secs_f64(due * dt);
+                    }
+                }
+                Err(err) => update_error = Some(err),
+            }
+        }
+        runner.set_muted(shared.muted.load(Ordering::Relaxed));
+        let frame = match runner.next_frame() {
+            Ok(frame) => frame,
+            Err(err) => {
+                error = Some(format!("rack: frame {k}: {err}"));
+                break;
+            }
+        };
+        match push_rack_frame(&mut sink, &frame, &shared.stop) {
+            Ok(()) => {}
+            Err(RackPushError::Stopped) => break,
+            Err(RackPushError::Failed(err)) => {
+                error = Some(err);
+                break;
+            }
+        }
+        k += 1;
+        written += 1;
+        let mut status = runner_status(
+            &runner,
+            true,
+            dry,
+            device.clone(),
+            sink.buffered_ms(),
+            sink.dropouts(),
+            sink.underruns(),
+            update_error.clone(),
+        );
+        status.muted = shared.muted.load(Ordering::Relaxed);
+        publish_status(&shared, status);
+        // Pace to the frame rate (the ring alone would let the lead grow to the buffer).
+        let due = written as f64 - 1.0 - lead_frames as f64;
+        if due > 0.0 {
+            let target = start + Duration::from_secs_f64(due * dt);
+            let now = Instant::now();
+            if target > now {
+                std::thread::sleep(target - now);
+            }
+        }
+    }
+    let buffered = sink.buffered_ms();
+    let dropouts = sink.dropouts();
+    let underruns = sink.underruns();
+    sink.close();
+    let mut final_status = runner_status(
+        &runner, false, dry, device, buffered, dropouts, underruns, error,
+    );
+    final_status.muted = shared.muted.load(Ordering::Relaxed);
+    publish_status(&shared, final_status);
+}
+
+// ---------------------------------------------------------------------------
+// Handle + Tauri commands
+
+/// The app's one Rack player. `rack_play_start` refuses a second run by stopping the
+/// previous one (joining its thread) first; `rack_play_stop` leaves the last snapshot in
+/// place so the UI can still read where the run stopped.
+#[derive(Clone, Default)]
+pub struct RackPlayHandle {
+    slot: Arc<Mutex<RackPlaySlot>>,
+    /// The app's MIDI CC runtime (bound CCs drive the played frames); `None` = no CC.
+    cc: Option<CcRuntime>,
+}
+
+#[derive(Default)]
+struct RackPlaySlot {
+    shared: Option<Arc<RackPlayShared>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RackPlayHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A player whose play thread applies the app's CC bindings at every frame boundary.
+    pub fn with_cc(cc: Option<CcRuntime>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(RackPlaySlot::default())),
+            cc,
+        }
+    }
+
+    /// Start a run and return its first snapshot. Blocks until the thread has prepared
+    /// the run and opened the device, so a refusal (bad bed, unknown device, a stream
+    /// source, a broken graph, a dead device) is this call's `Err` and nothing runs.
+    fn start(
+        &self,
+        request: RackRequest,
+        options: RackPlayOptions,
+    ) -> Result<RackPlayStatus, String> {
+        self.stop();
+        let initial_muted = request.mix.as_ref().is_some_and(|mix| mix.mute);
+        let shared = Arc::new(RackPlayShared {
+            stop: AtomicBool::new(false),
+            muted: AtomicBool::new(initial_muted),
+            pending: Mutex::new(None),
+            status: Mutex::new(RackPlayStatus::default()),
+        });
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let thread_shared = Arc::clone(&shared);
+        let thread_cc = self.cc.clone();
+        let thread = std::thread::Builder::new()
+            .name("owb-rack-play".into())
+            .spawn(move || rack_play_thread(request, options, thread_shared, ready_tx, thread_cc))
+            .map_err(|err| format!("rack: cannot spawn the play thread: {err}"))?;
+        {
+            let mut slot = lock_slot(&self.slot);
+            slot.shared = Some(Arc::clone(&shared));
+            slot.thread = Some(thread);
+        }
+        match ready_rx.recv_timeout(START_TIMEOUT) {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(err)) => {
+                self.stop();
+                Err(err)
+            }
+            Err(kind) => {
+                self.stop();
+                Err(rack_start_failure(&kind, START_TIMEOUT))
+            }
+        }
+    }
+
+    /// Replace the request snapshot; the thread adopts it at the next frame boundary.
+    /// A no-op when no run is active.
+    fn update(&self, request: RackRequest) -> RackPlayStatus {
+        let shared = lock_slot(&self.slot).shared.clone();
+        if let Some(shared) = shared {
+            // Only a live run can consume a snapshot: a stopped slot keeps its last
+            // snapshot for `status`, and a pending request written into it would never
+            // be read (or worse, read by a later run as an update).
+            let running = lock_slot(&shared.status).running;
+            if running {
+                *lock_slot(&shared.pending) = Some(request);
+            }
+        }
+        self.status()
+    }
+
+    /// Set the live mute flag (the loop zeros the output through the 5 ms ramp and keeps
+    /// the frame counter running) and return the status.
+    fn set_muted(&self, muted: bool) -> RackPlayStatus {
+        let shared = lock_slot(&self.slot).shared.clone();
+        match shared {
+            Some(shared) => {
+                shared.muted.store(muted, Ordering::Release);
+                lock_slot(&shared.status).muted = muted;
+                self.status()
+            }
+            None => {
+                let mut status = RackPlayStatus::default();
+                status.muted = muted;
+                status
+            }
+        }
+    }
+
+    /// Stop the run (if any), join its thread and return the last snapshot.
+    fn stop(&self) -> RackPlayStatus {
+        let (shared, thread) = {
+            let mut slot = lock_slot(&self.slot);
+            (slot.shared.clone(), slot.thread.take())
+        };
+        if let Some(shared) = &shared {
+            shared.stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+        if let Some(shared) = &shared {
+            // After the join no thread can publish again: a snapshot still claiming
+            // `running: true` (a panic in the backend) must not outlive the run.
+            lock_slot(&shared.status).running = false;
+        }
+        self.status()
+    }
+
+    /// The last snapshot; `running: false` once the thread has ended.
+    fn status(&self) -> RackPlayStatus {
+        let shared = lock_slot(&self.slot).shared.clone();
+        match shared {
+            Some(shared) => lock_slot(&shared.status).clone(),
+            None => RackPlayStatus::default(),
+        }
+    }
+}
+
+/// Start the Rack's audible play thread: `request` is the current Rack request (values,
+/// source and the `mix` block), `options` picks the device (or `dry` for a null sink) and
+/// the start frame. Returns the first [`RackPlayStatus`]; a refusal (bad bed, unknown
+/// device, a `stream` source, a graph that does not compile) is this call's `Err` and
+/// nothing runs — the frontend then previews only.
+#[tauri::command]
+pub async fn rack_play_start(
+    handle: State<'_, RackPlayHandle>,
+    request: RackRequest,
+    options: RackPlayOptions,
+) -> Result<RackPlayStatus, String> {
+    let handle = handle.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || handle.start(request, options))
+        .await
+        .map_err(|err| format!("rack play start task failed: {err}"))?
+}
+
+/// Swap the play thread's request snapshot (adopted at the next frame boundary); a no-op
+/// reply when no run is active.
+#[tauri::command]
+pub fn rack_play_update(handle: State<'_, RackPlayHandle>, request: RackRequest) -> RackPlayStatus {
+    handle.update(request)
+}
+
+/// Set the live mute flag: the loop ramps its gain target to zero (or back) over 5 ms
+/// while the frame counter keeps running.
+#[tauri::command]
+pub fn rack_play_mute(handle: State<'_, RackPlayHandle>, muted: bool) -> RackPlayStatus {
+    handle.set_muted(muted)
+}
+
+/// Stop the Rack play thread (joining it) and return the last snapshot.
+#[tauri::command]
+pub async fn rack_play_stop(handle: State<'_, RackPlayHandle>) -> Result<RackPlayStatus, String> {
+    let handle = handle.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(handle.stop()))
+        .await
+        .map_err(|err| format!("rack play stop task failed: {err}"))?
+}
+
+/// The Rack player's last snapshot: `running`, the frame counter, the output device, the
+/// counters and the mixer echo.
+#[tauri::command]
+pub fn rack_play_status(handle: State<'_, RackPlayHandle>) -> RackPlayStatus {
+    handle.status()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+
+    use owb_dsp::mix::{mix_into, FaderLaw};
+    use owb_project::rack::RackSource;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempWav(PathBuf);
+
+    impl TempWav {
+        fn new(tag: &str) -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut p = std::env::temp_dir();
+            p.push(format!(
+                "owb-gui-rack-play-{}-{}-{}.wav",
+                std::process::id(),
+                seq,
+                tag
+            ));
+            Self(p)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn text(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for TempWav {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// A 24-bit stereo WAV at `rate`: both channels `(i % 97) / 128 - 0.5`.
+    fn write_bed(path: &Path, rate: u32, pairs: usize) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).expect("create the bed");
+        let scale = 8_388_608.0f32;
+        for i in 0..pairs {
+            let v = ((i % 97) as f32) / 128.0 - 0.5;
+            w.write_sample((v * scale).round() as i32).unwrap();
+            w.write_sample((v * scale).round() as i32).unwrap();
+        }
+        w.finalize().expect("finalise the bed");
+    }
+
+    const FS: f64 = 96_000.0;
+    const N: u32 = 400;
+
+    fn base_values() -> BTreeMap<String, f64> {
+        crate::params::default_values().into_iter().collect()
+    }
+
+    fn request(
+        values: BTreeMap<String, f64>,
+        mix: Option<owb_project::rack::RackMix>,
+    ) -> RackRequest {
+        RackRequest {
+            source: RackSource::Text {
+                text: "OWB".to_string(),
+                height: 1.0,
+            },
+            values,
+            frame: 0,
+            samples: N,
+            fs: FS,
+            bpm: 120.0,
+            mix,
+        }
+    }
+
+    fn file_mix(path: &str, mute: bool) -> owb_project::rack::RackMix {
+        owb_project::rack::RackMix {
+            source: MixSource::File,
+            path: Some(path.to_string()),
+            device: None,
+            mute,
+        }
+    }
+
+    /// The frame `RackRunner` must produce for `req` at frame `k`, computed with the
+    /// offline path (`rack_graph` → compile → eval → `mix_into`) at the settled gains.
+    fn offline_frame(req: &RackRequest, bed: &MusicBed, muted: bool) -> Frame {
+        let mut req = req.clone();
+        req.frame = 0;
+        let graph = rack_graph(&req).expect("the graph builds");
+        let n = frame_samples(&req);
+        let mut plan = graph
+            .compile(&Registry::builtin())
+            .expect("the graph compiles");
+        let mut frame = plan
+            .eval_frame(&FrameCtx::new(0, n, req.fs))
+            .expect("the frame evaluates");
+        let has_b = req
+            .mix
+            .as_ref()
+            .map_or(false, |m| m.source == MixSource::File);
+        let gains = if muted {
+            MixGains::new([0.0, 0.0], [0.0, 0.0])
+        } else {
+            mix_gains(&req.values, has_b)
+        };
+        if has_b {
+            mix_into(&mut frame.xy, bed.frame(0, frame.n), gains);
+        } else {
+            mix_into(&mut frame.xy, &[], gains);
+        }
+        frame
+    }
+
+    /// Each crossfade law's settled gains reach the samples: the runner's frame is
+    /// bit-identical to the offline `mix_into` path for every law, with dB gains.
+    #[test]
+    fn gains_per_law_reach_the_samples() {
+        let bed_file = TempWav::new("laws");
+        write_bed(bed_file.path(), 96_000, 4_000);
+        let bed = MusicBed::load(bed_file.path(), FS).expect("load the bed");
+
+        for (idx, law) in [
+            (0.0, FaderLaw::Linear),
+            (1.0, FaderLaw::EqualPower),
+            (2.0, FaderLaw::Smooth),
+        ] {
+            let mut values = base_values();
+            values.insert("mix.gain_a".into(), -0.5);
+            values.insert("mix.gain_b".into(), -1.9);
+            values.insert("mix.xfade".into(), 0.25);
+            values.insert("mix.law".into(), idx);
+            let req = request(values, Some(file_mix(&bed_file.text(), false)));
+
+            let mut runner = RackRunner::prepare(req.clone(), 0).expect("the run prepares");
+            let frame = runner.next_frame().expect("frame 0 renders");
+            let want = offline_frame(&req, &bed, false);
+            assert_eq!(
+                frame.xy, want.xy,
+                "law {law:?}: the live mix must equal the offline mix_into bit for bit"
+            );
+
+            // The fader really reached the gains: the two sides differ per law at xfade 0.25.
+            let gains = mix_gains(&req.values, true);
+            assert!(
+                (gains.shape[0] - gains.music[0]).abs() > 1e-4,
+                "law {law:?}: fader at 0.25 must not be unity on both sides"
+            );
+        }
+
+        // The three laws differ from one another at the same fader position.
+        let mut samples = Vec::new();
+        for idx in [0.0, 1.0, 2.0] {
+            let mut values = base_values();
+            values.insert("mix.xfade".into(), 0.25);
+            values.insert("mix.law".into(), idx);
+            let req = request(values, Some(file_mix(&bed_file.text(), false)));
+            let mut runner = RackRunner::prepare(req, 0).expect("prepare");
+            samples.push(runner.next_frame().expect("frame").xy);
+        }
+        assert_ne!(samples[0], samples[1], "linear and equal_power differ");
+        assert_ne!(samples[1], samples[2], "equal_power and smooth differ");
+    }
+
+    /// `rack_play_update` mid-run changes the next frame: the snapshot swap retargets the
+    /// 5 ms ramp at the next frame boundary; once the ramp spans 480 samples the tail of
+    /// frame 2 is the bed alone (xfade 1, channel B only).
+    #[test]
+    fn update_mid_run_changes_the_next_frame() {
+        let bed_file = TempWav::new("update");
+        write_bed(bed_file.path(), 96_000, 4_000);
+        let bed = MusicBed::load(bed_file.path(), FS).expect("load the bed");
+
+        let mut values = base_values();
+        values.insert("mix.xfade".into(), 0.25);
+        values.insert("mix.law".into(), 2.0);
+        let req_a = request(values.clone(), Some(file_mix(&bed_file.text(), false)));
+
+        // Baseline: no update, frames 0 and 1 at the original snapshot.
+        let mut baseline = RackRunner::prepare(req_a.clone(), 0).expect("prepare");
+        let _ = baseline.next_frame().expect("frame 0");
+        let base1 = baseline.next_frame().expect("frame 1").xy;
+
+        // Updated run: frame 0 as above, then xfade = 1 (channel B only).
+        let mut runner = RackRunner::prepare(req_a.clone(), 0).expect("prepare");
+        let _ = runner.next_frame().expect("frame 0");
+        let mut values_b = values.clone();
+        values_b.insert("mix.xfade".into(), 1.0);
+        let req_b = request(values_b, Some(file_mix(&bed_file.text(), false)));
+        runner.update(req_b).expect("the update is adopted");
+        let f1 = runner.next_frame().expect("frame 1").xy;
+        let f2 = runner.next_frame().expect("frame 2").xy;
+
+        assert_ne!(f1, base1, "the update must change the next frame");
+        // Frame 1 covers ramp samples 0..400 of the 480-sample ramp; frame 2 tail (from
+        // sample 80 on) is fully settled on channel B alone: exact bed slice.
+        let bed_slice = bed.frame(2, N);
+        let tail_start = 2 * 80;
+        assert_eq!(
+            &f2[tail_start..],
+            &bed_slice[2 * 80..],
+            "after the ramp the output is the bed alone"
+        );
+        assert!(
+            f1.iter().any(|v| v.abs() > 1e-3),
+            "frame 1 still carries the signal during the ramp"
+        );
+    }
+
+    /// Mute ramps both gain pairs to zero monotonically over 5 ms (480 samples at 96 kHz),
+    /// silence holds while the frame counter keeps rising, and un-muting ramps back to
+    /// the exact pre-mute signal.
+    #[test]
+    fn mute_ramps_to_zero_monotonically_and_silence_holds() {
+        let mut values = base_values();
+        values.insert("mix.gain_a".into(), 0.0);
+        let req = request(values, None);
+        // Baseline frames, unmuted.
+        let mut base = RackRunner::prepare(req.clone(), 0).expect("prepare");
+        let mut base_frames = Vec::new();
+        for _ in 0..7 {
+            base_frames.push(base.next_frame().expect("base frame"));
+        }
+        assert!(
+            base_frames[0].xy.iter().any(|v| v.abs() > 1e-3),
+            "the test source must have deflection to silence"
+        );
+
+        let mut runner = RackRunner::prepare(req, 0).expect("prepare");
+        assert!(!runner.muted());
+        let f0 = runner.next_frame().expect("frame 0");
+        assert_eq!(
+            f0.xy, base_frames[0].xy,
+            "unmuted start equals the baseline"
+        );
+        runner.set_muted(true);
+        let f1 = runner.next_frame().expect("frame 1");
+        let f2 = runner.next_frame().expect("frame 2");
+        let f3 = runner.next_frame().expect("frame 3");
+
+        // Frame 1: ramp sample i (0-based) scales by 1 - (i + 1) / 480.
+        let ramp = 480.0f32;
+        let mut prev = 1.0f32;
+        for i in 0..N as usize {
+            let factor = 1.0 - (i as f32 + 1.0) / ramp;
+            let want = base_frames[1].xy[2 * i] * factor;
+            let got = f1.xy[2 * i];
+            assert!(
+                (got - want).abs() <= 1e-5 + want.abs() * 1e-3,
+                "frame 1 sample {i}: {got} != {want} (factor {factor})"
+            );
+            let b = base_frames[1].xy[2 * i];
+            if b.abs() > 1e-2 {
+                let ratio = got / b;
+                assert!(
+                    ratio <= prev + 1e-3,
+                    "the ramp must be monotonic: ratio {ratio} after {prev} at sample {i}"
+                );
+                prev = ratio;
+            }
+        }
+        // Frame 2: samples 0..80 finish the ramp (scaled), 80.. are exact silence.
+        for i in 0..80usize {
+            let factor = 1.0 - (400.0 + i as f32 + 1.0) / ramp;
+            let want = base_frames[2].xy[2 * i] * factor.max(0.0);
+            assert!(
+                (f2.xy[2 * i] - want).abs() <= 2e-5 + want.abs() * 1e-3,
+                "frame 2 sample {i}: {} != {want}",
+                f2.xy[2 * i]
+            );
+        }
+        assert!(
+            f2.xy[2 * 80..].iter().all(|v| *v == 0.0),
+            "frame 2 tail must be exact silence"
+        );
+        assert!(
+            f3.xy.iter().all(|v| *v == 0.0),
+            "frame 3 must be silence while muted"
+        );
+        assert_eq!(
+            runner.frames, 4,
+            "the frame counter keeps running while muted"
+        );
+        assert_eq!(runner.last_frame, 3);
+        assert!(runner.muted());
+
+        // Un-mute: ramps back and settles on the exact pre-mute signal.
+        runner.set_muted(false);
+        let _ = runner.next_frame().expect("frame 4"); // ramp restarts (400 of 480)
+        let _ = runner.next_frame().expect("frame 5"); // ramp finishes at sample 80
+        let f6 = runner.next_frame().expect("frame 6");
+        assert_eq!(
+            f6.xy, base_frames[6].xy,
+            "un-muting must restore the exact signal after the ramp"
+        );
+    }
+
+    /// A muted `mix.mute` on the start request starts muted: every sample is silence from
+    /// the first frame, with no ramp-in.
+    #[test]
+    fn muted_start_is_silent_from_the_first_sample() {
+        let bed_file = TempWav::new("muted-start");
+        write_bed(bed_file.path(), 96_000, 4_000);
+        let mut values = base_values();
+        values.insert("mix.xfade".into(), 0.5);
+        let req = request(values.clone(), Some(file_mix(&bed_file.text(), true)));
+        let mut runner = RackRunner::prepare(req, 0).expect("prepare");
+        assert!(runner.muted(), "mix.mute seeds the live mute flag");
+        for _ in 0..2 {
+            let frame = runner.next_frame().expect("frame");
+            assert!(
+                frame.xy.iter().all(|v| *v == 0.0),
+                "a muted start is exact silence from sample 0"
+            );
+        }
+        // The same request with mute false is audible.
+        let loud = request(values, Some(file_mix(&bed_file.text(), false)));
+        let mut runner = RackRunner::prepare(loud, 0).expect("prepare");
+        assert!(!runner.muted());
+        let frame = runner.next_frame().expect("frame");
+        assert!(frame.xy.iter().any(|v| v.abs() > 1e-6));
+    }
+
+    /// Bad starts are refused before any device is touched: a stream source, a missing
+    /// bed, an empty path and a source graph that cannot build.
+    #[test]
+    fn bad_requests_are_refused_at_prepare() {
+        let values = base_values();
+        let stream = owb_project::rack::RackMix {
+            source: MixSource::Stream,
+            path: None,
+            device: None,
+            mute: false,
+        };
+        let err = RackRunner::prepare(request(values.clone(), Some(stream)), 0)
+            .err()
+            .expect("a stream is refused");
+        assert!(err.contains("stream"), "the error names the stream: {err}");
+        assert!(err.contains("rack:"), "the Rack error style: {err}");
+
+        let missing = file_mix("/nonexistent/owb-rack-play-bed.wav", false);
+        let err = RackRunner::prepare(request(values.clone(), Some(missing)), 0)
+            .err()
+            .expect("a missing bed is refused");
+        assert!(
+            err.contains("owb-rack-play-bed.wav"),
+            "the error names the file: {err}"
+        );
+        assert!(
+            err.contains("rack: mix file"),
+            "the Rack error style: {err}"
+        );
+
+        let empty = owb_project::rack::RackMix {
+            source: MixSource::File,
+            path: Some("   ".to_string()),
+            device: None,
+            mute: false,
+        };
+        let err = RackRunner::prepare(request(values.clone(), Some(empty)), 0)
+            .err()
+            .expect("an empty path is refused");
+        assert!(err.contains("mix file path is empty"), "{err}");
+
+        let mut blank = request(values, None);
+        blank.source = RackSource::Text {
+            text: "   ".to_string(),
+            height: 1.0,
+        };
+        let err = RackRunner::prepare(blank, 0)
+            .err()
+            .expect("an empty text source is refused");
+        assert!(err.contains("text source is empty"), "{err}");
+    }
+
+    /// The dry thread end to end: start from a frame, update mid-run, mute/un-mute, stop
+    /// cleanly, restart; a refused start leaves nothing running.
+    #[test]
+    fn dry_thread_starts_updates_mutes_and_stops_cleanly() {
+        let handle = RackPlayHandle::new();
+        let values = base_values();
+        let req = request(values.clone(), None);
+        let options = RackPlayOptions {
+            dry: true,
+            from_frame: Some(10),
+            ..RackPlayOptions::default()
+        };
+        let startup = handle.start(req.clone(), options).expect("dry start");
+        assert!(startup.running);
+        assert!(startup.dry);
+        assert!(!startup.muted);
+        assert_eq!(
+            startup.frame, 10,
+            "the start frame is the run's first frame"
+        );
+        assert_eq!(startup.frames, 0);
+        assert_eq!(startup.fs, FS);
+        assert_eq!(startup.n, N);
+        assert!((startup.fps - FS / f64::from(N)).abs() < 1e-9);
+        assert_eq!(startup.device, None, "dry mode has no device");
+        assert_eq!(startup.mix.source, "none");
+        assert_eq!(startup.mix.law, "smooth");
+
+        // Wait for a few frames (the dry loop is paced at the frame rate).
+        let mut status = handle.status();
+        for _ in 0..400 {
+            if status.frames >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            status = handle.status();
+        }
+        assert!(
+            status.frames >= 3,
+            "the dry thread produced {} frames",
+            status.frames
+        );
+        assert!(status.running);
+        assert_eq!(status.frame, 10 + status.frames - 1);
+        assert!(status.error.is_none());
+
+        // Update mid-run: swap the snapshot for the next frame boundary.
+        let mut hi = values.clone();
+        hi.insert("mix.xfade".into(), 1.0);
+        let updated = handle.update(request(hi, None));
+        assert!(updated.running, "update does not stop the run");
+
+        // Mute: the flag reports immediately and the loop keeps running.
+        let muted = handle.set_muted(true);
+        assert!(muted.muted);
+        let frames_before = handle.status().frames;
+        let mut status = handle.status();
+        for _ in 0..400 {
+            if status.frames >= frames_before + 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            status = handle.status();
+        }
+        assert!(status.running, "mute does not stop the loop");
+        assert!(status.muted, "the status stays muted");
+        assert!(
+            status.frames > frames_before,
+            "the frame counter keeps rising"
+        );
+        assert!(status.error.is_none());
+
+        let final_status = handle.stop();
+        assert!(!final_status.running);
+        assert!(final_status.error.is_none(), "a stop is clean");
+        assert!(final_status.frames > frames_before);
+        assert!(
+            !handle.status().running,
+            "rack_play_status agrees the run ended"
+        );
+
+        // A muted request seeds the flag; a second run starts from its own frame.
+        let muted_req = request(
+            values.clone(),
+            Some(owb_project::rack::RackMix {
+                source: MixSource::None,
+                path: None,
+                device: None,
+                mute: true,
+            }),
+        );
+        let again = handle
+            .start(
+                muted_req,
+                RackPlayOptions {
+                    dry: true,
+                    ..RackPlayOptions::default()
+                },
+            )
+            .expect("a stopped player can start again");
+        assert!(again.running);
+        assert!(again.muted, "mix.mute on the request starts the run muted");
+        assert_eq!(again.frame, 0);
+        assert_eq!(again.frames, 0);
+        assert!(handle.set_muted(false).muted == false);
+        handle.stop();
+
+        // A refused start (bad bed) leaves no run behind and returns the error.
+        let bad_req = request(
+            values.clone(),
+            Some(file_mix("/nonexistent/owb-rack-play-nope.wav", false)),
+        );
+        let err = handle
+            .start(
+                bad_req,
+                RackPlayOptions {
+                    dry: true,
+                    ..RackPlayOptions::default()
+                },
+            )
+            .expect_err("a missing bed refuses the start");
+        assert!(err.contains("owb-rack-play-nope.wav"), "{err}");
+        assert!(!handle.status().running, "a refused start leaves no run");
+
+        // A refused device: named in the error, nothing started.
+        let err = handle
+            .start(
+                req,
+                RackPlayOptions {
+                    device: Some("owb-no-such-output-device".to_string()),
+                    ..RackPlayOptions::default()
+                },
+            )
+            .expect_err("an unknown device refuses the start");
+        assert!(
+            err.contains("owb-no-such-output-device"),
+            "the refusal names the device: {err}"
+        );
+        assert!(err.contains("rack:"), "the Rack error style: {err}");
+        assert!(!handle.status().running);
+    }
+
+    /// The live state (mixer gains, law, bed path and the live mute flag) survives the
+    /// `.osc` document round-trip through `osc_save` / `osc_open`.
+    #[test]
+    fn osc_save_open_round_trips_the_play_state() {
+        use owb_project::osc::{MixLaw, OscMix, Oscillation};
+
+        let bed_file = TempWav::new("osc-roundtrip");
+        write_bed(bed_file.path(), 96_000, 4_000);
+        let mut values = base_values();
+        values.insert("mix.gain_a".into(), 0.0);
+        values.insert("mix.gain_b".into(), -1.9);
+        values.insert("mix.xfade".into(), 0.25);
+        values.insert("mix.law".into(), 1.0);
+        let req = request(values, Some(file_mix(&bed_file.text(), true)));
+        let runner = RackRunner::prepare(req.clone(), 0).expect("prepare");
+        let status = runner_status(&runner, true, true, None, 0.0, 0, 0, None);
+        assert!(status.muted);
+        let echo = status.mix.clone();
+        let law = match echo.law.as_str() {
+            "linear" => MixLaw::Linear,
+            "equal_power" => MixLaw::EqualPower,
+            _ => MixLaw::Smooth,
+        };
+        assert_eq!(
+            law,
+            MixLaw::EqualPower,
+            "the play state's law reaches the file"
+        );
+
+        let mut osc = Oscillation::new("intro", rack_graph(&req).expect("graph"));
+        osc.mix = Some(OscMix {
+            source: MixSource::File,
+            path: echo.file.clone(),
+            device: echo.device.clone(),
+            law,
+            gain_a: echo.gain_a,
+            gain_b: echo.gain_b,
+            xfade: echo.xfade,
+            mute: status.muted,
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("owb-gui-rack-play-osc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("intro.osc");
+        let path = path.to_str().expect("utf-8 path").to_string();
+        crate::osc_save(path.clone(), osc.clone()).expect("osc_save writes");
+        let opened = crate::osc_open(path).expect("osc_open reads");
+        let mix = opened.mix.expect("the mix block round-trips");
+        assert_eq!(mix.source, MixSource::File);
+        assert_eq!(mix.path, echo.file);
+        assert_eq!(mix.law, MixLaw::EqualPower);
+        assert!((mix.gain_b + 1.9).abs() < 1e-9);
+        assert!((mix.xfade - 0.25).abs() < 1e-9);
+        assert!(mix.mute, "the live mute flag round-trips");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bound CC drives the played frame: `xform.tx` at CC 127 renders the same frame
+    /// as the offline path with the parameter at its maximum, and a CC bound to
+    /// `mix.gain_a` moves the mixer gain target through the existing ramp.
+    #[test]
+    fn cc_bindings_drive_the_played_frame_and_the_mixer_ramp() {
+        use owb_control::midi::MidiMsg;
+        use owb_project::CcBinding;
+
+        let cc = crate::CcRuntime::new();
+        cc.set_bindings(vec![CcBinding::new(74, "xform.tx")])
+            .expect("bindings validate");
+        cc.tap().absorb(&MidiMsg::ControlChange {
+            channel: 0,
+            cc: 74,
+            value: 127,
+        });
+
+        let values = base_values();
+        let req = request(values.clone(), None);
+        let mut runner =
+            RackRunner::prepare_with_cc(req.clone(), 0, Some(cc.clone())).expect("the run prepares");
+        let frame = runner.next_frame().expect("frame 0 renders");
+
+        let spec = owb_params::table::registry()
+            .get("xform.tx")
+            .expect("the xform.tx spec");
+        let mut overridden = values.clone();
+        overridden.insert("xform.tx".to_string(), owb_params::resolve(spec, spec.max));
+        let want_req = request(overridden, None);
+        let graph = rack_graph(&want_req).expect("the reference graph builds");
+        let n = frame_samples(&want_req);
+        let mut plan = graph
+            .compile(&Registry::builtin())
+            .expect("the reference graph compiles");
+        let mut want = plan
+            .eval_frame(&FrameCtx::new(0, n, want_req.fs))
+            .expect("the reference frame evaluates");
+        mix_into(&mut want.xy, &[], mix_gains(&want_req.values, false));
+        assert_eq!(
+            frame.xy, want.xy,
+            "the CC-bound value must reach the played samples"
+        );
+
+        // A CC bound to a mixer id moves the gain target (the 5 ms ramp retargets).
+        let cc = crate::CcRuntime::new();
+        cc.set_bindings(vec![CcBinding::new(75, "mix.gain_a")])
+            .expect("bindings validate");
+        let mut runner =
+            RackRunner::prepare_with_cc(req.clone(), 0, Some(cc.clone())).expect("prepares");
+        let before = runner.target_gains();
+        cc.tap().absorb(&MidiMsg::ControlChange {
+            channel: 0,
+            cc: 75,
+            value: 127,
+        });
+        runner.next_frame().expect("the frame renders");
+        let after = runner.target_gains();
+        assert!(
+            after.shape[0] > before.shape[0] + 0.5,
+            "CC 127 on mix.gain_a must raise the shape gain: {} -> {}",
+            before.shape[0],
+            after.shape[0]
+        );
+        assert!(
+            runner.gains.target() != before,
+            "the gain target change goes through the ramp (not a second smoother)"
+        );
+    }
+}

@@ -59,9 +59,12 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
+use std::path::Path;
 
+use owb_audio::music::MusicBed;
 use owb_core::frame::Frame;
 use owb_core::geo::Geo;
+use owb_dsp::mix::mix_into;
 use owb_geom::morph::{MorphMode, MorphPlan};
 use owb_geom::project::{project, Camera};
 use owb_graph::modules::camera_for;
@@ -70,8 +73,9 @@ use owb_scan::{scan_frame, Allocation, Blanking, OrderMode, ScanParams};
 use owb_sim::ScopeProfile;
 
 use crate::motion::{self, MotionSpec};
-use crate::osc::{OscCamera, OscMorph, OscMorphTarget, Oscillation};
+use crate::osc::{MixSource, OscCamera, OscMorph, OscMorphTarget, Oscillation};
 use crate::project::{Project, TransitionKind};
+use crate::scene::SceneState;
 
 /// The animated transform node of a graph, plus the parameters the graph was built with.
 #[derive(Debug)]
@@ -184,8 +188,10 @@ struct CompiledVariant {
 /// Writes are batched per node; a node whose parameter vector is unchanged is not written
 /// (`plan.set_params` is skipped), which keeps the static/off fast path and the plan-build
 /// counters stable. `motion.*` ids resolve to [`crate::targets::ParamTarget::Motion`] —
-/// Scene-state fields, not graph parameters — and are skipped here (still unrouted this
-/// item).
+/// motion fields, not graph parameters — and are skipped here; a scene's `params`
+/// `motion.*` entries are routed into the cue's motion [`MotionSpec`] when the engine
+/// compiles the cue's scene variant ([`cue_scene_variant`]), so they never reach this
+/// write pass. (A hand-built motion track targeting a `motion.*` id has no graph slot.)
 fn apply_motion_to_plan(
     graph: &Graph,
     plan: &mut Plan,
@@ -241,8 +247,8 @@ fn apply_motion_to_plan(
                 params[index] = resolved;
             }
             crate::targets::ParamTarget::Motion(_) => {
-                // `motion.*` ids are Scene-state fields, not graph parameters: not routed
-                // by this item.
+                // `motion.*` ids are motion fields, not graph parameters; the scene-param
+                // route into the cue's motion spec is [`cue_scene_variant`].
                 continue;
             }
         }
@@ -258,6 +264,53 @@ fn apply_motion_to_plan(
         }
     }
     Ok(())
+}
+
+/// One cue's scene overrides resolved into a variant oscillation to compile.
+///
+/// A scene's `params` apply on top of the cue's oscillation: every id whose
+/// [`crate::targets::target_for`] target is a graph node slot is written into a copy of the
+/// oscillation's graph through [`crate::targets::write`] (clamped through the registry
+/// spec, the same node selection and padding a `--param` write uses); `motion.*` ids
+/// resolve to [`crate::targets::ParamTarget::Motion`] and are carried by
+/// [`SceneState::motion_spec`] instead — they refine the cue's motion, not a graph node.
+/// Scene ids with no graph or motion home (`look.*`, `inst.*`, `mix.*`, …) and ids whose
+/// node the graph lacks touch no frame.
+///
+/// The scene's `motion` override (with any `motion.*` params on top) becomes the
+/// oscillation's [`MotionSpec`]. `None` is returned when the scene changes nothing about the
+/// frame — the graph is unchanged and the motion spec equals the oscillation's own — so the
+/// cue reuses the base compiled oscillation and renders byte-identically to a cue without a
+/// scene.
+fn cue_scene_variant(
+    base: &Oscillation,
+    state: &SceneState,
+    cue_index: usize,
+) -> Result<Option<(Oscillation, Option<MotionSpec>)>, String> {
+    let mut variant = base.clone();
+    for (id, &value) in &state.params {
+        match crate::targets::target_for(&variant.graph, id) {
+            Some(crate::targets::ParamTarget::Node { .. }) => {
+                crate::targets::write(&mut variant.graph, id, value).map_err(|err| {
+                    format!(
+                        "cue {cue_index} (scene {:?}): parameter {id:?}: {err}",
+                        state.name
+                    )
+                })?;
+            }
+            // Motion ids are applied through `SceneState::motion_spec` below; an id with no
+            // graph or motion home, or one whose node this graph lacks, is a deliberate
+            // no-op (see the type docs) rather than an error.
+            Some(crate::targets::ParamTarget::Motion(_)) | None => {}
+        }
+    }
+    let own_motion = MotionSpec::from_legacy(base.motion);
+    let scene_motion = state.motion_spec();
+    let motion = (scene_motion != own_motion).then_some(scene_motion);
+    if variant.graph == base.graph && motion.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((variant, motion)))
 }
 
 /// Where shape B of a local morph comes from.
@@ -371,6 +424,7 @@ impl CompiledOsc {
         project: &Project,
         n: u32,
         registry: &Registry,
+        motion: Option<MotionSpec>,
     ) -> Result<Self, String> {
         let profile = ScopeProfile::by_name(&osc.profile).ok_or_else(|| {
             format!(
@@ -486,12 +540,14 @@ impl CompiledOsc {
         let scan = scan_params(&resolved, n, profile.fs);
 
         // The editor's convention: `xform`, else the last transform node in graph order.
-        let motion = MotionSpec::from_legacy(osc.motion);
+        // A cue scene override supplies the motion spec; without one the oscillation's own
+        // `OscMotion` converts to its canonical `MotionSpec`.
+        let motion = motion.unwrap_or_else(|| MotionSpec::from_legacy(osc.motion));
         let xform = transform_for(graph, &plan);
         if !motion.is_off() && xform.is_none() {
             return Err(format!(
                 "oscillation {:?}: motion {:?} needs a transform node, but the graph has none",
-                osc.name, osc.motion.mode
+                osc.name, motion.preset
             ));
         }
 
@@ -831,6 +887,9 @@ struct MorphCache {
     plan: MorphPlan,
 }
 
+/// `[shape_x, shape_y, music_l, music_r]` of the identity gains (`MixGains::SHAPE_ONLY`).
+const SHAPE_ONLY_GAINS: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
+
 /// One project, compiled: the engine behind `frame_at`.
 #[derive(Debug)]
 pub struct ProjectEngine {
@@ -847,6 +906,17 @@ pub struct ProjectEngine {
     local_morph_cache: Option<MorphCache>,
     /// How many times a `MorphPlan` has been built: observability and test counter, not API.
     morph_plan_builds: u64,
+    /// The channel-B bed cache for document file mixes: `(path, fs bits, bed)`, reloaded
+    /// when the path or the stream rate changes (the live music-bed rule, one slot).
+    mix_bed: Option<(String, u64, MusicBed)>,
+    /// The document mixer notes (`stream` is Rack-only; `mute` silences the output), one
+    /// line per oscillation for the caller to print once per project.
+    mix_notes: Vec<String>,
+    /// The mixer gains applied to the last frame [`ProjectEngine::frame_at`] rendered,
+    /// `[shape_x, shape_y, music_l, music_r]` — the identity gains when the cue's
+    /// oscillation has no mix block (or a mute/idle one). The editor echoes it in the
+    /// frame header so the HUD shows what the document mixer actually applied.
+    last_mix: [f32; 4],
 }
 
 impl ProjectEngine {
@@ -862,17 +932,54 @@ impl ProjectEngine {
         let n = project.samples_per_frame(registry)?;
         let mut oscs = Vec::with_capacity(project.oscillations.len());
         for (i, osc) in project.oscillations.iter().enumerate() {
-            oscs.push(CompiledOsc::build(osc, i, project, n, registry)?);
+            oscs.push(CompiledOsc::build(osc, i, project, n, registry, None)?);
         }
         let mut cue_osc = Vec::with_capacity(project.cues.len());
+        // (base oscillation index, scene name) -> compiled index: two cues showing the
+        // same oscillation with the same scene share one compiled scene variant.
+        let mut scene_variants: BTreeMap<(usize, String), usize> = BTreeMap::new();
         for (i, cue) in project.cues.iter().enumerate() {
-            let index = project
+            // A cue naming only a scene borrows the scene's oscillation (`cue_oscillation`).
+            let oscillation = project.cue_oscillation(cue).ok_or_else(|| {
+                format!(
+                    "cue {i}: cannot resolve an oscillation (oscillation {:?}, scene {:?})",
+                    cue.oscillation, cue.scene
+                )
+            })?;
+            let base_index = project
                 .oscillations
                 .iter()
-                .position(|osc| osc.name == cue.oscillation)
-                .ok_or_else(|| format!("cue {i}: unknown oscillation {:?}", cue.oscillation))?;
+                .position(|other| other.name == oscillation.name)
+                .ok_or_else(|| format!("cue {i}: unknown oscillation {:?}", oscillation.name))?;
+            let index = match cue.scene.as_deref() {
+                None => base_index,
+                Some(scene_name) => {
+                    let key = (base_index, scene_name.to_string());
+                    if let Some(&index) = scene_variants.get(&key) {
+                        index
+                    } else {
+                        let state = SceneState::for_cue(project, cue)
+                            .map_err(|err| format!("cue {i}: {err}"))?;
+                        let compiled = match cue_scene_variant(oscillation, &state, i)? {
+                            Some((variant, motion)) => {
+                                let index = oscs.len();
+                                oscs.push(CompiledOsc::build(
+                                    &variant, base_index, project, n, registry, motion,
+                                )?);
+                                index
+                            }
+                            // A scene with no graph or motion override reuses the
+                            // oscillation's own plan, so its frames are byte-identical.
+                            None => base_index,
+                        };
+                        scene_variants.insert(key, compiled);
+                        compiled
+                    }
+                }
+            };
             cue_osc.push(index);
         }
+        let mix_notes = project.mix_notes();
         Ok(Self {
             project: project.clone(),
             n,
@@ -881,12 +988,42 @@ impl ProjectEngine {
             morph_cache: None,
             local_morph_cache: None,
             morph_plan_builds: 0,
+            mix_bed: None,
+            mix_notes,
+            last_mix: SHAPE_ONLY_GAINS,
         })
+    }
+
+    /// The mixer gains applied to the last frame [`ProjectEngine::frame_at`] rendered,
+    /// `[shape_x, shape_y, music_l, music_r]`: the identity gains `[1, 1, 0, 0]` when the
+    /// cue's oscillation carries no mixer block (or one that leaves the signal untouched).
+    pub fn last_mix_gains(&self) -> [f32; 4] {
+        self.last_mix
     }
 
     /// The project the engine was built from.
     pub fn project(&self) -> &Project {
         &self.project
+    }
+
+    /// Override the transport tempo and loop flag the engine renders with — the preview
+    /// editor's unsaved bpm / loop edits (`project_transport`). The file is untouched:
+    /// `project_save` writes the same values when the document is saved. A non-finite or
+    /// non-positive `bpm` is refused and changes nothing.
+    pub fn set_transport(&mut self, bpm: f64, looping: bool) -> Result<(), String> {
+        if !(bpm.is_finite() && bpm > 0.0) {
+            return Err(format!("bpm {bpm} is not a finite positive number"));
+        }
+        self.project.bpm = bpm;
+        self.project.looping = looping;
+        Ok(())
+    }
+
+    /// The document mixer notes, one line per oscillation in document order: a `stream`
+    /// channel-B source is Rack-only and a `mute` silences the output. A consumer prints
+    /// these once per project (never per frame).
+    pub fn mix_notes(&self) -> &[String] {
+        &self.mix_notes
     }
 
     /// The one frame budget every oscillation scans to.
@@ -938,7 +1075,13 @@ impl ProjectEngine {
                 // itself (`cue_osc[incoming_cue]`): passing the oscillation indices here
                 // indexed `cue_osc` twice — wrong side, or a panic when the lookup value
                 // exceeds the cue count (the oscillation list is not in cue order).
-                self.morph_frame(pos.cue_index, out_cue, pos.beat_in_cue, out_local, amount)
+                let mut frame =
+                    self.morph_frame(pos.cue_index, out_cue, pos.beat_in_cue, out_local, amount)?;
+                // The morph frame is scanned with the incoming oscillation's params at its
+                // frame index, so it passes through the incoming oscillation's mixer too.
+                let frame_index = self.frame_index(incoming, pos.beat_in_cue);
+                self.apply_osc_mix(incoming, frame_index, &mut frame)?;
+                Ok(frame)
             }
         }
     }
@@ -1001,26 +1144,120 @@ impl ProjectEngine {
         span_beats: f64,
     ) -> Result<Frame, String> {
         let frame_index = self.frame_index(osc, local_beat);
-        if self.oscs[osc].morph.is_some() {
+        let mut frame = if self.oscs[osc].morph.is_some() {
             let side = self.side_pre_cam(osc, local_beat, span_beats)?;
             let geo = match side.camera {
                 Some(camera) => project(&side.geo, &camera),
                 None => side.geo,
             };
             let params = self.oscs[osc].scan.clone();
-            return Ok(scan_frame(&geo, &params, frame_index, 0));
+            scan_frame(&geo, &params, frame_index, 0)
+        } else {
+            // No local morph: the existing whole-plan path, untouched.
+            let ctx = FrameCtx::new(frame_index, self.n, self.oscs[osc].profile.fs);
+            let compiled = &mut self.oscs[osc];
+            compiled.set_motion(local_beat)?;
+            compiled.plan.eval_frame(&ctx).map_err(|err| {
+                format!(
+                    "oscillation {:?}: cannot evaluate scan node {:?} at local beat \
+                     {local_beat}: {err}",
+                    compiled.name, compiled.scan_id
+                )
+            })?
+        };
+        self.apply_osc_mix(osc, frame_index, &mut frame)?;
+        Ok(frame)
+    }
+
+    /// Apply one oscillation's document mixer (`Oscillation.mix`, `docs/rack-mixer.md` §6)
+    /// to its scanned frame, before the tube.
+    ///
+    /// Channel A is the frame; channel B for `source = file` is the stereo bed slice
+    /// `k·n .. k·n+n` at the oscillation's local frame index `k` (and `&[]` for `none` /
+    /// `stream`, which carries no channel B offline); the four registry rules become the
+    /// gains through `owb_dsp::mix::rack_gains` (`has_b` tells it whether channel B exists,
+    /// `mute` zeroes all four gains) and `mix_into` writes the sum. With no channel B the
+    /// crossfade pair is ignored (`has_b = false` ⇒ `a = 1`, `b = 0`) while the channel-A
+    /// gain still applies, exactly as in the Rack.
+    /// `source = stream` is Rack-only and renders channel A only (noted at
+    /// [`ProjectEngine::mix_notes`]).
+    fn apply_osc_mix(
+        &mut self,
+        osc: usize,
+        frame_index: u64,
+        frame: &mut Frame,
+    ) -> Result<(), String> {
+        // A cue scene variant is compiled from a clone of the oscillation, so index `osc`
+        // over `self.oscs` (not `self.project.oscillations`); the document mixer block is
+        // the oscillation's own, looked up by name.
+        let name = self.oscs[osc].name.clone();
+        let Some(mix) = self
+            .project
+            .oscillation(&name)
+            .and_then(|osc| osc.mix.clone())
+        else {
+            self.last_mix = SHAPE_ONLY_GAINS;
+            return Ok(());
+        };
+        if mix.is_identity() {
+            self.last_mix = SHAPE_ONLY_GAINS;
+            return Ok(());
         }
-        // No local morph: the existing whole-plan path, untouched.
-        let ctx = FrameCtx::new(frame_index, self.n, self.oscs[osc].profile.fs);
-        let compiled = &mut self.oscs[osc];
-        compiled.set_motion(local_beat)?;
-        compiled.plan.eval_frame(&ctx).map_err(|err| {
-            format!(
-                "oscillation {:?}: cannot evaluate scan node {:?} at local beat \
-                 {local_beat}: {err}",
-                compiled.name, compiled.scan_id
-            )
-        })
+        let has_b = mix.source == MixSource::File;
+        let gains = owb_dsp::mix::rack_gains(
+            mix.gain_a as f32,
+            mix.gain_b as f32,
+            mix.xfade as f32,
+            mix.law.fader_law(),
+            has_b,
+            mix.mute,
+        );
+        self.last_mix = [
+            gains.shape[0],
+            gains.shape[1],
+            gains.music[0],
+            gains.music[1],
+        ];
+        if mix.mute || !has_b {
+            // No channel B (or muted): the frame alone through the same gains. The identity
+            // gains leave the frame untouched, so a stream mix at defaults is bit-identical
+            // to the no-mix path (including `-0.0` bits).
+            if gains != owb_dsp::mix::MixGains::SHAPE_ONLY {
+                mix_into(&mut frame.xy, &[], gains);
+            }
+            return Ok(());
+        }
+        let path = mix.path.as_deref().map(str::trim).unwrap_or("");
+        if path.is_empty() {
+            return Err(format!(
+                "oscillation {name:?}: mix.source is \"file\" but mix.path is empty"
+            ));
+        }
+        let fs = self.oscs[osc].profile.fs;
+        let n = frame.n;
+        let bed = self
+            .mix_bed_for(path, fs)
+            .map_err(|err| format!("oscillation {name:?}: {err}"))?;
+        mix_into(&mut frame.xy, bed.frame(frame_index, n), gains);
+        Ok(())
+    }
+
+    /// The stereo bed for a document file mix, loaded once per `(path, fs)` and reused while
+    /// both stay unchanged — the live music-bed cache rule, one slot.
+    fn mix_bed_for(&mut self, path: &str, fs: f64) -> Result<&MusicBed, String> {
+        let stale = !matches!(
+            self.mix_bed.as_ref(),
+            Some((cached, cached_fs, _)) if cached.as_str() == path && *cached_fs == fs.to_bits()
+        );
+        if stale {
+            let bed =
+                MusicBed::load(Path::new(path), fs).map_err(|err| format!("mix file {err}"))?;
+            self.mix_bed = Some((path.to_string(), fs.to_bits(), bed));
+        }
+        self.mix_bed
+            .as_ref()
+            .map(|(_, _, bed)| bed)
+            .ok_or_else(|| "mix bed missing".to_string())
     }
 
     /// Read one oscillation's raw pre-camera geometry at `local_beat`, with that beat's
@@ -1366,8 +1603,8 @@ mod tests {
     use super::*;
     use crate::motion::{MotionPreset, MotionTrack, TrackMode, TrackSource};
     use crate::osc::{
-        parse_osc, to_osc_json, MotionMode, OscCamera, OscCameraMode, OscMorph, OscMorphMode,
-        OscMorphSweep, OscMorphTarget, OscMotion, Oscillation,
+        parse_osc, to_osc_json, MixLaw, MixSource, MotionMode, OscCamera, OscCameraMode, OscMix,
+        OscMorph, OscMorphMode, OscMorphSweep, OscMorphTarget, OscMotion, Oscillation,
     };
     use crate::project::{Cue, Ease, ProjectSettings, Transition, TransitionKind};
     use owb_control::modulate::{Lfo, LfoShape};
@@ -3213,5 +3450,722 @@ mod tests {
         let index = engine.frame_index(0, 1.0);
         let manual = scan_frame(&projected, &params, index, 0);
         assert_frames_bit_identical(&frame, &manual, "injected-camera graph split equivalence");
+    }
+
+    // ---- document mixer (`Oscillation.mix`): `frame_at` applies a file mix before the tube --
+
+    /// `ideal-dc` stream rate and the fixed frame budget `N` put frame `k`'s centre at
+    /// `beat_of_frame(k)` (frame index `floor(beat * 60/bpm * fs / N)`).
+    fn beat_of_frame(k: u64) -> f64 {
+        let fs = ScopeProfile::by_name("ideal-dc")
+            .expect("ideal-dc exists")
+            .fs;
+        let beats_per_frame = (N / fs) * (120.0 / 60.0);
+        (k as f64 + 0.5) * beats_per_frame
+    }
+
+    /// Write a 16-bit PCM stereo WAV at `rate` with `pairs` deterministic sample pairs.
+    fn write_stereo_wav(path: &std::path::Path, rate: u32, pairs: usize) {
+        let data_len = pairs * 4;
+        let mut out = Vec::with_capacity(44 + data_len);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        out.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        out.extend_from_slice(&rate.to_le_bytes());
+        out.extend_from_slice(&(rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&(data_len as u32).to_le_bytes());
+        for i in 0..pairs {
+            let l = ((i % 101) as f32 / 128.0 - 0.39) * 32767.0;
+            let r = (0.4 - (i % 97) as f32 / 128.0) * 32767.0;
+            out.extend_from_slice(&(l.round() as i16).to_le_bytes());
+            out.extend_from_slice(&(r.round() as i16).to_le_bytes());
+        }
+        std::fs::write(path, out).expect("write the test bed");
+    }
+
+    /// A stereo bed of `pairs` samples at the `ideal-dc` rate in its own temp directory,
+    /// removed on drop.
+    struct MixBed(std::path::PathBuf);
+
+    impl MixBed {
+        fn new(tag: &str, pairs: usize) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("owb-engine-mix-{}-{tag}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let path = dir.join("bed.wav");
+            let fs = ScopeProfile::by_name("ideal-dc")
+                .expect("ideal-dc exists")
+                .fs;
+            write_stereo_wav(&path, fs.round() as u32, pairs);
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn text(&self) -> String {
+            self.0.to_string_lossy().into_owned()
+        }
+    }
+
+    impl Drop for MixBed {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    /// The plain fixture oscillation `a` with `mix` attached.
+    fn osc_with_mix(mix: OscMix) -> Oscillation {
+        let mut osc = osc("a", "A", 0.0);
+        osc.mix = Some(mix);
+        osc
+    }
+
+    fn plain_engine() -> ProjectEngine {
+        ProjectEngine::new(&single_osc(osc("a", "A", 0.0))).expect("the plain project compiles")
+    }
+
+    #[test]
+    fn frame_at_without_mix_or_with_the_default_mix_is_bit_identical() {
+        let mut plain = plain_engine();
+        let mut defaulted = ProjectEngine::new(&single_osc(osc_with_mix(OscMix::default())))
+            .expect("a default mix compiles");
+
+        for k in [0u64, 1, 5] {
+            let beat = beat_of_frame(k);
+            let a = plain.frame_at(beat).expect("plain frame");
+            let b = defaulted.frame_at(beat).expect("default-mix frame");
+            assert_frames_bit_identical(&a, &b, &format!("default mix at frame {k}"));
+        }
+        // No mix block at all is the same engine as the default block.
+        let mut none = ProjectEngine::new(&single_osc(osc("a", "A", 0.0))).expect("compiles");
+        let beat = beat_of_frame(2);
+        let a = none.frame_at(beat).expect("no mix frame");
+        let b = defaulted.frame_at(beat).expect("default mix frame");
+        assert_frames_bit_identical(&a, &b, "no mix equals the default block");
+    }
+
+    #[test]
+    fn frame_at_with_a_file_mix_equals_hand_computed_mix_into_for_every_law() {
+        let n = N as u32;
+        let bed = MixBed::new("file-mix", 4 * n as usize);
+        let fs = ScopeProfile::by_name("ideal-dc")
+            .expect("ideal-dc exists")
+            .fs;
+        let loaded = MusicBed::load(bed.path(), fs).expect("load the bed");
+        let mut plain = plain_engine();
+
+        for (law, dsp_law) in [
+            (MixLaw::Linear, owb_dsp::mix::FaderLaw::Linear),
+            (MixLaw::EqualPower, owb_dsp::mix::FaderLaw::EqualPower),
+            (MixLaw::Smooth, owb_dsp::mix::FaderLaw::Smooth),
+        ] {
+            let mix = OscMix {
+                source: MixSource::File,
+                path: Some(bed.text()),
+                device: None,
+                law,
+                gain_a: -6.0,
+                gain_b: 0.0,
+                xfade: 0.5,
+                mute: false,
+            };
+            let project = single_osc(osc_with_mix(mix));
+            let mut engine = ProjectEngine::new(&project).expect("the mixed project compiles");
+            let gains = owb_dsp::mix::rack_gains(-6.0, 0.0, 0.5, dsp_law, true, false);
+
+            for k in [0u64, 1, 3] {
+                let beat = beat_of_frame(k);
+                let mixed = engine.frame_at(beat).expect("the mixed frame renders");
+                let plain_frame = plain.frame_at(beat).expect("the plain frame renders");
+                let mut expected = plain_frame.clone();
+                let samples = loaded.frame(k, expected.n);
+                mix_into(&mut expected.xy, samples, gains);
+                assert_frames_bit_identical(
+                    &mixed,
+                    &expected,
+                    &format!("{law:?} frame {k} vs hand-computed mix_into"),
+                );
+                assert_ne!(
+                    mixed.xy, plain_frame.xy,
+                    "{law:?} frame {k}: the file bed must change the frame"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_at_applies_the_channel_a_gain_and_ignores_the_fader_without_channel_b() {
+        // (mix, the frame must differ from the plain one)
+        let mixes = [
+            (
+                OscMix {
+                    source: MixSource::None,
+                    gain_a: -6.0,
+                    gain_b: 6.0,
+                    xfade: 0.0,
+                    mute: false,
+                    ..OscMix::default()
+                },
+                true,
+            ),
+            // Channel B absent: the fader has nothing to cross to, so its position is
+            // ignored (a = 1) and the frame stays the plain one.
+            (
+                OscMix {
+                    source: MixSource::None,
+                    gain_a: 0.0,
+                    gain_b: 0.0,
+                    xfade: 0.5,
+                    mute: false,
+                    ..OscMix::default()
+                },
+                false,
+            ),
+        ];
+        let fader_law = owb_dsp::mix::FaderLaw::Smooth;
+        for (mix, changes) in mixes {
+            let gains = owb_dsp::mix::rack_gains(
+                mix.gain_a as f32,
+                mix.gain_b as f32,
+                mix.xfade as f32,
+                fader_law,
+                false,
+                false,
+            );
+            assert_eq!(gains.music, [0.0, 0.0], "channel B absent ignores gain_b");
+            let mut engine = ProjectEngine::new(&single_osc(osc_with_mix(mix.clone())))
+                .expect("the channel-A mix compiles");
+            let mut plain = plain_engine();
+            for k in [0u64, 2] {
+                let beat = beat_of_frame(k);
+                let frame = engine.frame_at(beat).expect("frame renders");
+                let plain_frame = plain.frame_at(beat).expect("plain frame renders");
+                let mut expected = plain_frame.clone();
+                mix_into(&mut expected.xy, &[], gains);
+                assert_frames_bit_identical(
+                    &frame,
+                    &expected,
+                    &format!("channel A through {:?} with no channel B", mix),
+                );
+                if changes {
+                    assert_ne!(
+                        frame.xy, plain_frame.xy,
+                        "{:?}: the channel-A gain / law must change the frame",
+                        mix
+                    );
+                } else {
+                    assert_eq!(
+                        frame.xy, plain_frame.xy,
+                        "{:?}: the fader is ignored with channel B absent",
+                        mix
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_at_ignores_a_stream_mix_and_notes_it_once() {
+        let mix = OscMix {
+            source: MixSource::Stream,
+            device: Some("alsa:hw:1,0".into()),
+            ..OscMix::default()
+        };
+        let mut engine =
+            ProjectEngine::new(&single_osc(osc_with_mix(mix))).expect("the stream mix compiles");
+        assert_eq!(engine.mix_notes().len(), 1, "{:?}", engine.mix_notes());
+        assert_eq!(
+            engine.mix_notes().first().map(String::as_str),
+            Some(
+                "project: oscillation \"a\" mix source \"stream\" is Rack-only — channel B silent"
+            ),
+            "one note for the stream source"
+        );
+
+        let mut plain = plain_engine();
+        for k in [0u64, 2] {
+            let beat = beat_of_frame(k);
+            let frame = engine.frame_at(beat).expect("stream frame renders");
+            let plain_frame = plain.frame_at(beat).expect("plain frame renders");
+            assert_frames_bit_identical(&frame, &plain_frame, "stream renders channel A only");
+        }
+        assert_eq!(
+            engine.mix_notes().len(),
+            1,
+            "noted once per project, not per frame"
+        );
+    }
+
+    #[test]
+    fn frame_at_with_mute_zeroes_the_frame_and_keeps_the_note() {
+        let bed = MixBed::new("mute", N as usize * 2);
+        let mut plain = plain_engine();
+        let beat = beat_of_frame(1);
+        let plain_frame = plain.frame_at(beat).expect("plain frame renders");
+        assert!(
+            plain_frame.xy.iter().any(|&v| v != 0.0),
+            "the generator frame still evaluates"
+        );
+
+        for source in [MixSource::File, MixSource::None] {
+            let mix = OscMix {
+                source,
+                path: if source == MixSource::File {
+                    Some(bed.text())
+                } else {
+                    None
+                },
+                device: None,
+                law: MixLaw::Smooth,
+                gain_a: 0.0,
+                gain_b: 6.0,
+                xfade: 0.5,
+                mute: true,
+            };
+            let mut engine = ProjectEngine::new(&single_osc(osc_with_mix(mix)))
+                .expect("the muted project compiles");
+            let muted = engine.frame_at(beat).expect("the muted frame renders");
+            assert_eq!(muted.index, plain_frame.index);
+            assert_eq!(muted.n, plain_frame.n);
+            assert!(
+                muted.xy.iter().all(|&v| v.to_bits() == 0),
+                "{source:?}: mute must be bit-exact silence: {:?}",
+                muted
+                    .xy
+                    .iter()
+                    .filter(|&&v| v != 0.0)
+                    .take(3)
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                engine
+                    .mix_notes()
+                    .iter()
+                    .any(|note| note == "note: oscillation \"a\" mix mute on — output silent"),
+                "the mute note: {:?}",
+                engine.mix_notes()
+            );
+        }
+    }
+
+    #[test]
+    fn frame_at_applies_the_incoming_mix_through_blend_and_morph_transitions() {
+        // Two cues: `a` (4 beats), then `b` with a 2-beat transition; `b` is muted, so a
+        // frame through its mixer is exact zeros whatever the bed path says.
+        let beat = 5.0; // one beat into `b` => amount 0.5
+        for transition in [blend(2.0), morph(2.0)] {
+            let kind = transition.kind;
+            let mut p = project(vec![cue("a", 4.0, cut()), cue("b", 4.0, transition)], false);
+            p.oscillations[1].mix = Some(OscMix {
+                source: MixSource::File,
+                path: Some("/nonexistent/owb-engine-mix-bed.wav".into()),
+                mute: true,
+                ..OscMix::default()
+            });
+            let mut engine = ProjectEngine::new(&p).expect("the transition project compiles");
+            let frame = engine.frame_at(beat).expect("the transition frame renders");
+            if kind == TransitionKind::Morph {
+                assert!(
+                    frame.xy.iter().all(|&v| v.to_bits() == 0),
+                    "the morph frame is the incoming side's scan through its muted mixer"
+                );
+            } else {
+                let mut plain_a =
+                    ProjectEngine::new(&single_osc(osc("a", "A", 0.0))).expect("a compiles");
+                let a_frame = plain_a
+                    .frame_at(beat)
+                    .expect("the outgoing side's wrapped local beat");
+                let mut b_project = project(vec![cue("b", 8.0, cut())], false);
+                b_project.oscillations = vec![osc("b", "B", 0.3)];
+                let mut plain_b = ProjectEngine::new(&b_project).expect("b compiles");
+                let b_frame = plain_b
+                    .frame_at(1.0)
+                    .expect("the incoming side's local beat");
+                let mut zeros = b_frame.clone();
+                for v in &mut zeros.xy {
+                    *v = 0.0;
+                }
+                let expected = blend_frames(&a_frame, &zeros, 0.5).expect("the blend builds");
+                assert_frames_bit_identical(&frame, &expected, "blend of plain a and muted b");
+            }
+        }
+    }
+
+    #[test]
+    fn frame_at_with_a_missing_bed_errors_naming_the_oscillation() {
+        let mix = OscMix {
+            source: MixSource::File,
+            path: Some("/nonexistent/owb-engine-mix-bed.wav".into()),
+            ..OscMix::default()
+        };
+        let mut engine = ProjectEngine::new(&single_osc(osc_with_mix(mix)))
+            .expect("the project compiles (the bed is checked at load by prepare_project)");
+        let err = engine
+            .frame_at(beat_of_frame(0))
+            .expect_err("a missing bed must fail the frame");
+        assert!(err.contains("oscillation \"a\""), "{err}");
+        assert!(err.contains("owb-engine-mix-bed.wav"), "{err}");
+        assert!(err.contains("cannot read"), "{err}");
+    }
+
+    #[test]
+    fn engine_new_rejects_an_invalid_mix_block() {
+        let mix = OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            gain_a: 99.0,
+            ..OscMix::default()
+        };
+        let err = ProjectEngine::new(&single_osc(osc_with_mix(mix)))
+            .expect_err("an out-of-range gain must fail validation");
+        assert!(err.contains("mix.gain_a"), "{err}");
+        assert!(err.contains("oscillation \"a\""), "{err}");
+    }
+
+    // ---- cue scene overrides reach the frame (docs/project.md §3 step 6) ----
+
+    fn scene_with(name: &str, oscillation: Option<&str>) -> crate::Scene {
+        let mut scene = crate::Scene::new(name);
+        scene.oscillation = oscillation.map(str::to_string);
+        scene
+    }
+
+    /// A cue without a scene, and a cue whose scene overrides nothing the frame reads
+    /// (empty `params`/`motion`, or only screen-class ids like `look.*`), render the same
+    /// frame bits as the project with no scene at all.
+    #[test]
+    fn cue_without_scene_or_with_an_empty_scene_is_byte_identical() {
+        let cues = vec![
+            cue("a", 4.0, cut()),
+            cue("b", 6.0, blend(2.0)),
+            cue("a", 4.0, morph(2.0)),
+        ];
+        let plain = project(cues, true);
+        let mut scened = plain.clone();
+        let mut looky = scene_with("looky", Some("a"));
+        looky.params.insert("look.exposure".into(), 4.0);
+        looky.look = Some(crate::OscLook {
+            exposure: 2.0,
+            ..crate::OscLook::default()
+        });
+        scened.scenes = vec![scene_with("empty", Some("a")), looky];
+        scened.cues[1].scene = Some("empty".into());
+        scened.cues[2].scene = Some("looky".into());
+        assert!(scened.validate().is_ok(), "{:?}", scened.validate());
+
+        let mut a = ProjectEngine::new(&plain).expect("plain loads");
+        let mut b = ProjectEngine::new(&scened).expect("scened loads");
+        // Every cue, both transition windows and a loop wrap.
+        for beat in [0.0, 1.5, 4.0, 4.5, 5.0, 6.5, 9.0, 10.5, 11.0, 13.5, 15.5] {
+            let fa = a.frame_at(beat).expect("plain frame");
+            let fb = b.frame_at(beat).expect("scened frame");
+            assert_frames_bit_identical(&fa, &fb, &format!("inert scene at beat {beat}"));
+        }
+        // The inert scenes compile no variant: every cue reuses a base oscillation.
+        for cue_index in 0..3 {
+            assert!(
+                b.cue_osc[cue_index] < b.project.oscillations.len(),
+                "cue {cue_index} must reuse a base-compiled oscillation"
+            );
+        }
+    }
+
+    /// A scene `params` graph id (`fit.margin`) reaches the frame as if the oscillation's
+    /// node held that value, and a cue scene variant does not leak into neighbouring cues
+    /// that share the same oscillation.
+    #[test]
+    fn cue_scene_param_changes_the_frame_and_matches_the_graph_write() {
+        let cues = vec![
+            cue("a", 4.0, cut()),
+            cue("a", 4.0, cut()),
+            cue("a", 4.0, cut()),
+        ];
+        let plain = project(cues, false);
+        let mut scened = plain.clone();
+        let mut wide = scene_with("wide", Some("a"));
+        wide.params.insert("fit.margin".into(), 0.35);
+        scened.scenes = vec![wide];
+        scened.cues[1].scene = Some("wide".into());
+        assert!(scened.validate().is_ok(), "{:?}", scened.validate());
+
+        // Reference: the same value written into oscillation `a`'s own `fit` margin.
+        let mut reference = plain.clone();
+        let fit_index = reference.oscillations[0]
+            .graph
+            .node_index("fit")
+            .expect("the fixture has a fit node");
+        reference.oscillations[0].graph.nodes[fit_index].params[0] = 0.35;
+
+        let mut base = ProjectEngine::new(&plain).expect("plain loads");
+        let mut engine = ProjectEngine::new(&scened).expect("scened loads");
+        let mut ref_engine = ProjectEngine::new(&reference).expect("reference loads");
+
+        // Cue 1 (beats 4..8) renders the scene's graph value bit-for-bit...
+        for beat in [4.0, 5.0, 7.5] {
+            let got = engine.frame_at(beat).expect("scene frame");
+            let want = ref_engine.frame_at(beat).expect("reference frame");
+            assert_frames_bit_identical(&got, &want, &format!("scene fit.margin at beat {beat}"));
+            let plain_frame = base.frame_at(beat).expect("plain frame");
+            assert_ne!(
+                got.xy, plain_frame.xy,
+                "beat {beat}: the scene's fit.margin must reach the frame"
+            );
+        }
+        // ...and cues 0 and 2 stay byte-identical to the no-scene project, before and
+        // after the scene cue has rendered.
+        for beat in [0.0, 1.5, 8.0, 9.5] {
+            let got = engine.frame_at(beat).expect("neighbour frame");
+            let want = base.frame_at(beat).expect("plain frame");
+            assert_frames_bit_identical(&got, &want, &format!("no-scene cue at beat {beat}"));
+        }
+        assert!(engine.cue_osc[1] >= 2, "cue 1 compiled a scene variant");
+        assert_eq!(engine.cue_osc[0], 0);
+        assert_eq!(engine.cue_osc[2], 0);
+    }
+
+    /// `Scene.motion` replaces the oscillation's motion for that cue, matching an
+    /// oscillation whose own `motion` holds the override bit-for-bit.
+    #[test]
+    fn cue_scene_motion_override_changes_motion_and_matches_the_oscillation_motion() {
+        let plain = project(vec![cue("a", 8.0, cut())], false);
+        let sway = OscMotion {
+            mode: MotionMode::Sway,
+            period_beats: 2.0,
+            amp: 0.20,
+            phase: 0.0,
+        };
+        let mut scened = plain.clone();
+        let mut scene = scene_with("sway", Some("a"));
+        scene.motion = Some(sway);
+        scened.scenes = vec![scene];
+        scened.cues[0].scene = Some("sway".into());
+        assert!(scened.validate().is_ok(), "{:?}", scened.validate());
+
+        let mut reference = plain.clone();
+        reference.oscillations[0].motion = sway;
+
+        let mut base = ProjectEngine::new(&plain).expect("plain loads");
+        let mut engine = ProjectEngine::new(&scened).expect("scened loads");
+        let mut ref_engine = ProjectEngine::new(&reference).expect("reference loads");
+        for beat in [0.0, 0.25, 0.5, 1.0, 2.5] {
+            let got = engine.frame_at(beat).expect("scene frame");
+            let want = ref_engine.frame_at(beat).expect("reference frame");
+            assert_frames_bit_identical(&got, &want, &format!("scene motion at beat {beat}"));
+            let still = base.frame_at(beat).expect("plain frame");
+            assert_ne!(
+                got.xy, still.xy,
+                "beat {beat}: the scene's motion must reach the frame"
+            );
+        }
+        // A scene whose motion equals the oscillation's own compiles no variant.
+        let mut same = plain.clone();
+        let mut same_scene = scene_with("same", Some("a"));
+        same_scene.motion = Some(OscMotion::off());
+        same.scenes = vec![same_scene];
+        same.cues[0].scene = Some("same".into());
+        let same_engine = ProjectEngine::new(&same).expect("same loads");
+        assert_eq!(
+            same_engine.cue_osc[0], 0,
+            "an equal-motion scene reuses the base oscillation"
+        );
+    }
+
+    /// `motion.*` entries in a scene's `params` route into the cue's motion spec (not a
+    /// graph node): `motion.preset` starts a preset bundle, the three numbers refine it,
+    /// and `motion.loop` is accepted scene data with no frame effect.
+    #[test]
+    fn cue_scene_motion_params_route_into_the_motion_spec() {
+        let plain = project(vec![cue("a", 8.0, cut())], false);
+        let mut scened = plain.clone();
+        let mut scene = scene_with("signal", Some("a"));
+        scene.params.insert("motion.preset".into(), 1.0); // sway
+        scene.params.insert("motion.amp".into(), 0.5);
+        scene.params.insert("motion.period_beats".into(), 4.0);
+        scene.params.insert("motion.phase".into(), 0.25);
+        scene.params.insert("motion.loop".into(), 90.0);
+        scened.scenes = vec![scene];
+        scened.cues[0].scene = Some("signal".into());
+        assert!(scened.validate().is_ok(), "{:?}", scened.validate());
+
+        // The preset bundle started by `motion.preset` plus the three numbers equals the
+        // same sway as the oscillation's own motion.
+        let mut reference = plain.clone();
+        reference.oscillations[0].motion = OscMotion {
+            mode: MotionMode::Sway,
+            period_beats: 4.0,
+            amp: 0.5,
+            phase: 0.25,
+        };
+        let mut base = ProjectEngine::new(&plain).expect("plain loads");
+        let mut engine = ProjectEngine::new(&scened).expect("scened loads");
+        let mut ref_engine = ProjectEngine::new(&reference).expect("reference loads");
+        for beat in [0.0, 0.5, 1.0, 3.0] {
+            let got = engine.frame_at(beat).expect("scene frame");
+            let want = ref_engine.frame_at(beat).expect("reference frame");
+            assert_frames_bit_identical(&got, &want, &format!("motion params at beat {beat}"));
+            assert_ne!(
+                got.xy,
+                base.frame_at(beat).expect("plain frame").xy,
+                "beat {beat}: motion.* scene params must move the frame"
+            );
+        }
+
+        // `motion.loop` is inert: removing it is byte-identical.
+        let mut without_loop = scened.clone();
+        without_loop.scenes[0].params.remove("motion.loop");
+        let mut a = ProjectEngine::new(&scened).expect("loads");
+        let mut b = ProjectEngine::new(&without_loop).expect("loads");
+        for beat in [0.0, 0.5, 1.0] {
+            assert_frames_bit_identical(
+                &a.frame_at(beat).expect("with loop"),
+                &b.frame_at(beat).expect("without loop"),
+                "motion.loop is inert",
+            );
+        }
+
+        // A preset the `OscMotion` record cannot spell (`spin_x`) also reaches the frame.
+        let mut spun = plain.clone();
+        let mut spin_scene = scene_with("spin", Some("a"));
+        spin_scene.params.insert("motion.preset".into(), 2.0); // spin_x
+        spun.scenes = vec![spin_scene];
+        spun.cues[0].scene = Some("spin".into());
+        let mut spun_engine = ProjectEngine::new(&spun).expect("spin loads");
+        let mut base = ProjectEngine::new(&plain).expect("plain loads");
+        assert_ne!(
+            spun_engine.frame_at(0.5).expect("spin frame").xy,
+            base.frame_at(0.5).expect("plain frame").xy,
+            "the spin_x preset bundle reaches the frame"
+        );
+    }
+
+    /// During a transition each side's scene overrides apply at that side's own local beat:
+    /// the scened project is bit-identical to one with the overrides baked into the two
+    /// oscillations, for both blend and morph windows.
+    #[test]
+    fn cue_scene_overrides_apply_to_each_side_of_a_transition_at_its_own_beat() {
+        for transition in [blend(2.0), morph(2.0)] {
+            let kind = transition.kind;
+            let plain = project(vec![cue("a", 4.0, cut()), cue("b", 4.0, transition)], false);
+            let sway = OscMotion {
+                mode: MotionMode::Sway,
+                period_beats: 2.0,
+                amp: 0.30,
+                phase: 0.0,
+            };
+            let mut scened = plain.clone();
+            let mut warm = scene_with("warm", Some("a"));
+            warm.motion = Some(sway);
+            let mut wide = scene_with("wide", Some("b"));
+            wide.params.insert("fit.margin".into(), 0.42);
+            scened.scenes = vec![warm, wide];
+            scened.cues[0].scene = Some("warm".into());
+            scened.cues[1].scene = Some("wide".into());
+            assert!(
+                scened.validate().is_ok(),
+                "{kind:?}: {:?}",
+                scened.validate()
+            );
+
+            // Baked reference: the overrides written into the two oscillations instead.
+            let mut baked = plain.clone();
+            baked.oscillations[0].motion = sway;
+            let fit_index = baked.oscillations[1]
+                .graph
+                .node_index("fit")
+                .expect("the fixture has a fit node");
+            baked.oscillations[1].graph.nodes[fit_index].params[0] = 0.42;
+            baked.scenes.clear();
+            for cue in &mut baked.cues {
+                cue.scene = None;
+            }
+
+            let mut engine = ProjectEngine::new(&scened).expect("scened loads");
+            let mut ref_engine = ProjectEngine::new(&baked).expect("baked loads");
+            for beat in [3.5, 4.0, 4.5, 5.0, 5.5, 5.999, 6.0, 7.5] {
+                let got = engine.frame_at(beat).expect("scened frame");
+                let want = ref_engine.frame_at(beat).expect("baked frame");
+                assert_frames_bit_identical(
+                    &got,
+                    &want,
+                    &format!("{kind:?} scene overrides at beat {beat}"),
+                );
+            }
+            assert!(
+                engine.cue_osc[0] >= 2 && engine.cue_osc[1] >= 2,
+                "{kind:?}: both cues compiled scene variants"
+            );
+            assert_eq!(ref_engine.cue_osc[0], 0);
+            assert_eq!(ref_engine.cue_osc[1], 1);
+        }
+    }
+
+    /// A cue that names only a scene borrows the scene's oscillation: the engine compiles
+    /// and renders it with the scene's overrides, bit-identical to the baked oscillation.
+    #[test]
+    fn cue_naming_only_a_scene_renders_through_its_scene() {
+        let plain = project(vec![cue("a", 4.0, cut())], false);
+        let mut scened = plain.clone();
+        let mut only = scene_with("only", Some("b"));
+        only.params.insert("fit.margin".into(), 0.3);
+        scened.scenes = vec![only];
+        scened.cues[0] = Cue::new("", 4.0, cut()).with_scene("only");
+        assert!(scened.validate().is_ok(), "{:?}", scened.validate());
+
+        // Reference: cue `b` with the scene's fit margin baked into oscillation `b`.
+        let mut reference = plain.clone();
+        reference.cues[0].oscillation = "b".into();
+        let fit_index = reference.oscillations[1]
+            .graph
+            .node_index("fit")
+            .expect("the fixture has a fit node");
+        reference.oscillations[1].graph.nodes[fit_index].params[0] = 0.3;
+
+        let mut engine = ProjectEngine::new(&scened).expect("scened loads");
+        let mut ref_engine = ProjectEngine::new(&reference).expect("reference loads");
+        for beat in [0.0, 1.0, 3.5] {
+            let got = engine.frame_at(beat).expect("scene-supplied frame");
+            let want = ref_engine.frame_at(beat).expect("reference frame");
+            assert_frames_bit_identical(
+                &got,
+                &want,
+                &format!("scene-supplied oscillation at beat {beat}"),
+            );
+        }
+        assert!(
+            engine.cue_osc[0] >= 2,
+            "the scene override compiled a variant of oscillation `b`"
+        );
+    }
+
+    /// `set_transport` is the preview editor's unsaved bpm / loop override: it moves the
+    /// engine's transport without touching the cue list, and refuses a bad bpm.
+    #[test]
+    fn set_transport_sets_bpm_and_looping_and_rejects_a_bad_bpm() {
+        let mut engine = plain_engine();
+        engine.set_transport(90.0, true).expect("a valid bpm");
+        assert_eq!(engine.project.bpm, 90.0);
+        assert!(engine.project.looping);
+        engine.set_transport(140.0, false).expect("a valid bpm");
+        assert_eq!(engine.project.bpm, 140.0);
+        assert!(!engine.project.looping);
+        assert!(engine.set_transport(0.0, true).is_err());
+        assert!(engine.set_transport(f64::NAN, true).is_err());
+        assert!(engine.set_transport(f64::INFINITY, true).is_err());
+        assert_eq!(
+            engine.project.bpm, 140.0,
+            "a refused override changes nothing"
+        );
+        assert!(!engine.project.looping);
     }
 }
