@@ -447,6 +447,9 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
         }),
     };
     let outcome = pipeline::render(&project, &args.input, &request, Subject::Project)?;
+    for note in &outcome.mix_notes {
+        eprintln!("{note}");
+    }
 
     Ok(Summary {
         name: project.name.clone(),

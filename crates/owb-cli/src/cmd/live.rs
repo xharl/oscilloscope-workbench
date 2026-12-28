@@ -973,6 +973,11 @@ fn prepare(args: &Args, input: &PathBuf) -> Result<(Session, RunInfo), Fail> {
 /// Do the work for a loaded project: `--dry` or the live loop, then the summary.
 fn run_project(args: &Args, input: &PathBuf, out: &mut dyn fmt::Write) -> Result<Outcome, Fail> {
     let (mut session, info) = prepare(args, input)?;
+    // The document mixer notes (`stream` is Rack-only, `mute` silences the output), once
+    // per project and on stderr so the stdout header is unchanged.
+    for note in session.project().mix_notes() {
+        eprintln!("{note}");
+    }
     if args.dry {
         dry_run(args, &mut session, &info, out)
     } else {

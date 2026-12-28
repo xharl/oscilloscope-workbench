@@ -34,6 +34,33 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   CRT, status strip), with a static component demo at `tools/plate-demo/index.html`.
 
 - **Rack mixer core** (`owb-params`, `owb-dsp::mix`): registry rows `mix.gain_a` / `mix.gain_b` (dB, −60…+12, default 0), `mix.xfade` (0…1, default 0) and `mix.law` (`linear` / `equal_power` / `smooth`, default `smooth`); `owb_dsp::mix::{FaderLaw, fader, db_to_gain, rack_gains}` — the selectable crossfade law, the −60 dB off-detent dB→gain rule and the `MixGains` bundle (channel B absent ⇒ music gains 0, mute ⇒ all four gains 0).
+- **Rack mixer — document block, offline Rack render and the engine** (`owb-project`,
+  `owb-cli`):
+  - `Oscillation.mix` (`owb_project::osc::OscMix`: `source` `none`/`file`/`stream`,
+    `path`, `device`, `law` `linear`/`equal_power`/`smooth`, `gain_a`/`gain_b` in dB
+    −60…+12, `xfade` 0…1, `mute`) in `.osc` and inline `.owb` oscillations; absent = the
+    mixer off with the defaults and no `mix` key written, so existing documents round-trip
+    byte-identical. Validation names the oscillation (gains, `xfade`, `file` needs a
+    non-empty `path`); `prepare_project` resolves and checks the bed path (a missing or
+    non-stereo bed is a load error naming the oscillation).
+  - `RackRequest.mix: Option<RackMix>` (`source`, `path`, `device`, `mute`; absent = none,
+    mute false, old payloads unchanged) and `owb_project::rack::mix_gains(values, has_b)` —
+    resolves `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law` through their registry
+    specs and builds the `MixGains` through `owb_dsp::mix::rack_gains` (registry defaults
+    ⇒ `MixGains::SHAPE_ONLY`, the identity contract).
+  - `owb_cli::api::render_rack` applies the mixer per frame before the tube: channel B is
+    the stereo WAV bed slice `k·n..k·n+n` for `source = file`, the gains are constant
+    (offline parity) through `mix_into`, `mute` zeroes the output, and the video is
+    encoded from the post-mix frame. `stream` is refused offline (`rack render: a stream
+    cannot be rendered — choose a file or turn channel B off`); a bad bed is a `rack: mix
+    file …` error.
+  - `ProjectEngine::frame_at` applies each oscillation's file mix before the tube (bed
+    cached by path at the profile's rate; blend/morph transitions combine the mixed
+    sides); `source = stream` is rendered as channel A only and noted once per project;
+    `mute` zeroes the mixed frame and prints the one-line note. `owb osc render`,
+    `owb project render` (WAV, video and PNG), `owb project play`, `owb show` and the GUI
+    Show/preview paths share this one engine rule; the Show's `--music` timeline bed sums
+    on top of it.
 - **Shape × music mixer — offline parity** (`owb-dsp::mix`, `owb project render --music`):
   - `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — the mixer sums the stereo music pair
     into the shape XY pair per channel: `X = shape_x·shape[0] + music_l·music[0]`,

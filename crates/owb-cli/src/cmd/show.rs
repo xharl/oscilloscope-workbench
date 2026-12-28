@@ -766,6 +766,10 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
     let mut tap_jsonl = String::new();
 
     // 3. The show runtime: internal transport, or a synthetic 24 ppqn MIDI clock.
+    // The document mixer notes (`stream` is Rack-only, `mute` silences the output) once.
+    for note in project.mix_notes() {
+        eprintln!("{note}");
+    }
     let mut show = ShowRuntime::new(project.clone(), args.clock.show_clock())
         .map_err(|e| Fail::failed(format!("cannot render {}: {e}", args.input.display())))?;
     let tick_secs = 60.0 / (bpm * 24.0);

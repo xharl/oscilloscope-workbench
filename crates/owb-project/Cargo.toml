@@ -10,6 +10,7 @@ repository.workspace = true
 owb-audio = { workspace = true }
 owb-control = { workspace = true }
 owb-core = { workspace = true }
+owb-dsp = { workspace = true }
 owb-geom = { workspace = true }
 owb-graph = { workspace = true }
 owb-params = { workspace = true }

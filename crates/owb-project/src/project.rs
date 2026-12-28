@@ -71,7 +71,7 @@ use owb_control::clock::{MAX_BPM, MIN_BPM};
 use owb_graph::{Graph, Registry};
 use serde::{Deserialize, Serialize};
 
-use crate::osc::{OscLook, OscMotion, Oscillation};
+use crate::osc::{MixSource, OscLook, OscMotion, Oscillation};
 use crate::session::Quantise;
 
 /// Format tag written into every `.owb` file.
@@ -828,6 +828,36 @@ impl Project {
     /// The embedded oscillation called `name`.
     pub fn oscillation(&self, name: &str) -> Option<&Oscillation> {
         self.oscillations.iter().find(|osc| osc.name == name)
+    }
+
+    /// The document mixer notes, one line per oscillation in document order.
+    ///
+    /// A `stream` channel-B source is Rack-only, so project/offline consumers render
+    /// channel A only and say so once (`project: oscillation "intro" mix source "stream"
+    /// is Rack-only — channel B silent`); a `mute` silences the output everywhere (`note:
+    /// oscillation "intro" mix mute on — output silent`). Consumers print these once per
+    /// project, never per frame; the engine keeps the same list for its callers
+    /// ([`crate::ProjectEngine::mix_notes`]).
+    pub fn mix_notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        for osc in &self.oscillations {
+            let Some(mix) = &osc.mix else {
+                continue;
+            };
+            if mix.source == MixSource::Stream {
+                notes.push(format!(
+                    "project: oscillation {:?} mix source \"stream\" is Rack-only — channel B silent",
+                    osc.name
+                ));
+            }
+            if mix.mute {
+                notes.push(format!(
+                    "note: oscillation {:?} mix mute on — output silent",
+                    osc.name
+                ));
+            }
+        }
+        notes
     }
 
     /// The scene called `name`.
@@ -2309,5 +2339,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn project_inline_oscillations_carry_the_mix_block() {
+        use crate::osc::{MixLaw, OscMix};
+
+        // No mix: the project serialises without any `mix` key.
+        let project = demo();
+        let json = to_project_json(&project).expect("the project serialises");
+        assert!(
+            !json.contains("\"mix\""),
+            "a project without mixer blocks writes no mix key: {json}"
+        );
+        assert_eq!(
+            to_project_json(&parse_project(&json).unwrap()).unwrap(),
+            json
+        );
+
+        // An inline oscillation carries the same block as a standalone `.osc`.
+        let mut project = demo();
+        project.oscillations[0].mix = Some(OscMix {
+            source: MixSource::File,
+            path: Some("bed.wav".into()),
+            law: MixLaw::EqualPower,
+            gain_a: 0.0,
+            gain_b: -1.9,
+            xfade: 0.25,
+            mute: true,
+            ..OscMix::default()
+        });
+        let json = to_project_json(&project).expect("the mixed project serialises");
+        assert!(json.contains("\"mix\""), "{json}");
+        assert!(json.contains("\"source\": \"file\""), "{json}");
+        assert!(json.contains("\"path\": \"bed.wav\""), "{json}");
+        assert!(json.contains("\"law\": \"equal_power\""), "{json}");
+        assert!(json.contains("\"mute\": true"), "{json}");
+        let back = parse_project(&json).expect("the mixed project parses");
+        assert_eq!(back.oscillations[0].mix, project.oscillations[0].mix);
+        assert_eq!(back, project);
+        assert_eq!(to_project_json(&back).unwrap(), json);
+
+        // Validation reaches the inline block and names the oscillation.
+        let mut bad = project.clone();
+        bad.oscillations[0].mix.as_mut().unwrap().xfade = 1.5;
+        let err = bad.validate().expect_err("an out-of-range xfade must fail");
+        assert!(
+            err.contains(&format!("oscillation {:?}", bad.oscillations[0].name)),
+            "{err}"
+        );
+        assert!(err.contains("mix.xfade"), "{err}");
+
+        // The notes: one stream line and one mute line per oscillation, in document order.
+        let mut notes = bad.clone();
+        notes.oscillations[0].mix.as_mut().unwrap().xfade = 0.25;
+        notes.oscillations[0].mix.as_mut().unwrap().source = MixSource::Stream;
+        notes.oscillations[0].mix.as_mut().unwrap().path = None;
+        let lines = notes.mix_notes();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("project: oscillation \"")
+                && lines[0].ends_with("mix source \"stream\" is Rack-only — channel B silent"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "note: oscillation {:?} mix mute on — output silent",
+                notes.oscillations[0].name
+            )
+        );
+        assert!(
+            demo().mix_notes().is_empty(),
+            "an unmixed project has no notes"
+        );
     }
 }

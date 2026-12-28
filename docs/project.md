@@ -47,6 +47,8 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   "graph": { "...": "owb-graph Graph JSON (source → fit → transform → scan)" },
   "motion": { "mode": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0 },
   "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06, "slow_frac": 0.04, "slow_tau_ms": 50.0 },
+  "mix":   { "source": "file", "path": "bed.wav", "law": "smooth",
+             "gain_a": 0.0, "gain_b": -1.9, "xfade": 0.25, "mute": false },
   "notes": "optional text"
 }
 ```
@@ -58,6 +60,18 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   frame index, so a project's animation is beat-synchronised. `mode: "off"` is allowed; the field is
   optional (absent = off).
 - `look` is the tube (the editor's "Tube" inspector); absent = `CrtLook::default()`.
+- `mix` is the oscillation's output stage (`docs/mix.md` § "Rack mixer — the oscillation
+  document block"): channel A is the generator, channel B is a stereo WAV bed
+  (`source: "file"`, `path` relative to the document when inside it, else absolute) or a
+  live audio input (`source: "stream"`, `device` = host-local cpal id, absent = the default
+  input; Rack-only — project/offline consumers render channel A only). `gain_a` / `gain_b`
+  are in **dB** (`-60` = off … `+12`, `0` = unity), `xfade` is the crossfade position
+  `0…1`, `law` is `linear | equal_power | smooth` (default `smooth`) and `mute` silences
+  the output everywhere. **Absent = the mixer is off with those defaults**, so an existing
+  document writes no `mix` key and round-trips byte-identical. Validation: gains finite in
+  `-60..=12`, `xfade` finite in `0…1`, `source = file` needs a non-empty `path`; the bed
+  itself is resolved and checked when the document is prepared (a missing or non-stereo
+  bed is a load error naming the oscillation, the same asset rule imports follow).
 - `profile` names a `ScopeProfile` (`ideal-dc`, `ac-soundcard-15.9hz`, `tek-2205-like`,
   `vectrex-like`, `dso-xy-like`); absent = `ideal-dc`.
 - Everything needed to recreate the oscillation is inside the file: no external references.
@@ -100,6 +114,8 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
 
 - **oscillations are embedded** (array, referenced by `name`); importing an `.osc` copies it in.
   Names are unique; every cue's `oscillation` must resolve; the project is self-contained.
+  Each inline oscillation carries the same optional `mix` block as a standalone `.osc`
+  (§1): one struct, both files, and a project with no mixer writes no `mix` key.
 - **timing**: cues are contiguous, `length_beats` in beats, in the meter the UI displays as
   bars/beats (`meter: [4,4]` → 4 beats per bar). Cue *i* starts at `Σ_{j<i} length_beats`.
   `loop: true` wraps from the end of the last cue back to cue 0 (its transition applies); `false`
@@ -144,6 +160,20 @@ A **pure function of beat** (no wall clock, no RNG): `frame_at(beat) -> Result<F
      `a = 1` the incoming side's at `in_local` (only the frame index stays the incoming cue's).
 5. `ctx.frame` for the scan = `floor(local_beat_s · fs / n)` per side (so `scan`'s own frame-based
    behaviour follows the beat too).
+6. each side's document mixer (`Oscillation.mix`, §1) is applied to that side's scanned frame
+   **before the tube** — `X = A_x·(g(db_a)·a) + B_l·(g(db_b)·b)`,
+   `Y = A_y·(g(db_a)·a) + B_r·(g(db_b)·b)` through `owb_dsp::mix::mix_into` with the gains
+   `owb_dsp::mix::rack_gains(db_a, db_b, xfade, law, has_b, mute)` (constant — no ramp,
+   offline parity). For `source = file` channel B is the stereo bed slice `k·n .. k·n+n`
+   of the side's local frame index `k` (the bed is loaded once per path at the profile's
+   stream rate and cached). `source = stream` is Rack-only: the side renders channel A
+   only and the project notes it once
+   (`project: oscillation "intro" mix source "stream" is Rack-only — channel B silent`).
+   `mute = true` makes the mixed frame exact zeros for every source and notes
+   `note: oscillation "intro" mix mute on — output silent` once. A blend/morph transition
+   therefore blends/morphs the two mixed sides. `owb osc render`, `owb project render`,
+   `owb project play`, `owb show` and the GUI's Show/preview paths all read this one
+   `frame_at` rule; the Show's own `--music` timeline bed still sums on top of it.
 
 Caching: compiled graph plans per oscillation are kept across calls; a `ProjectEngine` is
 sequential-friendly (called once per frame in increasing beat order by a live loop, or at
