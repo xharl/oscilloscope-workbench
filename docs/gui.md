@@ -500,12 +500,22 @@ paths, host lanes and CC bindings.
   clamp into `[min, max]`, non-finite falls back to the default); `snapshot` is the scene capture.
   The app's own store is a flat registry-seeded value map today (`get_params` / `set_param` /
   `reset_params`); the layered store is wired in with the scene/automation work.
-- **CC-learn.** `cc::CcBinding { channel, cc, param, min, max, curve }` binds one 7-bit control to
-  one id over a value window; `CcLearn` arms a parameter and binds the next `(channel, cc)` that
-  moves; `apply_cc` maps `0..=127` onto the window and writes `Layer::Automation` (unbound control,
-  unknown id or empty window leaves the store untouched). The crate is deliberately MIDI-free:
-  `owb-control` owns the `ControlChange` parser, and the hook from that parser into `apply_cc`
-  (plus a live CC-learn surface) is a later follow-up.
+- **CC-learn.** The document's CC bindings are `owb_project::cc::CcBinding { cc, param_id }`
+  (`Oscillation.cc_bindings`, validated by `validate_cc_bindings`: signal-class registry ids
+  only, CCs 20–23 reserved for the mixer, no duplicate CC). In the Rack, right-clicking a
+  continuous knob arms MIDI learn (`midi_learn { id }`): the value slot shows `LEARN …`, the LCD
+  shows `<id> · move a CC`, and the next control change on the MIDI-IN input binds it (Esc or a
+  second right-click cancels; a reserved CC or a non-signal id is refused with the validation
+  message in the status strip). A bound knob shows a `CC n` sub-mark; right-clicking it again
+  unbinds (`Unbind MIDI`). `midi_bindings` mirrors the list to the backend CC runtime, whose
+  reader thread drains the MIDI-IN input into a lock-free `CcTap` (`owb_control::midi_live`);
+  at the top of every preview and Rack-play tick `apply_cc_overrides` maps `0..=127` onto the
+  spec's `min..=max` and the frame header echoes only the changed bound ids (`cc: [{ id, value }]`).
+  The knob's arc and value follow that echo without writing the registry back, and the moving
+  edit runs the H2 policy: fast-seek while CCs arrive, one exact replay 300 ms after the last
+  one. The `D` drawer lists the bindings read-only (`CC BINDINGS`: `CC n → id`), and the
+  Settings dialog's `MIDI IN` block enables the input and picks its port
+  (`settings.json`: `midiInEnabled`, `midiInPort`; `midi_ports` lists the host inputs).
 - **OSC.** `owb_control::osc::to_param` parses `/owb/param/<group>/<name>` (a slash in the path is
   a dot in the id, so `/owb/param/xform/rz 90` writes `xform.rz`), looks the id up in the registry
   and clamps a numeric argument through its spec. An unknown id, a missing id, a non-numeric

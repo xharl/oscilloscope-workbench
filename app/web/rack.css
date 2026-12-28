@@ -889,3 +889,88 @@
   font-weight: 600;
   color: var(--pl-ink-2);
 }
+
+/* ─────────────────────────── MIDI CC (learn, bindings) ─────────────────────────── */
+
+/* A bound knob's `CC n` sub-mark under its label; `is-learn` while an armed learn
+   shows `LEARN …` in the value slot. */
+.pl-sub {
+  display: block;
+  margin-top: -1px;
+  font: 600 8px/1.1 var(--pl-f-mono);
+  letter-spacing: .06em;
+  color: var(--pl-ink-3);
+  white-space: nowrap;
+  text-align: center;
+}
+.pl-ctl.is-cc .pl-sub {
+  color: #7fd6c2;
+}
+.pl-knob.is-learn .pl-arc {
+  stroke-dasharray: 3 3;
+}
+.pl-ctl.is-learn .pl-vl {
+  color: #ffd27d;
+  animation: ccLearnPulse 1s ease-in-out infinite;
+}
+@keyframes ccLearnPulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: .45; }
+}
+
+/* Settings → MIDI IN: the enable row's checkbox label. */
+.settings-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: .04em;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+.settings-check input[type="checkbox"] {
+  margin: 0;
+  accent-color: #7fd6c2;
+}
+
+/* D drawer → CC BINDINGS: read-only `CC n → id` rows. */
+.cc-bindings {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 6px;
+}
+.cc-bind-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font: 500 9px/1.4 var(--font-mono);
+  letter-spacing: .02em;
+  color: var(--ink-dim);
+}
+.cc-bind-cc {
+  color: #7fd6c2;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.cc-bind-arrow {
+  color: var(--faint);
+}
+.cc-bind-id {
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cc-bind-val {
+  margin-left: auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.cc-bind-empty {
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  letter-spacing: .04em;
+  color: var(--faint);
+}

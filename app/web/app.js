@@ -79,6 +79,10 @@
     // The four numeric mixer ids (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`)
     // live in `paramValues` like every other registry value.
     mix: { source: 'none', path: '', device: '', mute: false },
+    // MIDI CC bindings of the open document (`Oscillation.cc_bindings`): `{ cc, param_id }`
+    // with `cc` 0..127 and a signal-class registry id. The backend CC runtime mirrors
+    // this list (`midi_bindings`); echo frames drive the bound knobs' arcs.
+    ccBindings: [],
     // Registry-backed render state: `paramValues` mirrors the backend parameter store
     // (seeded from `get_params()` at boot, updated by `set_param` / `reset_params`
     // replies). The Rack graph is built by the backend from these values; JS keeps no
@@ -185,7 +189,7 @@
   };
 
   // App-wide settings persisted by the backend (`get_settings` / `save_settings`).
-  const DEFAULT_SETTINGS = { audioOutputDevice: null, previewRes: 512, previewFps: 10 };
+  const DEFAULT_SETTINGS = { audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512, previewFps: 10 };
   let appSettings = { ...DEFAULT_SETTINGS };
 
   const IMPORT_KINDS = {
@@ -348,6 +352,17 @@
   const plateControls = new Map(); // registry id -> { spec, kind, handle }
   const paramWriteQueue = new Map(); // registry id -> { spec, raw, opts } (one flush / rAF)
   let paramFlushRaf = 0;
+  // MIDI CC control (right-click learn + echo-driven knobs). `learn` is the armed
+  // target while the value slot shows `LEARN …`; the backend MIDI input completes the
+  // binding on the next control change and reports it through `midi_learn_status`.
+  const ccUi = {
+    learn: null,      // { id, spec } while a learn is armed
+    poll: 0,          // learn-status poll timer
+    learnSeq: 0,      // bumps on arm/cancel so a stale reply is dropped
+    echo: {},         // id -> last echoed value (echo frames only carry changes)
+    seekTimer: 0,     // clears the MOD · SEEK tag 300 ms after the last echo
+    bindingsOpen: false,
+  };
   // Rack Reset request in flight (#rackReset disabled while busy).
   let rackResetBusy = false;
   // Shell overlays: the Export menu, the `?` keyboard map and the `D` developer drawer.
@@ -762,6 +777,17 @@
       }
       const mixFields = mixPreviewFields();
       if (mixFields) Object.assign(req, mixFields);
+      // Live MIDI CC: the engine applies the document's CC bindings to these registry
+      // values at the top of every preview tick and rebuilds the Rack graph from them
+      // (no invoke per CC message). A custom graph is not derived from the values, so
+      // it opts out.
+      if (!custom) {
+        const base = rackGraphRequest();
+        req.ccApply = true;
+        req.ccValues = { ...state.paramValues };
+        req.ccSource = base.source;
+        req.ccMix = base.mix;
+      }
       snap.rack = req;
     } else {
       snap.path = wbp().doc ? wbp().doc.path : '';
@@ -1428,6 +1454,9 @@
       hideError();
     }
     syncPreviewState(header);
+    if (header.surface !== 'project' && Array.isArray(header.cc) && header.cc.length) {
+      applyCcEcho(header.cc);
+    }
 
     postPreviewFrame(header, message, offset, imageBytes);
 
@@ -2467,6 +2496,7 @@
     const btn = $('#devToggle');
     if (btn) btn.setAttribute('aria-expanded', drawerOpen ? 'true' : 'false');
     if (drawerOpen) {
+      renderCcBindings();
       // The debug pane was display:none: drop the cached size so drawDebug() re-measures
       // (the ResizeObserver's next entry then draws it).
       debugVis.rectCssW = 0;
@@ -3413,6 +3443,9 @@
           onCommit: (raw) => commitParamText(spec, raw, handle),
         });
       },
+      // Right-click: unbound knobs arm MIDI learn (the next CC binds); a bound knob
+      // offers unbind. A screen-class id is refused with the status-strip message.
+      onContextMenu: (ctx) => handleKnobContextMenu(id, spec, ctx),
     });
     handle.knobEl.addEventListener('pointerdown', () => {
       editState.knobDrag.add(id);
@@ -3424,6 +3457,8 @@
     handle.knobEl.addEventListener('pointercancel', end);
     cont.appendChild(handle.el);
     plateControls.set(id, { spec, kind: 'knob', handle });
+    const bound = ccBindingForParam(id);
+    if (bound) handle.setSubMark(`CC ${bound.cc}`);
     return handle;
   }
 
@@ -4122,9 +4157,12 @@
     }
     appSettings = {
       audioOutputDevice: s.audioOutputDevice ? String(s.audioOutputDevice) : null,
+      midiInEnabled: Boolean(s.midiInEnabled),
+      midiInPort: s.midiInPort ? String(s.midiInPort) : null,
       previewRes: rasterRes,
       previewFps: fps,
     };
+    syncMidiSettingsUi();
     if (appSettings.audioOutputDevice === null ||
         !setSelectValue($('#wbDevice'), appSettings.audioOutputDevice)) {
       setSelectValue($('#wbDevice'), null);
@@ -4199,10 +4237,14 @@
     const dlg = $('#settingsDialog');
     if (!dlg) return;
     syncSettingsControls();
+    ensureMidiSettingsUi();
+    syncMidiSettingsUi();
     setText('#settingsStatus', '');
     setText('#settingsAudioNote', '');
+    setText('#settingsMidiNote', '');
     dlg.hidden = false;
     refreshSettingsAudioDevices();
+    refreshSettingsMidiPorts();
   }
 
   async function saveSettingsFromDialog() {
@@ -4236,12 +4278,15 @@
       }
       const settings = {
         audioOutputDevice: (deviceSel && deviceSel.value) || null,
+        midiInEnabled: Boolean($('#settingsMidiEnable') && $('#settingsMidiEnable').checked),
+        midiInPort: ($('#settingsMidiDevice') && $('#settingsMidiDevice').value) || null,
         previewRes: state.preview.res,
         previewFps: state.preview.playFps,
       };
       await invoke('save_settings', { settings });
       appSettings = { ...settings };
       syncSettingsControls();
+      syncMidiSettingsUi();
       setText('#settingsStatus', 'saved');
       // A device change while the Rack is audible restarts the play thread on the new
       // output (`rack_play_start` joins the previous run).
@@ -4266,12 +4311,15 @@
       }
       const settings = {
         audioOutputDevice: null,
+        midiInEnabled: false,
+        midiInPort: null,
         previewRes: state.preview.res,
         previewFps: state.preview.playFps,
       };
       await invoke('save_settings', { settings });
       appSettings = { ...settings };
       syncSettingsControls();
+      syncMidiSettingsUi();
       const sel = $('#settingsAudioDevice');
       if (sel) sel.value = '';
       setText('#settingsStatus', 'reset to defaults');
@@ -4279,6 +4327,481 @@
     } catch (err) {
       setText('#settingsStatus', `reset failed — ${errText(err)}`);
     }
+  }
+
+  // ───────────────────────────── MIDI CC control ─────────────────────────────
+  // The document's bindings (`state.ccBindings`) are the one list: right-click learn,
+  // unbind, `osc_open` and `osc_save` all go through it, and every change is mirrored
+  // to the backend CC runtime (`midi_bindings`) that applies the CCs at the preview
+  // and play ticks. The preview frame header echoes the bound ids whose CC value
+  // changed; the echo moves the knob's arc/value without writing the registry back.
+
+  function normalizeCcBindings(list) {
+    const out = [];
+    for (const raw of (Array.isArray(list) ? list : [])) {
+      if (!raw) continue;
+      const cc = Number(raw.cc);
+      const id = String(raw.param_id != null ? raw.param_id : (raw.paramId != null ? raw.paramId : ''));
+      if (!Number.isInteger(cc) || cc < 0 || cc > 127 || !id) continue;
+      out.push({ cc, param_id: id });
+    }
+    return out;
+  }
+
+  function ccBindingsPayload() {
+    return (state.ccBindings || []).map((b) => ({ cc: b.cc, param_id: b.param_id }));
+  }
+
+  function ccBindingForParam(id) {
+    return (state.ccBindings || []).find((b) => b.param_id === id) || null;
+  }
+
+  function ccBindingForCc(cc) {
+    return (state.ccBindings || []).find((b) => b.cc === cc) || null;
+  }
+
+  // Mirror the bindings to the backend CC runtime; the reply is the validated list.
+  async function syncBackendCcBindings() {
+    try {
+      const saved = await invoke('midi_bindings', { bindings: ccBindingsPayload() });
+      if (Array.isArray(saved)) state.ccBindings = normalizeCcBindings(saved);
+    } catch (err) {
+      logUi(`CC bindings: ${errText(err)}`);
+    }
+    syncCcMarks();
+    renderCcBindings();
+  }
+
+  // Replace the document's binding list, refresh the knob sub-marks and the drawer.
+  function setCcBindings(list, { push = true } = {}) {
+    state.ccBindings = normalizeCcBindings(list);
+    ccUi.echo = {};
+    syncCcMarks();
+    renderCcBindings();
+    if (push) syncBackendCcBindings();
+  }
+
+  function syncCcMarks() {
+    for (const [id, pc] of plateControls) {
+      if (pc.kind !== 'knob' || !pc.handle || typeof pc.handle.setSubMark !== 'function') continue;
+      const bound = ccBindingForParam(id);
+      pc.handle.setSubMark(bound ? `CC ${bound.cc}` : null);
+    }
+  }
+
+  // Read-only CC BINDINGS list in the `D` drawer (`CC n → id`), newest first.
+  function ensureCcBindingsDrawer() {
+    if ($('#devSecCc')) return;
+    const drawer = $('#devDrawer');
+    if (!drawer) return;
+    const sec = document.createElement('details');
+    sec.className = 'disclosure dev-sec';
+    sec.id = 'devSecCc';
+    const summary = document.createElement('summary');
+    summary.textContent = 'CC BINDINGS';
+    sec.appendChild(summary);
+    const body = document.createElement('div');
+    body.className = 'disclosure-body dev-sec-body';
+    const head = document.createElement('div');
+    head.className = 'dev-sec-head';
+    const title = document.createElement('span');
+    title.textContent = 'CC BINDINGS';
+    head.appendChild(title);
+    const count = document.createElement('span');
+    count.className = 'dev-tag';
+    count.id = 'ccBindingsCount';
+    count.textContent = '0';
+    head.appendChild(count);
+    body.appendChild(head);
+    const list = document.createElement('div');
+    list.className = 'cc-bindings';
+    list.id = 'ccBindingsList';
+    body.appendChild(list);
+    sec.appendChild(body);
+    sec.addEventListener('toggle', () => {
+      ccUi.bindingsOpen = sec.open;
+      if (sec.open) renderCcBindings();
+    });
+    drawer.appendChild(sec);
+    renderCcBindings();
+  }
+
+  function renderCcBindings() {
+    const list = $('#ccBindingsList');
+    if (!list) return;
+    const bindings = (state.ccBindings || []).slice().sort((a, b) => a.cc - b.cc);
+    setText('#ccBindingsCount', String(bindings.length));
+    list.innerHTML = '';
+    if (!bindings.length) {
+      const empty = document.createElement('div');
+      empty.className = 'cc-bind-empty';
+      empty.textContent = 'no CC bindings — right-click a knob to learn';
+      list.appendChild(empty);
+      return;
+    }
+    for (const binding of bindings) {
+      const row = document.createElement('div');
+      row.className = 'cc-bind-row';
+      row.dataset.cc = String(binding.cc);
+      row.dataset.paramId = binding.param_id;
+      const ccEl = document.createElement('span');
+      ccEl.className = 'cc-bind-cc';
+      ccEl.textContent = `CC ${binding.cc}`;
+      const arrow = document.createElement('span');
+      arrow.className = 'cc-bind-arrow';
+      arrow.textContent = '→';
+      const idEl = document.createElement('span');
+      idEl.className = 'cc-bind-id';
+      idEl.textContent = binding.param_id;
+      row.appendChild(ccEl);
+      row.appendChild(arrow);
+      row.appendChild(idEl);
+      const live = ccUi.echo[binding.param_id];
+      if (live != null && Number.isFinite(Number(live))) {
+        const val = document.createElement('span');
+        val.className = 'cc-bind-val';
+        const spec = paramSpecs.get(binding.param_id);
+        val.textContent = spec ? formatParamValue(spec, live) : String(live);
+        row.appendChild(val);
+      }
+      list.appendChild(row);
+    }
+  }
+
+  // A preview frame header's `cc` echo: `[{ id, value }]` for bound ids whose resolved
+  // CC value changed. The knob follows the value (arc + value slot) and the registry is
+  // NOT written back — the backend owns the override at the tick. A signal-class id
+  // enters the H2 moving edit state: fast-seek while the CCs keep arriving, one exact
+  // replay after 300 ms of quiet.
+  function applyCcEcho(entries) {
+    let changed = false;
+    for (const entry of entries) {
+      if (!entry) continue;
+      const id = String(entry.id || '');
+      const value = Number(entry.value);
+      if (!id || !Number.isFinite(value)) continue;
+      if (!ccBindingForParam(id)) continue;
+      if (ccUi.echo[id] === value) continue;
+      ccUi.echo[id] = value;
+      changed = true;
+      state.paramValues[id] = value;
+      const pc = plateControls.get(id);
+      if (pc && pc.kind === 'knob' && pc.handle && typeof pc.handle.setValue === 'function') {
+        pc.handle.setValue(value, { raw: true });
+      }
+      if (state.lcdTarget && state.lcdTarget.kind === 'param' && state.lcdTarget.id === id) {
+        const spec = paramSpecs.get(id);
+        if (spec) showLcdParam(spec, value);
+      }
+      // The CC stream drives the H2 moving state without asking for a frame: the
+      // backend's CC tick is already re-rendering, fast while the CCs arrive and exact
+      // once they stop for 300 ms. The tag shows while the stream is live.
+      editState.fastSeekWanted = true;
+      editState.exactPending = false;
+      editState.exactSentAt = 0;
+      editState.fastSeekShown = true;
+      updateRackSeekTag();
+      updateFlowForId(id);
+      if (ccUi.seekTimer) clearTimeout(ccUi.seekTimer);
+      ccUi.seekTimer = setTimeout(() => {
+        ccUi.seekTimer = 0;
+        editState.fastSeekWanted = false;
+        editState.fastSeekShown = false;
+        updateRackSeekTag();
+      }, 300);
+    }
+    if (changed) renderCcBindings();
+  }
+
+  // The document's binding validation messages (mirrors `owb_project::cc`): only a
+  // signal-class registry id can be bound; a CC in 20..23 is reserved for the mixer.
+  function ccValidationMessage(spec, id) {
+    if (!spec) return `midi: cc binding: param_id "${id}" is not a registry parameter`;
+    if (spec.class === 'signal') return null;
+    return `midi: cc binding: param_id "${id}" is ${spec.class}-class; only signal-class parameters can be bound to a CC`;
+  }
+
+  // The status strip truncates around 46 characters: a refusal keeps its point in the
+  // strip and the full document message lands in the footer.
+  function shortCcRefusal(full, id, spec) {
+    if (/reserved for the mixer/.test(full)) {
+      return 'MIDI refused · that CC is reserved for the mixer';
+    }
+    if (spec && spec.class && spec.class !== 'signal') {
+      return `MIDI refused · ${id} not signal-class`;
+    }
+    return truncateText(full, 46);
+  }
+
+  function handleKnobContextMenu(id, spec) {
+    // Second right-click on the learning knob cancels; another knob re-targets.
+    if (ccUi.learn && ccUi.learn.id === id) {
+      cancelCcLearn();
+      return;
+    }
+    if (ccUi.learn) cancelCcLearn(true);
+    const bound = ccBindingForParam(id);
+    if (bound) {
+      const next = (state.ccBindings || []).filter((b) => b.param_id !== id);
+      delete ccUi.echo[id];
+      state.ccBindings = normalizeCcBindings(next);
+      syncCcMarks();
+      renderCcBindings();
+      syncBackendCcBindings();
+      logUi(`MIDI unbound · CC ${bound.cc} → ${id}`);
+      return;
+    }
+    const refused = ccValidationMessage(spec, id);
+    if (refused) {
+      setFootMsg(refused);
+      setRackNote(shortCcRefusal(refused, id, spec));
+      return;
+    }
+    startCcLearn(id, spec);
+  }
+
+  function startCcLearn(id, spec) {
+    if (ccUi.learn) cancelCcLearn(true);
+    ccUi.learn = { id, spec };
+    const seq = ++ccUi.learnSeq;
+    const pc = plateControls.get(id);
+    if (pc && pc.handle && typeof pc.handle.setPending === 'function') {
+      pc.handle.setPending('LEARN …');
+    }
+    state.lcdTarget = { kind: 'param', id, spec };
+    if (rackUi.lcd) {
+      rackUi.lcdIdle = false;
+      if (rackUi.lcdIdleTimer) { clearTimeout(rackUi.lcdIdleTimer); rackUi.lcdIdleTimer = 0; }
+      rackUi.lcd.setKey(String(id).toUpperCase());
+      rackUi.lcd.setValue('move a CC');
+      rackUi.lcd.setRight('');
+    }
+    logUi(`${id} · move a CC`);
+    invoke('midi_learn', { id }).then(() => {
+      if (seq !== ccUi.learnSeq || !ccUi.learn) return;
+      pollCcLearn(seq);
+    }).catch((err) => {
+      if (seq !== ccUi.learnSeq) return;
+      const msg = errText(err);
+      cancelCcLearn(true);
+      logUi(msg);
+    });
+  }
+
+  function pollCcLearn(seq) {
+    if (seq !== ccUi.learnSeq || !ccUi.learn) return;
+    invoke('midi_learn_status').then((status) => {
+      if (seq !== ccUi.learnSeq || !ccUi.learn) return;
+      if (status && status.result) {
+        finishCcLearn(status.result);
+        return;
+      }
+      if (status && status.inputError && !status.inputPort) {
+        cancelCcLearn(true);
+        logUi(`MIDI IN unavailable — ${status.inputError}`);
+        return;
+      }
+      ccUi.poll = setTimeout(() => pollCcLearn(seq), 60);
+    }).catch((err) => {
+      if (seq !== ccUi.learnSeq) return;
+      cancelCcLearn(true);
+      logUi(`MIDI learn: ${errText(err)}`);
+    });
+  }
+
+  // Clear the learn UI; `silent` keeps the backend arm untouched (used when the
+  // backend already completed or refused the learn).
+  function cancelCcLearn(silent = false) {
+    const had = ccUi.learn;
+    ccUi.learnSeq++;
+    if (ccUi.poll) { clearTimeout(ccUi.poll); ccUi.poll = 0; }
+    ccUi.learn = null;
+    if (!had) return;
+    const pc = plateControls.get(had.id);
+    if (pc && pc.handle && typeof pc.handle.setPending === 'function') pc.handle.setPending(null);
+    if (!silent) {
+      invoke('midi_learn', { id: null }).catch(() => {});
+      logUi('MIDI learn cancelled');
+    }
+  }
+
+  function finishCcLearn(result) {
+    const learn = ccUi.learn || {};
+    const id = result.paramId || learn.id || '';
+    cancelCcLearn(true);
+    if (!result.ok) {
+      const raw = result.error || `MIDI learn refused${id ? ` for ${id}` : ''}`;
+      const ccNum = Number(result.cc);
+      let short = truncateText(raw, 46);
+      if (/reserved for the mixer/.test(raw) && Number.isInteger(ccNum)) {
+        short = `MIDI refused · CC ${ccNum} reserved for the mixer`;
+      } else if (/only signal-class/.test(raw)) {
+        short = `MIDI refused · ${id} not signal-class`;
+      }
+      setFootMsg(raw);
+      setRackNote(short);
+      return;
+    }
+    const cc = Number(result.cc);
+    if (!Number.isInteger(cc) || cc < 0 || cc > 127 || !id) {
+      logUi('MIDI learn failed — no controller number');
+      return;
+    }
+    // One CC per parameter and one parameter per CC: a relearn replaces both sides.
+    const next = (state.ccBindings || []).filter((b) => b.param_id !== id && b.cc !== cc);
+    next.push({ cc, param_id: id });
+    setCcBindings(next);
+    const spec = paramSpecs.get(id);
+    if (spec) {
+      state.lcdTarget = { kind: 'param', id, spec };
+      showLcdParam(spec, paramValueOf(spec));
+    }
+    logUi(`MIDI learn: CC ${cc} → ${id}`);
+  }
+
+  // ── Settings → MIDI IN ──
+  // The section is built here (after the AUDIO section) rather than in index.html so
+  // the dialog's markup stays untouched; `#settingsMidiEnable` + `#settingsMidiDevice`
+  // are persisted with the app settings and the backend applies the choice on save.
+  function ensureMidiSettingsUi() {
+    if ($('#settingsMidiSection')) return;
+    const audioNote = $('#settingsAudioNote');
+    const audioSection = audioNote ? audioNote.closest('.settings-section') : null;
+    if (!audioSection || !audioSection.parentNode) return;
+    const sec = document.createElement('section');
+    sec.className = 'settings-section';
+    sec.id = 'settingsMidiSection';
+    const head = document.createElement('div');
+    head.className = 'section-head';
+    const title = document.createElement('span');
+    title.id = 'settingsMidiHeading';
+    title.textContent = 'MIDI IN';
+    head.appendChild(title);
+    sec.appendChild(head);
+
+    const rowToggle = document.createElement('div');
+    rowToggle.className = 'field-row';
+    const lblToggle = document.createElement('label');
+    lblToggle.className = 'mini-label';
+    lblToggle.setAttribute('for', 'settingsMidiEnable');
+    lblToggle.textContent = 'CC control';
+    const chkWrap = document.createElement('label');
+    chkWrap.className = 'settings-check';
+    const chk = document.createElement('input');
+    chk.type = 'checkbox';
+    chk.id = 'settingsMidiEnable';
+    const chkText = document.createElement('span');
+    chkText.textContent = 'Enable MIDI input';
+    chkWrap.appendChild(chk);
+    chkWrap.appendChild(chkText);
+    rowToggle.appendChild(lblToggle);
+    rowToggle.appendChild(chkWrap);
+    sec.appendChild(rowToggle);
+
+    const rowDev = document.createElement('div');
+    rowDev.className = 'field-row';
+    const lblDev = document.createElement('label');
+    lblDev.className = 'mini-label';
+    lblDev.setAttribute('for', 'settingsMidiDevice');
+    lblDev.textContent = 'Input device';
+    const sel = document.createElement('select');
+    sel.id = 'settingsMidiDevice';
+    sel.className = 'select dark';
+    const firstOpt = document.createElement('option');
+    firstOpt.value = '';
+    firstOpt.textContent = 'First available input';
+    sel.appendChild(firstOpt);
+    rowDev.appendChild(lblDev);
+    rowDev.appendChild(sel);
+    sec.appendChild(rowDev);
+
+    const rowFoot = document.createElement('div');
+    rowFoot.className = 'row gap settings-audio-row';
+    const refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'btn ghost small';
+    refresh.id = 'settingsMidiRefresh';
+    refresh.textContent = 'Refresh';
+    const note = document.createElement('span');
+    note.className = 'row-note';
+    note.id = 'settingsMidiNote';
+    rowFoot.appendChild(refresh);
+    rowFoot.appendChild(note);
+    sec.appendChild(rowFoot);
+
+    audioSection.parentNode.insertBefore(sec, audioSection.nextSibling);
+
+    chk.addEventListener('change', () => {
+      const devSel = $('#settingsMidiDevice');
+      if (devSel) devSel.disabled = !chk.checked;
+    });
+    refresh.addEventListener('click', () => { refreshSettingsMidiPorts(); });
+  }
+
+  function syncMidiSettingsUi() {
+    ensureMidiSettingsUi();
+    const chk = $('#settingsMidiEnable');
+    if (chk) chk.checked = Boolean(appSettings.midiInEnabled);
+    const sel = $('#settingsMidiDevice');
+    if (sel) {
+      const want = appSettings.midiInPort || '';
+      if (want && !Array.from(sel.options).some((o) => o.value === want)) {
+        const opt = document.createElement('option');
+        opt.value = want;
+        opt.textContent = `${want} (not found)`;
+        sel.appendChild(opt);
+      }
+      sel.value = want;
+      sel.disabled = !appSettings.midiInEnabled;
+    }
+  }
+
+  async function refreshSettingsMidiPorts() {
+    ensureMidiSettingsUi();
+    const sel = $('#settingsMidiDevice');
+    if (!sel) return;
+    const keep = appSettings.midiInPort || '';
+    sel.innerHTML = '';
+    const dflt = document.createElement('option');
+    dflt.value = '';
+    dflt.textContent = 'First available input';
+    sel.appendChild(dflt);
+    let ports = [];
+    let portsError = null;
+    try {
+      const res = await invoke('midi_ports');
+      ports = (Array.isArray(res) ? res : []).map(String);
+    } catch (err) {
+      portsError = errText(err);
+    }
+    for (const name of ports) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      sel.appendChild(opt);
+    }
+    const found = Boolean(keep) && ports.includes(keep);
+    if (keep && !found) {
+      const opt = document.createElement('option');
+      opt.value = keep;
+      opt.textContent = `${keep} (not found)`;
+      sel.appendChild(opt);
+    }
+    sel.value = keep;
+    sel.disabled = !($('#settingsMidiEnable') && $('#settingsMidiEnable').checked);
+    let note;
+    if (portsError) note = `MIDI inputs unavailable — ${portsError}`;
+    else if (!ports.length) note = 'no MIDI input ports found';
+    else note = `${ports.length} input port${ports.length === 1 ? '' : 's'}${keep && !found ? ' · saved port not found' : ''}`;
+    try {
+      const status = await invoke('midi_learn_status');
+      if (status && status.inputError && appSettings.midiInEnabled) {
+        note += ` · input error: ${status.inputError}`;
+      } else if (status && status.inputPort && appSettings.midiInEnabled) {
+        note += ` · open: ${status.inputPort}`;
+      }
+    } catch (err) { /* status is informational */ }
+    setText('#settingsMidiNote', note);
   }
 
   // ───────────────────────────── render dialog (R) ─────────────────────────────
@@ -5129,7 +5652,8 @@
       // Esc: close the overlay, else the Export menu, else the drawer, else leave the
       // Stage, else blur a field.
       if (e.key === 'Escape') {
-        if (renderOpen()) { e.preventDefault(); closeRender(); }
+        if (ccUi.learn) { e.preventDefault(); cancelCcLearn(); }
+        else if (renderOpen()) { e.preventDefault(); closeRender(); }
         else if (settingsOpen()) { e.preventDefault(); closeSettings(); }
         else if (helpOpen()) { e.preventDefault(); setHelpOverlay(false); }
         else if (drawerOpen) { e.preventDefault(); setDevDrawer(false); }
@@ -5490,6 +6014,9 @@
         xfade: paramNumber('mix.xfade', 0),
         mute: Boolean(state.mix.mute),
       },
+      // The document's MIDI CC bindings travel with the `.osc` (`Oscillation.cc_bindings`);
+      // an empty list is omitted by the backend (`skip_serializing_if`).
+      cc_bindings: ccBindingsPayload(),
     };
   }
 
@@ -5575,6 +6102,13 @@
       device: (mix && mix.device) || '',
       mute: Boolean(mix && mix.mute),
     };
+    // The document's CC bindings ride in `Oscillation.cc_bindings`: load them into the
+    // state, the knob sub-marks and the backend CC runtime.
+    state.ccBindings = normalizeCcBindings(osc.cc_bindings || osc.ccBindings || []);
+    ccUi.echo = {};
+    syncCcMarks();
+    renderCcBindings();
+    syncBackendCcBindings();
     await applyOscParams(osc, mix);
     state.customGraph = graph;
     state.rackError = null;
@@ -7019,6 +7553,9 @@
   // ───────────────────────────── init ─────────────────────────────
   function init() {
     buildRackShell();
+    ensureMidiSettingsUi();
+    ensureCcBindingsDrawer();
+    syncCcMarks();
     wireControls();
     wireWorkbench();
     wireRender();

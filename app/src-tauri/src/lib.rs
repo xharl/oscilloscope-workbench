@@ -15,7 +15,7 @@
 //! composite and the full-resolution export all render through `CrtLook::render_with`
 //! with those tables.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::UdpSocket;
 use std::path::Path;
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{Manager, State};
 
 use owb_audio::cpal_sink::{output_devices, CpalSink};
@@ -33,7 +34,7 @@ use owb_audio::device::AudioSink;
 use owb_control::midi::MidiMsg;
 #[cfg(test)]
 use owb_control::midi_live::ByteSource;
-use owb_control::midi_live::MidirSource;
+use owb_control::midi_live::{CcTap, MidirSource};
 use owb_control::osc;
 #[cfg(test)]
 use owb_control::osc::OscMessage;
@@ -42,10 +43,11 @@ use owb_core::geo::Geo;
 use owb_geom::transform::{apply, scale};
 use owb_graph::modules::{clamp_scan_samples, ImportModule, GUI_MAX_SAMPLES};
 use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Registry, Value};
+use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
-    check_imports, parse_project, prepare_project, resolve_import_paths, to_project_json,
-    ClockSource, Ease, MotionMode, OscLook, Project, ProjectEngine, Quantise, Session,
-    TransitionKind, Trigger, TriggerAction,
+    apply_cc_overrides, check_imports, parse_project, prepare_project, resolve_import_paths,
+    to_project_json, validate_cc_bindings, CcBinding, ClockSource, Ease, MotionMode, OscLook,
+    Project, ProjectEngine, Quantise, Session, TransitionKind, Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -211,6 +213,9 @@ pub struct Engine {
     /// The preview's music bed (`project_render` with `music`): loaded once per path at
     /// `LIVE_FS` and reused while the path is unchanged.
     music_bed: Option<(String, owb_audio::music::MusicBed)>,
+    /// MIDI CC runtime shared with the app's MIDI-IN input and the preview/play threads;
+    /// `None` in tests and whenever no MIDI input is configured.
+    cc: Option<CcRuntime>,
 }
 
 /// The music bed for a preview render: loaded at `LIVE_FS` (the rate the live runner
@@ -368,6 +373,24 @@ pub struct RenderRequest {
     /// from it would overwrite the user's parameters with an animated frame.
     #[serde(default)]
     pub seed_params: bool,
+    /// Live MIDI CC opt-in (Rack preview requests): the engine applies the app's CC
+    /// bindings to the registry values at the top of the render tick, rebuilding the
+    /// Rack graph from `cc_values` with the overridden values so a bound knob reaches
+    /// the frame with no front-end round trip.
+    #[serde(default)]
+    pub cc_apply: bool,
+    /// Registry values the preview graph was built from — the base the CC bindings
+    /// override at the tick (`ccApply`).
+    #[serde(default)]
+    pub cc_values: Option<BTreeMap<String, f64>>,
+    /// Rack source the preview graph was built from (`ccSource`); the CC override
+    /// rebuilds the Rack graph from it.
+    #[serde(default)]
+    pub cc_source: Option<RackSource>,
+    /// Rack mixer block of the preview request (`ccMix`); the CC override rebuilds the
+    /// Rack graph with it.
+    #[serde(default)]
+    pub cc_mix: Option<RackMix>,
 }
 
 fn default_profile() -> String {
@@ -1777,6 +1800,77 @@ impl Engine {
         Ok(p)
     }
 
+    /// The preview request with the app's MIDI CC bindings applied at the tick.
+    ///
+    /// A Rack preview snapshot carries the registry values and the source the graph
+    /// was built from (`ccValues`, `ccSource`, `ccMix`). At the top of every frame the
+    /// bindings' resolved CC values replace those values and the Rack graph is rebuilt
+    /// from them — the same graph the front end would get from `rack_graph`, without a
+    /// round trip — so a bound knob reaches the frame within the next tick. The motion
+    /// preset is forced off in the graph and the engine's per-frame motion fields carry
+    /// the (possibly CC-bound) motion values. While CC messages keep arriving the
+    /// request is fast-seeked; once they stop for 300 ms the exact replay runs on the
+    /// next frame. `None` when the request does not opt in, no CC has been seen, or the
+    /// graph cannot be rebuilt (the unmodified request is rendered then).
+    fn cc_override_request(&self, req: &RenderRequest) -> Option<RenderRequest> {
+        if !req.cc_apply {
+            return None;
+        }
+        let cc = self.cc.as_ref()?;
+        if cc.bindings().is_empty() {
+            return None;
+        }
+        let overrides = cc.overrides();
+        if overrides.is_empty() {
+            return None;
+        }
+        let mut values = req.cc_values.clone()?;
+        for (id, value) in &overrides {
+            values.insert(id.clone(), *value);
+        }
+        let source = req.cc_source.clone()?;
+        let mut graph_values = values.clone();
+        // The preview graph stays static: the engine's motion path evaluates the
+        // preset tracks per frame from `motion_*` fields (see `previewRackGraphRequest`).
+        graph_values.insert("motion.preset".to_string(), 0.0);
+        let rack_req = owb_project::rack::RackRequest {
+            source,
+            values: graph_values,
+            frame: 0,
+            samples: req.samples,
+            fs: req.stream_fs,
+            bpm: req.bpm.unwrap_or(120.0),
+            mix: req.cc_mix.clone(),
+        };
+        let graph = owb_project::rack::rack_graph(&rack_req).ok()?;
+        let json = graph.to_json().ok()?;
+        let mut out = req.clone();
+        out.graph = json;
+        out.cc_apply = false;
+        if out.motion_preset.is_some() {
+            if let Some(v) = values.get("motion.preset") {
+                out.motion_preset = Some(*v);
+            }
+        }
+        if out.motion_amp.is_some() {
+            if let Some(v) = values.get("motion.amp") {
+                out.motion_amp = Some(*v);
+            }
+        }
+        if out.motion_period_beats.is_some() {
+            if let Some(v) = values.get("motion.period_beats") {
+                out.motion_period_beats = Some(*v);
+            }
+        }
+        if out.motion_phase.is_some() {
+            if let Some(v) = values.get("motion.phase") {
+                out.motion_phase = Some(*v);
+            }
+        }
+        out.fast_seek = req.fast_seek || cc.is_moving(Duration::from_millis(300));
+        Some(out)
+    }
+
     /// Render one frame — advance, evaluate, composite, and wrap the image the way
     /// the caller's transport wants — and return the frame plus its telemetry.
     ///
@@ -1790,6 +1884,8 @@ impl Engine {
     /// the debug sample payload (~12.8 KB/frame). `req.debug` is still honoured
     /// when `lean` is false.
     fn render_frame(&mut self, req: &RenderRequest, lean: bool) -> Result<FrameOut, String> {
+        let overridden = self.cc_override_request(req);
+        let req = overridden.as_ref().unwrap_or(req);
         let samples = req.samples.clamp(1, MAX_SAMPLES);
         let res = req.resolution.clamp(MIN_RES, MAX_RES);
         if !(req.stream_fs.is_finite() && req.stream_fs > 0.0) {
@@ -3142,9 +3238,28 @@ impl LiveRunner {
     /// [`LiveRunner::prepare`] plus the MIDI input a `clock: "midi"` run follows.
     /// A dead port is an error naming the port and listing what the host could hear
     /// instead, the CLI's rule.
+    #[cfg(test)]
     fn open(path: &str, options: &LiveOptions) -> Result<Self, String> {
+        Self::open_with_cc(path, options, None)
+    }
+
+    /// [`LiveRunner::open`] with the app's MIDI CC runtime: when the MIDI-IN reader
+    /// already owns the port the run wants to follow, the clock/transport messages are
+    /// taken from it instead of opening the device a second time.
+    fn open_with_cc(
+        path: &str,
+        options: &LiveOptions,
+        cc: Option<&CcRuntime>,
+    ) -> Result<Self, String> {
         let mut runner = Self::prepare(path, options)?;
         if runner.clock == ClockKind::Midi {
+            if let Some(cc) = cc {
+                if let Some(pump) = cc.shared_clock_pump(options.midi_port.as_deref()) {
+                    let name = cc.input_port().unwrap_or_default();
+                    runner.midi = Some((Box::new(pump) as Box<dyn MidiPump>, name));
+                    return Ok(runner);
+                }
+            }
             match MidirSource::open(options.midi_port.as_deref()) {
                 Ok((source, name)) => {
                     runner.midi = Some((Box::new(source) as Box<dyn MidiPump>, name));
@@ -3414,8 +3529,9 @@ fn live_thread(
     options: LiveOptions,
     shared: Arc<LiveShared>,
     ready: mpsc::Sender<Result<LiveStatus, String>>,
+    cc: Option<CcRuntime>,
 ) {
-    let mut runner = match LiveRunner::open(&path, &options) {
+    let mut runner = match LiveRunner::open_with_cc(&path, &options, cc.as_ref()) {
         Ok(runner) => runner,
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -3580,6 +3696,9 @@ fn live_thread(
 #[derive(Clone, Default)]
 pub struct LiveHandle {
     slot: Arc<Mutex<LiveSlot>>,
+    /// The app's MIDI CC runtime: a `clock: "midi"` run follows the port its reader
+    /// already opened instead of opening the device twice.
+    cc: Option<CcRuntime>,
 }
 
 #[derive(Default)]
@@ -3589,8 +3708,16 @@ struct LiveSlot {
 }
 
 impl LiveHandle {
+    #[cfg(test)]
     fn new() -> Self {
         Self::default()
+    }
+
+    fn with_cc(cc: Option<CcRuntime>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(LiveSlot::default())),
+            cc,
+        }
     }
 
     /// Start a run and return its first snapshot. Blocks until the thread has opened
@@ -3605,9 +3732,10 @@ impl LiveHandle {
         });
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
+        let thread_cc = self.cc.clone();
         let thread = std::thread::Builder::new()
             .name("owb-live".into())
-            .spawn(move || live_thread(path, options, thread_shared, ready_tx))
+            .spawn(move || live_thread(path, options, thread_shared, ready_tx, thread_cc))
             .map_err(|err| format!("live: cannot spawn the transport thread: {err}"))?;
         {
             let mut slot = self
@@ -3781,11 +3909,16 @@ struct EngineHandle {
 
 impl EngineHandle {
     fn start() -> Self {
+        Self::start_with_cc(None)
+    }
+
+    fn start_with_cc(cc: Option<CcRuntime>) -> Self {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("owb-render".into())
             .spawn(move || {
                 let mut engine = Engine::new();
+                engine.cc = cc;
                 // The loop outlives every job (issue #73): `guarded` turns a panic into an error
                 // reply, so `recv()` keeps answering until the last sender is dropped.
                 while let Ok(job) = rx.recv() {
@@ -3973,15 +4106,22 @@ fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
     Ok(settings::load(&dir))
 }
 
-/// Normalize and save the app settings to `<app config dir>/settings.json` atomically.
+/// Normalize and save the app settings to `<app config dir>/settings.json` atomically,
+/// then apply the MIDI-IN choice to the CC runtime (open / close the input reader).
 /// `Err` when the config directory cannot be resolved or the write fails.
 #[tauri::command]
-fn save_settings(app: tauri::AppHandle, settings: AppSettings) -> Result<(), String> {
+fn save_settings(
+    app: tauri::AppHandle,
+    cc: State<'_, CcRuntime>,
+    settings: AppSettings,
+) -> Result<(), String> {
     let dir = app
         .path()
         .app_config_dir()
         .map_err(|e| format!("app config dir: {e}"))?;
-    crate::settings::save(&dir, &settings)
+    crate::settings::save(&dir, &settings)?;
+    cc.apply_midi_settings(settings.midi_in_enabled, settings.midi_in_port.as_deref());
+    Ok(())
 }
 
 #[tauri::command]
@@ -4152,6 +4292,710 @@ fn live_devices() -> Result<Vec<LiveDevice>, String> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// MIDI CC control: MIDI-IN input → lock-free CC tap → document bindings
+
+/// One learn request's outcome (returned once by `midi_learn_status`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiLearnResult {
+    pub ok: bool,
+    pub cc: Option<u8>,
+    pub param_id: Option<String>,
+    pub error: Option<String>,
+}
+
+/// The MIDI-IN / CC-learn status polled by the Settings sheet and the learn gesture.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MidiLearnStatus {
+    /// The registry id a learn is armed for (`None` when not learning).
+    pub learning: Option<String>,
+    /// A completed learn outcome, returned once.
+    pub result: Option<MidiLearnResult>,
+    /// The port the MIDI-IN reader thread opened, when one is running.
+    pub input_port: Option<String>,
+    /// The last error opening or running the MIDI-IN input, when one failed.
+    pub input_error: Option<String>,
+}
+
+/// Change-detection state behind [`CcRuntime::is_moving`].
+struct CcActivity {
+    seq: u64,
+    last_change: Option<Instant>,
+}
+
+struct CcLearnSlot {
+    target: Option<String>,
+    result: Option<MidiLearnResult>,
+}
+
+/// A running MIDI-IN reader thread: the port it opened, its stop flag and its handle.
+struct CcInputThread {
+    port: String,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct CcRuntimeInner {
+    tap: CcTap,
+    bindings: Mutex<Arc<Vec<CcBinding>>>,
+    learn: Mutex<CcLearnSlot>,
+    activity: Mutex<CcActivity>,
+    /// Last resolved value echoed per bound id: the frame header only carries ids whose
+    /// CC value changed since the previous echo.
+    last_echo: Mutex<BTreeMap<String, f64>>,
+    /// The current Rack preview snapshot, kept so the CC watcher can ask for one more
+    /// frame while the preview is paused.
+    preview: Mutex<Option<preview::PreviewRequest>>,
+    input: Mutex<Option<CcInputThread>>,
+    input_error: Mutex<Option<String>>,
+    /// Clock / transport messages the reader thread is receiving, handed to a live
+    /// transport that follows the same port (so the MIDI device is opened once).
+    clock: Mutex<Option<Arc<Mutex<Vec<MidiMsg>>>>>,
+}
+
+/// The pump a `clock: "midi"` live run reads when the app's MIDI-IN reader already
+/// owns the port: the clock/transport messages the reader thread forwards.
+struct SharedClockPump {
+    queue: Arc<Mutex<Vec<MidiMsg>>>,
+}
+
+impl MidiPump for SharedClockPump {
+    fn drain_messages(&mut self) -> Vec<MidiMsg> {
+        let mut queue = match self.queue.lock() {
+            Ok(queue) => queue,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *queue)
+    }
+}
+
+/// The app's one MIDI CC runtime: a lock-free [`CcTap`] fed by the MIDI-IN reader
+/// thread, the open document's [`CcBinding`] list, the learn state, the last-echo
+/// values and the current preview snapshot. Cloned handles share one runtime.
+#[derive(Clone)]
+pub struct CcRuntime {
+    inner: Arc<CcRuntimeInner>,
+}
+
+impl Default for CcRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CcRuntime {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CcRuntimeInner {
+                tap: CcTap::new(),
+                bindings: Mutex::new(Arc::new(Vec::new())),
+                learn: Mutex::new(CcLearnSlot {
+                    target: None,
+                    result: None,
+                }),
+                activity: Mutex::new(CcActivity {
+                    seq: 0,
+                    last_change: None,
+                }),
+                last_echo: Mutex::new(BTreeMap::new()),
+                preview: Mutex::new(None),
+                input: Mutex::new(None),
+                input_error: Mutex::new(None),
+                clock: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// The lock-free latest-CC table (the render/play ticks and the tests read it).
+    pub fn tap(&self) -> &CcTap {
+        &self.inner.tap
+    }
+
+    /// The current document's bindings (a cheap clone of the shared list).
+    pub fn bindings(&self) -> Arc<Vec<CcBinding>> {
+        match self.inner.bindings.lock() {
+            Ok(slot) => Arc::clone(&slot),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
+        }
+    }
+
+    /// Replace the binding list with a validated one (the open document's list).
+    pub fn set_bindings(&self, bindings: Vec<CcBinding>) -> Result<Vec<CcBinding>, String> {
+        validate_cc_bindings(bindings.as_slice(), "midi")?;
+        match self.inner.bindings.lock() {
+            Ok(mut slot) => *slot = Arc::new(bindings.clone()),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(bindings.clone()),
+        }
+        self.forget_echo();
+        Ok(bindings)
+    }
+
+    fn forget_echo(&self) {
+        if let Ok(mut last) = self.inner.last_echo.lock() {
+            last.clear();
+        }
+    }
+
+    /// Resolved CC overrides for the bound ids whose controller has been seen:
+    /// `id → value` (`owb_project::apply_cc_overrides` over an empty map — the tap is
+    /// the only input, the caller merges these onto its own registry values).
+    pub fn overrides(&self) -> BTreeMap<String, f64> {
+        let bindings = self.bindings();
+        let mut values = BTreeMap::new();
+        if !bindings.is_empty() {
+            apply_cc_overrides(&mut values, bindings.as_slice(), &self.inner.tap);
+        }
+        values
+    }
+
+    fn note_activity(&self, seq: u64, now: Instant) {
+        let mut act = match self.inner.activity.lock() {
+            Ok(act) => act,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if act.seq != seq {
+            act.seq = seq;
+            act.last_change = Some(now);
+        }
+    }
+
+    /// `true` while control changes were seen within `window` — the T8 "moving" state
+    /// of a CC stream (fast seek while it moves, exact replay once it stops).
+    pub fn is_moving(&self, window: Duration) -> bool {
+        let seq = self.inner.tap.sequence();
+        let now = Instant::now();
+        self.note_activity(seq, now);
+        match self.inner.activity.lock() {
+            Ok(act) => act
+                .last_change
+                .map(|at| now.saturating_duration_since(at) < window)
+                .unwrap_or(false),
+            Err(poisoned) => {
+                let act = poisoned.into_inner();
+                act.last_change
+                    .map(|at| now.saturating_duration_since(at) < window)
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    /// The echo entries for the next preview frame header: one per bound id whose
+    /// resolved CC value changed since the previous echo. Empty when no CC moved, so
+    /// the steady-state header stays the same size.
+    pub fn take_echo(&self) -> Vec<preview::CcEcho> {
+        let overrides = self.overrides();
+        if overrides.is_empty() {
+            return Vec::new();
+        }
+        let bound: HashSet<String> = self
+            .bindings()
+            .iter()
+            .map(|binding| binding.param_id.clone())
+            .collect();
+        let mut out = Vec::new();
+        let mut last = match self.inner.last_echo.lock() {
+            Ok(last) => last,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (id, value) in overrides {
+            if !bound.contains(&id) {
+                continue;
+            }
+            let changed = last.get(&id).map(|prev| *prev != value).unwrap_or(true);
+            if changed {
+                last.insert(id.clone(), value);
+                out.push(preview::CcEcho { id, value });
+            }
+        }
+        last.retain(|id, _| bound.contains(id));
+        out
+    }
+
+    /// Arm (`Some(id)`) or cancel (`None`) MIDI learn. The target id is validated with
+    /// the document rules; the next control change on the input binds to it.
+    pub fn learn(&self, id: Option<String>) -> Result<MidiLearnStatus, String> {
+        match id {
+            Some(id) => {
+                CcBinding::new(0, id.clone()).validate("midi")?;
+                let mut slot = match self.inner.learn.lock() {
+                    Ok(slot) => slot,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                slot.target = Some(id);
+                slot.result = None;
+            }
+            None => {
+                let mut slot = match self.inner.learn.lock() {
+                    Ok(slot) => slot,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                slot.target = None;
+                slot.result = None;
+            }
+        }
+        Ok(self.learn_status())
+    }
+
+    /// The learn target, a completed outcome (returned once) and the input state.
+    pub fn learn_status(&self) -> MidiLearnStatus {
+        let (learning, result) = match self.inner.learn.lock() {
+            Ok(mut slot) => (slot.target.clone(), slot.result.take()),
+            Err(poisoned) => {
+                let mut slot = poisoned.into_inner();
+                (slot.target.clone(), slot.result.take())
+            }
+        };
+        MidiLearnStatus {
+            learning,
+            result,
+            input_port: self.input_port(),
+            input_error: match self.inner.input_error.lock() {
+                Ok(err) => err.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            },
+        }
+    }
+
+    fn input_port(&self) -> Option<String> {
+        match self.inner.input.lock() {
+            Ok(input) => input.as_ref().map(|thread| thread.port.clone()),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .as_ref()
+                .map(|thread| thread.port.clone()),
+        }
+    }
+
+    /// Process a new control change: refresh the moving timestamp and complete an
+    /// armed learn. Called by the MIDI-IN reader thread (and by the tests).
+    fn on_cc(&self) {
+        let seq = self.inner.tap.sequence();
+        self.note_activity(seq, Instant::now());
+        self.try_complete_learn(seq);
+    }
+
+    fn try_complete_learn(&self, seq: u64) {
+        let target = match self.inner.learn.lock() {
+            Ok(slot) => slot.target.clone(),
+            Err(poisoned) => poisoned.into_inner().target.clone(),
+        };
+        let Some(id) = target else {
+            return;
+        };
+        let Some(cc) = latest_cc_at(&self.inner.tap, seq) else {
+            return;
+        };
+        // Learning a parameter that is already bound re-binds it to the new CC; moving a
+        // CC that was bound to another parameter moves it here (one CC drives one id).
+        let current = self.bindings();
+        let mut next: Vec<CcBinding> = current
+            .iter()
+            .filter(|binding| binding.param_id != id && binding.cc != cc)
+            .cloned()
+            .collect();
+        next.push(CcBinding::new(cc, id.clone()));
+        let outcome = match validate_cc_bindings(&next, "midi") {
+            Ok(()) => {
+                match self.inner.bindings.lock() {
+                    Ok(mut slot) => *slot = Arc::new(next),
+                    Err(poisoned) => *poisoned.into_inner() = Arc::new(next),
+                }
+                self.forget_echo();
+                MidiLearnResult {
+                    ok: true,
+                    cc: Some(cc),
+                    param_id: Some(id),
+                    error: None,
+                }
+            }
+            Err(err) => MidiLearnResult {
+                ok: false,
+                cc: Some(cc),
+                param_id: Some(id),
+                error: Some(err),
+            },
+        };
+        let mut slot = match self.inner.learn.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.target = None;
+        slot.result = Some(outcome);
+    }
+
+    /// Open (or close) the MIDI-IN reader thread from the persisted settings. A port
+    /// that cannot be opened is kept in `input_error`, never a panic or a failed save.
+    pub fn apply_midi_settings(&self, enabled: bool, port: Option<&str>) {
+        let want = if enabled {
+            port.map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let mut slot = match self.inner.input.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !enabled {
+            stop_cc_input(&self.inner, &mut slot);
+            return;
+        }
+        let keep = match slot.as_ref() {
+            Some(running) => match &want {
+                Some(name) => running.port == *name,
+                None => true,
+            },
+            None => false,
+        };
+        if keep {
+            return;
+        }
+        stop_cc_input(&self.inner, &mut slot);
+        match spawn_cc_reader(Arc::clone(&self.inner), want) {
+            Ok(input) => {
+                if let Ok(mut err) = self.inner.input_error.lock() {
+                    *err = None;
+                }
+                *slot = Some(input);
+            }
+            Err(err) => {
+                let mut slot_err = match self.inner.input_error.lock() {
+                    Ok(slot_err) => slot_err,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *slot_err = Some(err);
+            }
+        }
+    }
+
+    fn remember_preview(&self, req: &preview::PreviewRequest) {
+        let mut slot = match self.inner.preview.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = if req.surface == preview::PreviewSurface::Rack {
+            Some(req.clone())
+        } else {
+            None
+        };
+    }
+
+    fn preview_snapshot(&self) -> Option<preview::PreviewRequest> {
+        match self.inner.preview.lock() {
+            Ok(slot) => slot.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// The pump a `clock: "midi"` live run can follow on the port the MIDI-IN reader
+    /// already owns (`want`: the run's `midi_port`; `None` = the first input port).
+    /// `None` when no input is open or it is a different port — the run opens its own.
+    fn shared_clock_pump(&self, want: Option<&str>) -> Option<SharedClockPump> {
+        let port = self.input_port()?;
+        let same_port = match want {
+            Some(name) => name == port.as_str(),
+            None => MidirSource::ports()
+                .map(|ports| ports.first().map(String::as_str) == Some(port.as_str()))
+                .unwrap_or(false),
+        };
+        if !same_port {
+            return None;
+        }
+        let slot = match self.inner.clock.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        slot.as_ref().map(|queue| SharedClockPump {
+            queue: Arc::clone(queue),
+        })
+    }
+}
+
+/// Stop and join a MIDI-IN reader thread (the loop sleeps 2 ms, so the join is quick).
+fn stop_cc_input(inner: &CcRuntimeInner, slot: &mut Option<CcInputThread>) {
+    if let Some(mut input) = slot.take() {
+        input.stop.store(true, Ordering::Release);
+        if let Some(thread) = input.thread.take() {
+            let _ = thread.join();
+        }
+    }
+    let mut clock = match inner.clock.lock() {
+        Ok(clock) => clock,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *clock = None;
+}
+
+/// Spawn the MIDI-IN reader: open the port (or the first available), then drain it
+/// into the shared tap every 2 ms. Clock and transport messages are forwarded to the
+/// clock queue a `clock: "midi"` live run follows on the same port. Opening happens on
+/// the caller's thread so a dead port or a missing MIDI subsystem is the caller's `Err`.
+fn spawn_cc_reader(
+    inner: Arc<CcRuntimeInner>,
+    port: Option<String>,
+) -> Result<CcInputThread, String> {
+    let (mut source, name) = MidirSource::open(port.as_deref())?;
+    let clock_queue: Arc<Mutex<Vec<MidiMsg>>> = Arc::new(Mutex::new(Vec::new()));
+    {
+        let mut slot = match inner.clock.lock() {
+            Ok(slot) => slot,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *slot = Some(Arc::clone(&clock_queue));
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_inner = Arc::clone(&inner);
+    let thread = std::thread::Builder::new()
+        .name("owb-midi-cc".into())
+        .spawn(move || {
+            let runtime = CcRuntime {
+                inner: Arc::clone(&thread_inner),
+            };
+            while !thread_stop.load(Ordering::Acquire) {
+                let msgs = source.drain_messages();
+                if !msgs.is_empty() {
+                    let before = thread_inner.tap.sequence();
+                    thread_inner.tap.absorb_messages(&msgs);
+                    let clockish: Vec<MidiMsg> = msgs
+                        .iter()
+                        .copied()
+                        .filter(|msg| {
+                            matches!(
+                                msg,
+                                MidiMsg::Clock | MidiMsg::Start | MidiMsg::Continue | MidiMsg::Stop
+                            )
+                        })
+                        .collect();
+                    if !clockish.is_empty() {
+                        let mut queue = match clock_queue.lock() {
+                            Ok(queue) => queue,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        queue.extend(clockish);
+                        // A live run that stops draining must not grow the queue forever.
+                        let excess = queue.len().saturating_sub(512);
+                        if excess > 0 {
+                            queue.drain(0..excess);
+                        }
+                    }
+                    if thread_inner.tap.sequence() != before {
+                        runtime.on_cc();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        })
+        .map_err(|err| format!("cannot spawn the MIDI reader thread: {err}"))?;
+    Ok(CcInputThread {
+        port: name,
+        stop,
+        thread: Some(thread),
+    })
+}
+
+/// The controller number whose write produced sequence `seq` (the newest CC in the
+/// tap), or `None` when the sequence did not come from a control change.
+fn latest_cc_at(tap: &CcTap, seq: u64) -> Option<u8> {
+    if seq == 0 {
+        return None;
+    }
+    for cc in 0..128u8 {
+        for channel in 0..16u8 {
+            if tap.last_sequence(channel, cc) == seq {
+                return Some(cc);
+            }
+        }
+    }
+    None
+}
+
+/// Rewrite one raw preview payload's header: the `cc` echo entries for changed bound
+/// ids and — while a binding drives a mixer id — the `gains` echo of the overridden
+/// values. Non-Rack frames and payloads with nothing to add are returned untouched.
+fn patch_preview_header(bytes: Vec<u8>, cc: &CcRuntime) -> Vec<u8> {
+    if bytes.len() < 4 || cc.bindings().is_empty() {
+        return bytes;
+    }
+    let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let Some(end) = 4usize.checked_add(len) else {
+        return bytes;
+    };
+    if bytes.len() < end {
+        return bytes;
+    }
+    let mut header: serde_json::Value = match serde_json::from_slice(&bytes[4..end]) {
+        Ok(header) => header,
+        Err(_) => return bytes,
+    };
+    if header.get("surface").and_then(|s| s.as_str()) != Some("rack") {
+        return bytes;
+    }
+    let echo = cc.take_echo();
+    let overrides = cc.overrides();
+    if echo.is_empty() && overrides.is_empty() {
+        return bytes;
+    }
+    let mut changed = false;
+    if !echo.is_empty() {
+        if let Ok(value) = serde_json::to_value(&echo) {
+            header["cc"] = value;
+            changed = true;
+        }
+    }
+    if !overrides.is_empty() {
+        if let Some(snap) = cc.preview_snapshot() {
+            let mut values = snap.values.clone();
+            for (id, value) in &overrides {
+                values.insert(id.clone(), *value);
+            }
+            let gains = preview::mix_echo(&values, snap.has_b, snap.mute);
+            let same = header
+                .get("gains")
+                .and_then(|g| g.as_array())
+                .is_some_and(|arr| {
+                    arr.len() == 4
+                        && arr
+                            .iter()
+                            .zip(gains.iter())
+                            .all(|(have, want)| have.as_f64().is_some_and(|v| v == *want))
+                });
+            if !same {
+                if let Ok(value) = serde_json::to_value(gains) {
+                    header["gains"] = value;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return bytes;
+    }
+    let json = match serde_json::to_vec(&header) {
+        Ok(json) => json,
+        Err(_) => return bytes,
+    };
+    let Ok(json_len) = u32::try_from(json.len()) else {
+        return bytes;
+    };
+    let mut out = Vec::with_capacity(4 + json.len() + (bytes.len() - end));
+    out.extend_from_slice(&json_len.to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(&bytes[end..]);
+    out
+}
+
+/// Wrap the preview channel so every Rack frame header carries the CC echo and the
+/// CC overridden mixer gains; everything else forwards unchanged.
+fn preview_channel_with_cc(
+    channel: Channel<InvokeResponseBody>,
+    cc: CcRuntime,
+) -> Channel<InvokeResponseBody> {
+    Channel::new(move |body| match body {
+        InvokeResponseBody::Raw(bytes) => {
+            let patched = patch_preview_header(bytes, &cc);
+            channel.send(InvokeResponseBody::Raw(patched))
+        }
+        other => channel.send(other),
+    })
+}
+
+/// Keep a paused preview following the CC stream: when a control change moved (or
+/// 300 ms after the stream stopped, for the exact replay) ask the preview thread for
+/// one more frame of the current Rack snapshot. Playing previews tick on their own.
+fn cc_watch_loop(cc: CcRuntime, preview: preview::PreviewHandle) {
+    let mut last_seq = 0u64;
+    let mut was_moving = false;
+    loop {
+        std::thread::sleep(Duration::from_millis(16));
+        let seq = cc.tap().sequence();
+        let moving = cc.is_moving(Duration::from_millis(300));
+        let fire = seq != last_seq || (was_moving && !moving);
+        last_seq = seq;
+        was_moving = moving;
+        if !fire || cc.bindings().is_empty() {
+            continue;
+        }
+        let Some(snap) = cc.preview_snapshot() else {
+            continue;
+        };
+        if snap.playing {
+            continue;
+        }
+        preview.update(snap);
+    }
+}
+
+/// Start the preview thread (same wire contract as `preview::preview_start`): the
+/// channel is wrapped so Rack frame headers carry the CC echo, and the snapshot is
+/// kept for the CC watcher while the preview is paused. Registered under the wire name
+/// `preview_start` (`rename`) so the contract with the front end is unchanged while
+/// the Rust name cannot collide with `preview::preview_start`'s command macro.
+#[tauri::command(rename = "preview_start")]
+async fn cc_preview_start(
+    handle: State<'_, preview::PreviewHandle>,
+    cc: State<'_, CcRuntime>,
+    channel: Channel<InvokeResponseBody>,
+    req: preview::PreviewRequest,
+) -> Result<(), String> {
+    let handle = handle.inner().clone();
+    let runtime = cc.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        runtime.remember_preview(&req);
+        let wrapped = preview_channel_with_cc(channel, runtime.clone());
+        handle.start(wrapped, req)
+    })
+    .await
+    .map_err(|err| format!("preview start task failed: {err}"))?
+}
+
+/// Replace the preview snapshot (keeps the Rack snapshot for the CC watcher); wire
+/// name `preview_update`.
+#[tauri::command(rename = "preview_update")]
+fn cc_preview_update(
+    handle: State<'_, preview::PreviewHandle>,
+    cc: State<'_, CcRuntime>,
+    req: preview::PreviewRequest,
+) {
+    cc.remember_preview(&req);
+    handle.update(req);
+}
+
+/// The host's MIDI input ports for the Settings MIDI-IN picker (`[]` when none).
+#[tauri::command]
+fn midi_ports() -> Result<Vec<String>, String> {
+    MidirSource::ports()
+}
+
+/// Arm (`id: Some`) or cancel (`id: None`) MIDI learn; the next control change on the
+/// MIDI-IN input binds to `id` (validated with the document rules).
+#[tauri::command]
+fn midi_learn(cc: State<'_, CcRuntime>, id: Option<String>) -> Result<MidiLearnStatus, String> {
+    cc.learn(id)
+}
+
+/// Poll the MIDI-IN / learn state; a completed learn outcome is returned once.
+#[tauri::command]
+fn midi_learn_status(cc: State<'_, CcRuntime>) -> MidiLearnStatus {
+    cc.learn_status()
+}
+
+/// Read (`bindings: null`) or replace the runtime's CC bindings (the open document's
+/// list — `osc_open`, `osc_save`, learn and unbind all share it).
+#[tauri::command]
+fn midi_bindings(
+    cc: State<'_, CcRuntime>,
+    bindings: Option<Vec<CcBinding>>,
+) -> Result<Vec<CcBinding>, String> {
+    match bindings {
+        Some(list) => cc.set_bindings(list),
+        None => Ok(cc.bindings().as_ref().clone()),
+    }
+}
+
 #[tauri::command]
 fn profile_note(line: String) {
     if let Ok(path) = std::env::var("OWB_GUI_PROFILE_LOG") {
@@ -4300,23 +5144,43 @@ fn module_map() -> HashMap<String, ModuleInfo> {
 }
 
 pub fn run() {
-    let engine = EngineHandle::start();
+    let cc = CcRuntime::new();
+    let engine = EngineHandle::start_with_cc(Some(cc.clone()));
     let preview = preview::PreviewHandle::new(engine.sender().ok());
+    let watch_preview = preview.clone();
+    let watch_cc = cc.clone();
+    let boot_cc = cc.clone();
+    let _ = std::thread::Builder::new()
+        .name("owb-cc-tick".into())
+        .spawn(move || cc_watch_loop(watch_cc, watch_preview));
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(engine)
         .manage(preview)
-        .manage(rack_play::RackPlayHandle::new())
-        .manage(LiveHandle::new())
+        .manage(cc)
+        .manage(rack_play::RackPlayHandle::with_cc(Some(boot_cc.clone())))
+        .manage(LiveHandle::with_cc(Some(boot_cc.clone())))
         .manage(render::RenderHandle::default())
+        .setup(move |app| {
+            // Open the MIDI-IN input when the saved settings ask for it.
+            if let Ok(dir) = app.path().app_config_dir() {
+                let saved = settings::load(&dir);
+                boot_cc.apply_midi_settings(saved.midi_in_enabled, saved.midi_in_port.as_deref());
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
         .invoke_handler(tauri::generate_handler![
             boot,
             render,
             render_raw,
-            preview::preview_start,
-            preview::preview_update,
+            cc_preview_start,
+            cc_preview_update,
             preview::preview_stop,
             preview::preview_ack,
+            midi_ports,
+            midi_learn,
+            midi_learn_status,
+            midi_bindings,
             rack_play::rack_play_start,
             rack_play::rack_play_update,
             rack_play::rack_play_mute,
@@ -4411,6 +5275,10 @@ mod tests {
             preview_resolution: None,
             fast_seek: false,
             seed_params: true,
+            cc_apply: false,
+            cc_values: None,
+            cc_source: None,
+            cc_mix: None,
         }
     }
 
@@ -7093,7 +7961,7 @@ mod tests {
         let thread_shared = Arc::clone(&shared);
         let path = live_path();
         let thread = std::thread::spawn(move || {
-            live_thread(path, live_dry("internal"), thread_shared, ready_tx)
+            live_thread(path, live_dry("internal"), thread_shared, ready_tx, None)
         });
         thread
             .join()
@@ -7519,6 +8387,273 @@ mod tests {
         assert!(!bad_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `osc_save` → `osc_open` carries the oscillation's `cc_bindings`; a reserved or
+    /// non-signal binding is refused before the file is written.
+    #[test]
+    fn osc_save_open_round_trips_cc_bindings() {
+        use owb_project::osc::Oscillation;
+
+        let dir = std::env::temp_dir().join(format!("owb-gui-osc-cc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("cc.osc");
+        let path_str = path.to_str().unwrap().to_string();
+
+        let graph = Graph::from_json(&test_graph("text", "HI")).expect("the graph parses");
+        let mut osc = Oscillation::new("cc", graph);
+        osc.cc_bindings = vec![CcBinding::new(74, "xform.tx"), CcBinding::new(75, "mix.xfade")];
+
+        osc_save(path_str.clone(), osc.clone()).expect("osc_save writes");
+        let text = fs::read_to_string(&path).expect("the document is readable");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+        assert_eq!(json["cc_bindings"][0]["cc"], 74);
+        assert_eq!(json["cc_bindings"][0]["param_id"], "xform.tx");
+        assert_eq!(json["cc_bindings"][1]["cc"], 75);
+        assert_eq!(json["cc_bindings"][1]["param_id"], "mix.xfade");
+
+        let opened = osc_open(path_str.clone()).expect("osc_open reads the document");
+        assert_eq!(opened.oscillation.cc_bindings, osc.cc_bindings);
+
+        // CC 20 is reserved for the mixer: refused before writing.
+        let bad_path = dir.join("reserved.osc");
+        let mut bad = osc.clone();
+        bad.cc_bindings = vec![CcBinding::new(20, "xform.tx")];
+        let err = osc_save(bad_path.to_str().unwrap().to_string(), bad)
+            .expect_err("a reserved CC must not save");
+        assert!(err.contains("reserved"), "unexpected error: {err}");
+        assert!(!bad_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `midi_ports` answers without a device: a list (possibly empty) or an error
+    /// naming the MIDI subsystem — never a panic.
+    #[test]
+    fn midi_ports_lists_without_hardware() {
+        match midi_ports() {
+            Ok(names) => {
+                let _ = names;
+            }
+            Err(msg) => assert!(msg.to_ascii_lowercase().contains("midi"), "{msg}"),
+        }
+    }
+
+    fn cc_msg(channel: u8, cc: u8, value: u8) -> MidiMsg {
+        MidiMsg::ControlChange {
+            channel,
+            cc,
+            value,
+        }
+    }
+
+    /// Learn binds the next control change to the armed id; a reserved CC is refused
+    /// with the document's validation message; screen-class and unknown ids are
+    /// refused when the learn is armed.
+    #[test]
+    fn midi_learn_binds_the_next_cc_and_refuses_reserved_and_screen_ids() {
+        let cc = CcRuntime::new();
+        cc.learn(Some("xform.tx".to_string())).expect("signal id arms");
+        cc.tap().absorb(&cc_msg(2, 74, 127));
+        cc.on_cc();
+        let status = cc.learn_status();
+        assert_eq!(status.learning, None, "learn completes on the first CC");
+        let result = status.result.expect("a learn outcome");
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.cc, Some(74));
+        assert_eq!(result.param_id.as_deref(), Some("xform.tx"));
+        assert_eq!(
+            cc.bindings().as_ref(),
+            &vec![CcBinding::new(74, "xform.tx")]
+        );
+        // The outcome is returned once.
+        assert!(cc.learn_status().result.is_none());
+
+        // A reserved CC (20–23) is refused with the m1 validation message.
+        cc.learn(Some("fit.margin".to_string())).expect("arms");
+        cc.tap().absorb(&cc_msg(0, 20, 64));
+        cc.on_cc();
+        let refused = cc.learn_status().result.expect("a learn outcome");
+        assert!(!refused.ok);
+        assert!(
+            refused
+                .error
+                .as_deref()
+                .is_some_and(|err| err.contains("reserved for the mixer")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            cc.bindings().as_ref(),
+            &vec![CcBinding::new(74, "xform.tx")],
+            "a refused learn leaves the binding list alone"
+        );
+
+        // A screen-class id and an unknown id are refused when the learn is armed.
+        let err = cc
+            .learn(Some("look.exposure".to_string()))
+            .expect_err("screen-class cannot be learned");
+        assert!(err.contains("screen-class"), "{err}");
+        let err = cc
+            .learn(Some("no.such.id".to_string()))
+            .expect_err("unknown id cannot be learned");
+        assert!(err.contains("not a registry parameter"), "{err}");
+
+        // Cancel clears an armed learn.
+        cc.learn(Some("xform.ty".to_string())).expect("arms");
+        let status = cc.learn(None).expect("cancels");
+        assert_eq!(status.learning, None);
+    }
+
+    /// The preview frame header carries the `cc` echo entries for changed bound ids
+    /// only (a second frame with the same CC stays untouched), plus the mixer gains of
+    /// the overridden values.
+    #[test]
+    fn preview_header_echo_carries_changed_bound_ids_and_gains() {
+        let cc = CcRuntime::new();
+        cc.set_bindings(vec![
+            CcBinding::new(74, "xform.tx"),
+            CcBinding::new(75, "mix.gain_a"),
+        ])
+        .expect("valid bindings");
+        let mut values = BTreeMap::new();
+        values.insert("mix.gain_a".to_string(), 0.0);
+        values.insert("mix.xfade".to_string(), 0.0);
+        values.insert("mix.law".to_string(), 2.0);
+        cc.remember_preview(&preview::PreviewRequest {
+            surface: preview::PreviewSurface::Rack,
+            fps: 60.0,
+            playing: false,
+            preview_res: 256,
+            sim_res: 512,
+            values,
+            has_b: false,
+            mute: false,
+            rack: None,
+            path: None,
+            project: None,
+        });
+        cc.tap().absorb(&cc_msg(0, 74, 64));
+        cc.tap().absorb(&cc_msg(0, 75, 127));
+
+        let header = serde_json::json!({
+            "v": 1,
+            "surface": "rack",
+            "frame": 3,
+            "gains": [1.0, 1.0, 0.0, 0.0],
+            "mute": false,
+            "cc": [],
+        });
+        let raw = |header: &serde_json::Value| {
+            let json = serde_json::to_vec(header).expect("header JSON");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&json);
+            bytes.push(0);
+            bytes
+        };
+        let parse = |bytes: &[u8]| -> serde_json::Value {
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            serde_json::from_slice(&bytes[4..4 + len]).expect("patched header parses")
+        };
+
+        let patched = patch_preview_header(raw(&header), &cc);
+        let body = parse(&patched);
+        let echo = body["cc"].as_array().expect("cc entries");
+        let ids: Vec<&str> = echo.iter().filter_map(|e| e["id"].as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["mix.gain_a", "xform.tx"],
+            "both bound ids changed and are echoed (BTreeMap id order)"
+        );
+        // mix.gain_a at CC 127 is the +12 dB registry max: the mixer echo follows the
+        // overridden value rather than the stale snapshot.
+        let gains = body["gains"].as_array().expect("gains");
+        assert_eq!(gains.len(), 4);
+        assert!(
+            gains[0].as_f64().unwrap() > 1.5,
+            "mix.gain_a at 127 must raise the shape echo: {gains:?}"
+        );
+
+        // The same CC again: no bound id changed and the mixer echo already matches the
+        // computed gains -> the payload passes through untouched.
+        let settled = parse(&patched);
+        let raw2 = raw(&settled);
+        let untouched = patch_preview_header(raw2.clone(), &cc);
+        assert_eq!(untouched, raw2, "steady-state frames carry the same header");
+
+        // A project-surface frame is never rewritten.
+        let project = serde_json::json!({
+            "v": 1,
+            "surface": "project",
+            "frame": 0,
+            "gains": [1.0, 1.0, 0.0, 0.0],
+            "mute": false,
+            "cc": [],
+        });
+        let raw3 = raw(&project);
+        assert_eq!(patch_preview_header(raw3.clone(), &cc), raw3);
+
+        // A new CC value is echoed again.
+        cc.tap().absorb(&cc_msg(0, 74, 127));
+        let body = parse(&patch_preview_header(raw(&header), &cc));
+        let echo = body["cc"].as_array().expect("cc entries");
+        assert_eq!(echo.len(), 1);
+        assert_eq!(echo[0]["id"], "xform.tx");
+    }
+
+    /// The preview render tick applies the CC bindings to the request's registry
+    /// values: the rebuilt graph equals `rack_graph` with the overridden value, and the
+    /// request is fast-seeked while the CC stream is live.
+    #[test]
+    fn cc_override_request_rebuilds_the_rack_graph_from_cc_values() {
+        let cc = CcRuntime::new();
+        cc.set_bindings(vec![CcBinding::new(74, "xform.tx")])
+            .expect("valid bindings");
+        cc.tap().absorb(&cc_msg(0, 74, 127));
+        let mut engine = Engine::new();
+        engine.cc = Some(cc);
+
+        let base_values: BTreeMap<String, f64> = params::default_values().into_iter().collect();
+        let source = RackSource::Text {
+            text: "OWB".to_string(),
+            height: 1.0,
+        };
+        let mut req = req(test_graph("text", "HI"));
+        req.cc_apply = true;
+        req.cc_values = Some(base_values.clone());
+        req.cc_source = Some(source.clone());
+        req.cc_mix = None;
+
+        let out = engine
+            .cc_override_request(&req)
+            .expect("the override applies once a CC was seen");
+        let spec = params::spec("xform.tx").expect("xform.tx spec");
+        let mut overridden = base_values.clone();
+        overridden.insert("xform.tx".to_string(), owb_params::resolve(spec, spec.max));
+        let want = owb_project::rack::rack_graph(&owb_project::rack::RackRequest {
+            source: source.clone(),
+            values: overridden,
+            frame: 0,
+            samples: req.samples,
+            fs: req.stream_fs,
+            bpm: req.bpm.unwrap_or(120.0),
+            mix: None,
+        })
+        .expect("the rack graph builds")
+        .to_json()
+        .expect("graph JSON");
+        assert_eq!(out.graph, want);
+        assert!(out.fast_seek, "a live CC stream fast-seeks");
+        assert!(!out.cc_apply, "the override is applied once");
+
+        // No CC has been seen for a fresh binding -> the request is unchanged.
+        let empty = CcRuntime::new();
+        empty
+            .set_bindings(vec![CcBinding::new(74, "xform.tx")])
+            .expect("valid bindings");
+        let mut engine = Engine::new();
+        engine.cc = Some(empty);
+        assert!(engine.cc_override_request(&req).is_none());
     }
 
     /// A `.json` Rack save still writes the bare graph (nodes + edges only, no `.osc`
