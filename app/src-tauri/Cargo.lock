@@ -2978,7 +2978,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "owb-audio"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "cpal",
  "hound",
@@ -2989,7 +2989,7 @@ dependencies = [
 
 [[package]]
 name = "owb-cli"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "hound",
  "image",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "owb-control"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "midir",
  "midly",
@@ -3019,28 +3019,28 @@ dependencies = [
 
 [[package]]
 name = "owb-core"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "owb-dsp"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-core",
 ]
 
 [[package]]
 name = "owb-geom"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-core",
 ]
 
 [[package]]
 name = "owb-graph"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-core",
  "owb-geom",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "owb-gui"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "hound",
@@ -3077,7 +3077,7 @@ dependencies = [
 
 [[package]]
 name = "owb-import"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "dxf",
  "gltf",
@@ -3089,14 +3089,14 @@ dependencies = [
 
 [[package]]
 name = "owb-params"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "owb-project"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-audio",
  "owb-control",
@@ -3113,21 +3113,21 @@ dependencies = [
 
 [[package]]
 name = "owb-react"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-project",
 ]
 
 [[package]]
 name = "owb-scan"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-core",
 ]
 
 [[package]]
 name = "owb-sim"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "owb-core",
  "png 0.17.16",

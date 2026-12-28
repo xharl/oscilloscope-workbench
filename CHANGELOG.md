@@ -2,7 +2,7 @@
 
 All notable changes to Oscilloscope Workbench. Dates are UTC.
 
-## [Unreleased]
+## [v0.3.0-beta.1] - 2026-12-28
 
 ### Added
 

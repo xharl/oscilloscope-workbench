@@ -1,6 +1,6 @@
 # Roadmap
 
-Oscilloscope Workbench v0.2.0-beta.1 is a working headless core + CLI + desktop workbench.
+Oscilloscope Workbench v0.3.0-beta.1 is a working headless core + CLI + desktop workbench.
 Directions for the next releases:
 
 ## Next (0.2)

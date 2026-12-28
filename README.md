@@ -28,7 +28,7 @@ extruded `owb` 3D model as a 60-frame turntable (STL → hidden-line wireframe �
 CRT look); and the Tauri v2 desktop GUI in `app/` on its M1 TEK-2400 Rack plate (the Sequencer
 and Stage surfaces are shown in [Desktop GUI](#desktop-gui)).*
 
-**Status: v0.2.0-beta.1** — headless core, audio output, the desktop GUI and the project layer
+**Status: v0.3.0-beta.1** — headless core, audio output, the desktop GUI and the project layer
 are working. `cargo test --workspace` is green (1,482 tests at the last gate), the GUI crate's
 own suite (126 tests) runs on the Linux and Windows CI runners, `owb selftest` passes 9/9 against
 `tests/data/numbers.json`, and the CRT accuracy gate holds at 1 LSB @ 512² / 2 LSB @ 1024². The
@@ -48,7 +48,7 @@ roadmap in [ROADMAP.md](ROADMAP.md).
 
 Prebuilt binaries for the current beta are on the
 [Releases page](https://github.com/xharl/oscilloscope-workbench/releases) (prerelease):
-`owb-0.2.0-beta.1-linux-x86_64.tar.gz` and `owb-0.2.0-beta.1-windows-x86_64.zip`, each with a
+`owb-0.3.0-beta.1-linux-x86_64.tar.gz` and `owb-0.3.0-beta.1-windows-x86_64.zip`, each with a
 `.sha256` checksum. Each archive contains the `owb` CLI, the `owb-gui` desktop app and the
 licenses.
 
@@ -59,8 +59,8 @@ licenses.
 
 ```sh
 # Linux
-tar -xzf owb-0.2.0-beta.1-linux-x86_64.tar.gz && cd owb-0.2.0-beta.1-linux-x86_64
-sha256sum -c ../owb-0.2.0-beta.1-linux-x86_64.tar.gz.sha256   # if you kept the file next to it
+tar -xzf owb-0.3.0-beta.1-linux-x86_64.tar.gz && cd owb-0.3.0-beta.1-linux-x86_64
+sha256sum -c ../owb-0.3.0-beta.1-linux-x86_64.tar.gz.sha256   # if you kept the file next to it
 ./owb selftest
 ./owb render --text HELLO --out /tmp/hello.png --wav /tmp/hello.wav
 ./owb-gui

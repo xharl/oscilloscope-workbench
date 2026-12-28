@@ -1,6 +1,6 @@
 [package]
 name = "owb-gui"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 edition = "2021"
 description = "Oscilloscope Workbench desktop GUI (Tauri v2)"
 license = "MIT OR Apache-2.0"
