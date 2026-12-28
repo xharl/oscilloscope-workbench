@@ -6,6 +6,30 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Cue and scene edits, scene overrides in the engine** (`owb-project`):
+  - `Project` edit API (module `cue_edit`): `add_cue`, `remove_cue` (never the last cue; a
+    removal that would dangle a trigger is refused), `move_cue`, `set_cue_length`,
+    `set_cue_transition`, `set_cue_oscillation`, `set_cue_scene`, `ensure_scene`,
+    `unique_scene_name`, `set_scene_params`, `set_scene_param`, `set_scene_motion`,
+    `set_scene_look`, `remove_scene` (refused while a cue or a `scene` trigger uses it).
+    Every edit validates a candidate copy through `Project::validate` and swaps it in only
+    on success, so an invalid edit changes nothing and its error names the cue, scene or
+    id; untouched fields (triggers, settings, oscillations, mixer blocks) round-trip
+    byte-identically.
+  - Cue scene overrides reach the frame: `ProjectEngine::frame_at` compiles one variant per
+    (oscillation, scene) pair whose graph carries the scene's node `params` (registry id →
+    `targets::target_for` → `targets::write`, clamped through the registry) and whose motion
+    is `Scene.motion` with any `motion.*` entries of `params` applied (`motion.preset`
+    selects the `MOTION_PRESETS` entry by rounded index, `motion.loop` is inert). Each side
+    of a transition applies its own scene at its own local beat; a cue naming only a scene
+    borrows the scene's oscillation; a cue without a scene or with an empty/screen-only
+    scene reuses the base compiled plan and renders byte-identically.
+    `Project::appearance_at(beat) -> (Option<&OscLook>, &str)` exposes the screen-class
+    scene look and the resolved oscillation for the cue that owns the beat.
+    `SceneState::motion` carries the refined `OscMotion` and `SceneState::motion_spec()`
+    the full engine `MotionSpec` (preset bundles included).
+  - `docs/project.md` §3 step 6–7, §6.1, §6.3, §7.
+
 - **Preview frame transport** (`app/src-tauri/src/preview.rs`, `app/web/preview-worker.js`,
   `app/web/app.js`): the live preview is pushed from a paced Rust thread instead of polled.
   New Tauri commands `preview_start` / `preview_update` / `preview_stop` / `preview_ack` (the
