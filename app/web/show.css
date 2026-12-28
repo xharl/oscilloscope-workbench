@@ -193,6 +193,10 @@
   display: flex;
   flex-direction: column;
   min-width: 0;
+  /* B05: as a grid item, min-height:auto let the cue content grow the deck row to 398 px
+     in the 340 px .sd-upper, so .sd-aft-list (overflow-y:auto) was clipped by the deck and
+     never scrolled. Zero it so the row stays 340 px and the after-list scrolls (68/126). */
+  min-height: 0;
   padding: 10px 14px 11px;
 }
 .sd-cue .pl-ph {

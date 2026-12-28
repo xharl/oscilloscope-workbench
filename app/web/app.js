@@ -3007,7 +3007,11 @@
     return u ? `${s} ${u}` : s;
   }
 
-  // Parse a typed LCD value back into a registry value (clamped + stepped).
+  // Parse a typed LCD value back into a registry value. Same contract as the plate knob
+  // (docs/gui.md "Knob contract"): the shared OWBPlate.parseNumber parses the whole text
+  // (`12abc` is refused, a single comma is the decimal point), the snap grid is anchored
+  // at the spec default, then the value is clamped — it used to truncate trailing junk
+  // and snap on a grid anchored at `min`.
   function parseParamText(spec, raw) {
     const text = String(raw == null ? '' : raw).trim();
     if (!text) return null;
@@ -3024,16 +3028,16 @@
       }
       return null;
     }
-    const cleaned = text.replace(/\u2212/g, '-').replace(/,/g, '.');
-    const m = cleaned.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/);
-    if (!m) return null;
-    let v = Number(m[0]);
-    if (!Number.isFinite(v)) return null;
+    const parse = window.OWBPlate && window.OWBPlate.parseNumber;
+    const parsed = typeof parse === 'function' ? parse(text) : null;
+    if (parsed === null) return null;
     const min = Number(spec.min);
     const max = Number(spec.max);
     const step = Number(spec.step) > 0 ? Number(spec.step) : 0.01;
-    v = Math.max(min, Math.min(max, v));
-    v = min + Math.round((v - min) / step) * step;
+    const dflt = Number(spec.default);
+    const base = Number.isFinite(dflt) ? Math.max(min, Math.min(max, dflt)) : min;
+    let v = Math.max(min, Math.min(max, parsed));
+    v = base + Math.round((v - base) / step) * step;
     v = Math.max(min, Math.min(max, v));
     return Number(v.toFixed(paramDecimals(step)));
   }
@@ -3437,9 +3441,14 @@
       },
       onEdit: (ctx) => {
         state.lcdTarget = { kind: 'param', id, spec };
-        showLcdParam(spec, handle.getValue());
+        // Start the editor from the bare number (discrete: the name), never the unitized
+        // plate format (`0°`): the exact-entry parser takes a whole number only.
+        const cur = handle.getValue();
+        showLcdParam(spec, cur);
         rackUi.lcd.typeValue({
-          initial: ctx.initial,
+          initial: spec.discrete && spec.discrete.length
+            ? String(spec.discrete[discreteIndex(spec, cur)])
+            : rackNumberText(spec, cur),
           onCommit: (raw) => commitParamText(spec, raw, handle),
           refocus: handle.knobEl,
         });

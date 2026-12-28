@@ -1460,6 +1460,9 @@
 
   window.OWBPlate = {
     version: '1.0.0',
+    // Shared exact-entry number parser (whole-string number, single comma decimal): the
+    // Rack registry LCD entry uses it too, so every knob reads text the same way.
+    parseNumber: parseNumber,
     knob: knob,
     switch: switchControl,
     rocker: rocker,

@@ -117,6 +117,18 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **SEQ `AFTER THIS CUE` list still clipped by the deck (B05 follow-up, `main` at `3641d7b`)** —
+  `.sd-cue` is a grid item with `min-height: auto`: its content grew the 340 px `.sd-upper` row
+  to 398 px, so `#seqAfterList` (already `overflow-y: auto`) was cut by `#seqDeck` and never
+  scrolled at 1440, 1280 or 1120 px wide. `min-height: 0` on `.sd-cue` keeps the deck at
+  340 px and the list scrolls (68 px box / 126 px content, 4 rows + `… N more cues` + loop).
+- **Rack LCD exact entry kept the old parser (knob contract, `main` at `3641d7b`)** — the Rack
+  registry knobs went `commitParamText` → `parseParamText` (`app/web/app.js`) with a non-anchored
+  regex and a snap grid anchored at `min`, so `12abc` / `0.11abc` were accepted as 12 / 0.11 and
+  a value on a min≠default grid snapped wrong; the fixed `parseNumber` in `plate.js` only served
+  the SEQ knobs. `OWBPlate.parseNumber` is exported now and used by `parseParamText`, the
+  editor opens from the bare number (never the `0°` plate format) and the snap grid is anchored
+  at the spec default, clamped after the snap (`docs/gui.md` "Knob contract").
 - **GUI defect pass — laptop reports at `c936338` (49 findings, B01–B49)** — fixed in five
   commits merged to `main` (PR #1, `ad1a212`). Layout and contrast: Rack grid tracks
   `minmax(300px,340px) minmax(0,1fr) minmax(300px,330px)`, columns scroll, the SEQ upper deck
