@@ -151,6 +151,27 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   after 300 ms idle, on Space-stop and before PNG export (`MOD · SEEK` while a fast-seek
   frame is live).
 
+- **SEQ deck on the plate + cue/scene edits** (`app/web/index.html`, `app/web/app.js`,
+  `app/web/show.css`, `app/src-tauri/src/lib.rs`): the old Show workbench is rebuilt as the
+  SEQ deck on the plate primitives — the 1440-wide sequencer surface with the SEQ nameplate
+  (LCD, `RACK │ SEQ` rocker, OPEN/SAVE/RENDER/STAGE keys), 264 px CRT with chin OSD and
+  frame/tube-foot strip, cue edit field (`KIND` / `EASE` switches, `BEATS` / `LEN` knobs,
+  start/end slots, after-this-cue list, `+ CUE` / reorder / delete), `SCENE SIGNAL` knobs
+  (fit / warp / motion / period), `SCREEN · LOOK` slate inset (exposure / bloom / halation /
+  persistence, preview-only), trigger jack bay + trigger-map sheet (read-only pass-through
+  rows kept verbatim), Go live / Stop with the live config panel (dry, clock, MIDI port +
+  refresh, OSC port, quantise, device, music bed disclosure, live readout), and the
+  nine-module sequence deck: proportional rail, sliding carriage, printed ruler + beat
+  scrubber, beat/bar/cue readouts, BPM knob, LOOP and Q keys, and bank paging when the
+  document has more than nine cues. `project_save` grows an `ops` list (cue add/remove/
+  move/length/transition/oscillation/scene and scene ensure/remove/param/look/motion,
+  applied in order through the validating cue editor before the old flat fields) while
+  keeping the old `bpm` / `looping` / `cueLengthBeats` / `triggers` fields; `ProjectDoc`
+  now carries `scenes`, per-cue `scene` / `resolvedOscillation` / `transitionStoredBeats`
+  and per-oscillation `mix`. Cue edits are coalesced per animation frame, serialized to
+  one save at a time, and a refused edit leaves the file untouched and snaps the widgets
+  back with the engine's message. `docs/gui.md` Surface B describes the SEQ deck.
+
 - **Rack mixer panel and `.osc` documents** (`app/web/index.html`, `app/web/app.js`,
   `app/web/rack.css`, `app/src-tauri/src/lib.rs`): the `G MIXER` panel at the foot of the Rack's
   left column — channel-B source rocker (`OFF │ FILE`), WAV bed picker/clear

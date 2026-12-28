@@ -6,9 +6,9 @@ compiled graph plan and simulator state.
 
 ## Design
 
-The UI has three surfaces over one shell: **Rack** (instrument / author), **Show** (the `.owb`
-workbench / timeline) and **Stage** (full-bleed performance). The shell is the 40 px top bar, the 26 px
-status bar, the `?` keyboard overlay and the `D` developer drawer.
+The UI has three surfaces over one shell: **Rack** (instrument / author), **SEQ** (the `.owb`
+sequencer deck) and **Stage** (full-bleed performance). The shell carries the `?` keyboard
+overlay and the `D` developer drawer; the Stage layer covers the surface underneath it.
 
 ### Standalone preview — `owb scope` (D9)
 
@@ -215,47 +215,80 @@ The design proposal mockups are in `images/mockup-rack.png`, `images/mockup-show
 - **Developer drawer**: nothing from the drawer is on screen unless `D` is pressed; the drawer's
   sections are listed under *App shell* above.
 
-### Surface B — Show (`.owb` timeline)
+### Surface B — SEQ (`.owb` sequencer deck)
 
-- **Header** (`.wb-head`): the first-run hint `#wbHint` (`#contextLabel` carries the open `.owb`
-  name, ` •` while unsaved), the `Stage` button `#wbStage`, `BPM` (`#wbBpm`, clamped 20–300)
-  and the `loop` switch (`#wbLoop`). The top bar's `Open` / `Save` load and save the `.owb`
-  while Show is the active surface (`Save` writes bpm, loop, cue lengths and the trigger map).
-- **Cue list** (`aside.wb-cues`): `#wbCueCount` and the table `#wbCueTable` with five columns
-  `# / Scene / Start / Len / Transition`. Clicking a row selects and seeks to the cue's start
-  beat; the selected row gets `.sel`; the `Len` cell is an editable number input
-  (`wb-cue-len`, commits on change/blur, rejects `<= 0` and reverts with a status message,
-  marks the document dirty) saved as `cueLengthBeats`. The scene cell carries no morph marker.
-  There is no `+ cue` / reorder / delete control in the UI (`project_save` has no such command).
-- **Preview** (`.wb-stage`): the bezel `#wbScreen` with `#wbCanvas`, the `#wbEmpty` (`NO
-  PROJECT`) empty state, the OSD `#wbOsdCue`, `#wbOsdRes`, `#wbOsdBeat`, `#wbOsdProfile`,
-  `#wbOsdMs`, and one readout line `#wbBeatLine` (`beat 5.25 / 40.0 · cue 2 · transition 38%`).
-- **Scene panel** (`aside.wb-scene`): heading `SCENE <b id="wbSceneName">`, then `#wbSceneForm`
-  built by `buildSceneControls()` from `SCENE_LAYOUT` using the same registry row builder as
-  the Rack (`wbParam-<slug>` ids). Only the screen-class **Look** rows exist in the form
-  (`.class-chip.screen`, note `preview only · never in the audio`): `look.exposure`,
-  `look.bloom`, `look.halo`, `look.persistence` — edits are per-cue preview overrides sent as
-  `project_render`'s `exposure`/`bloom`/`halo`/`persistence` fields (`onSceneLookInput`) for
-  the cue the playhead is in, never `set_param`. Signal rows have no cue-local override
-  command yet and are not rendered, and the `▸ Edit scene` disclosure (morph target / mode /
-  sweep / ease) was removed for the same reason.
-  - `▸ Triggers` (`#wbTriggers`): `#wbTrigTag`, the editable table `#wbTrigTable` with columns
-    `On / Value / Action / Target`, actions `next`/`prev`/`goto`/`hold`/`resume`, `+ row`
-    (`#wbAddTrigger`) and `Save map` (`#wbSaveTrig`). A row the table cannot represent (an `on`
-    that is not a plain `note`/`cc`, a `scene`/`param` action, a `cc` threshold, `quantise` or
-    any other sibling key) is a read-only pass-through row: one disabled summary input
-    (`wb-trig-raw`, raw JSON in its `title`) with the note `read-only · kept as-is on save`, and
-    it saves verbatim; the editable rows only ever change `on`/`action`/`cue` from their
-    original object. Per-row `Fire` buttons live in the drawer (`#wbDevFire`, ids
-    `wbTrigFire-<i>`, next to `#wbTrigFireTag`).
-  - `▸ Advanced` (`#wbShowAdvanced`): the live configuration — `#wbDry`, `#wbClock`
-    (`internal` / `midi`), `#wbMidiPort`, `#wbRefreshPorts` (↻), `#wbOscPort` (0 = off),
-    `#wbQuantise` (`now` / `beat` / `bar`), `#wbDevice` and `#wbLiveRead`.
-- **Transport** (`.wb-transport`): `#wbPlay` (`#wbIconPlay`/`#wbIconPause`), rewind `#wbRewind`
-  (Home), beat scrubber `#wbBeat`, readouts `#wbBeatRead` (`BEAT n / total`), `#wbCueRead`
-  (`CUE i · oscillation`) and `#wbTransRead` (`CUT · 120.0 BPM · LOOP`), and the one live
-  control: the status line `#wbLiveState` (`off` or `● LIVE …`), `Go live` (`#wbLiveStart`),
-  `Stop` (`#wbLiveStop`) and the `G` key (same toggle).
+The `.owb` surface is the **SEQDECK** on the plate primitives: a full-window plate
+(`#seqSurface.pl-root.sd-surface`, shown by `.app.project-view`) with the same nameplate,
+CRT, panel and status-strip vocabulary as the Rack. Styles for the composition live in
+`show.css`; `styles.css` keeps the Stage and dialog styles.
+
+- **Nameplate** (`.pl-head`): the rocker `RACK │ SEQ` (`#seqRocker`), `OPEN` / `SAVE` /
+  `RENDER` keycaps (the `project_open` / `project_save` / Render dialog paths), `STAGE`
+  (`#wbStage`) and the LCD `#seqLcd` — last-touched control on the left, `BEAT n / total`
+  and `CUE i / n · name · bpm` in the idle state (keyboard-armed knobs type into it).
+  The status strip `#seqStatus` carries the READY/ERROR line, a read-only `MIX` chip for
+  the selected cue's resolved oscillation (mix is edited on the Rack only), the
+  `SIGNAL · IN THE AUDIO` / `SCREEN · PREVIEW ONLY` legend and the file/`bpm`/`smp` line.
+- **CRT** (`#seqCrtSlot`): the 264 px bezel `#wbScreen` with the preview canvas `#wbCanvas`
+  (same preview channel, `surface: "project"`), the `#wbEmpty` (`NO PROJECT`) empty state,
+  two chin lines `#wbOsdCue` / `#wbOsdBeat` and `#wbOsdRes` / `#wbOsdProfile` /
+  `#seqScopeHz`, and the tube-foot frame strip `#wbBeatLine` + `#wbOsdMs`.
+- **Cue edit field** (`#seqCuePanel`): title `#seqCueTitle`, `+ CUE` (`#seqCueAdd`),
+  reorder (`#seqCueMovePrev` / `#seqCueMoveNext`), delete (`#seqCueDel`), and the
+  first-run hint `#wbHint` while no `.owb` is open. Per-cue controls: `KIND` switch
+  (`#seqCueKindSlot`: cut / blend / morph), `EASE` switch (`#seqCueEaseSlot`: linear / in /
+  out / in_out), `BEATS` knob (`#seqCueBeatsSlot`) and `LEN` knob (`#seqCueLenSlot`,
+  0.25–1024 beats in 0.25 steps; double-click types the number into the LCD). `START`
+  (`#seqCueStart`) / `END` (`#seqCueEnd`) slots show the cue's beat span, and `AFTER THIS
+  CUE` (`#seqAfterList`, `#seqAfterIx`) lists the next cues with their transitions at
+  their start beats plus the loop line. Every edit is one validated `project_save`
+  `ops` batch (`cueTransition`, `cueLength`, `cueAdd`, `cueRemove`, `cueMove`); a refused
+  op writes nothing, reports the engine's message on the banner and status strip, and
+  the widgets snap back to the unchanged document.
+- **Scene signal** (`#seqSigPanel`): `SCENE SIGNAL` knobs `fit.margin`, `warp.amount`,
+  `motion.amp`, `motion.period_beats` (`#seqSignalGrid`) and the chain line
+  `#seqChainNote`. A knob on a cue with no scene first creates `<oscillation>-scene`
+  (`sceneEnsure`), points the cue at it (`cueScene`) and sets the parameter
+  (`sceneParam`); later edits are plain `sceneParam`.
+- **Screen · Look** (`#seqScreenPanel`, `--pl-panel--scr`): `#seqLookCaption` names the scope
+  (`SCENE <name> · PREVIEW ONLY · NEVER IN THE AUDIO`, or `DOCUMENT · PREVIEW ONLY · NEVER IN
+  THE AUDIO` when the cue names no scene), `#seqLookGrid` with `look.exposure`,
+  `look.bloom`, `look.halo`, `look.persistence`, and the `#seqFactLook` /
+  `#seqFactProfile` / `#seqFactRaster` facts. For a cue that names a scene the knobs edit
+  `sceneLook` (stored in the `.owb`); for a cue with no scene they stay per-cue
+  preview-only overrides sent on the project preview request's `exposure` / `bloom` /
+  `halo` / `persistence` fields (never `set_param`, never saved).
+- **Triggers** (`#seqTrigPanel`): the jack bay `#seqJackBay` shows up to six rows of
+  `wbp().triggers` (source → action, `#seqTrigMore` for the remainder) and `EDIT`
+  (`#seqTrigEdit`) opens the trigger-map sheet `#wbTriggers`: `#wbTrigTag`, the table
+  `#wbTrigTable` (`On / Value / Action / Target`), `#wbAddTrigger`, `#wbSaveTrig` and
+  `#seqTrigClose`. Actions `next` / `prev` / `goto` / `hold` / `resume`; a row the table
+  cannot represent (non-note/cc `on`, a `scene`/`param` action, a threshold, `quantise` or
+  any other sibling key) is a read-only pass-through row (`.wb-trig-readonly`, disabled
+  `wb-trig-raw` summary with the raw JSON in its `title`, note `read-only · kept as-is on
+  save`) and saves verbatim. Per-row Fire buttons live in the drawer (`#wbDevFire`, ids
+  `wbTrigFire-<i>`).
+- **Go live** (`#seqGoLive`): the guarded toggle `#wbLiveStart` (`G`), `#seqLiveLamp` and
+  `Stop` (`#wbLiveStop`). **Live config** (`#seqLivePanel`): `#wbDry`, `#wbClock`
+  (`internal` / `midi`), `#wbMidiPort` + `#wbRefreshPorts`, `#wbOscPort` (0 = off),
+  `#wbQuantise` (`now` / `beat` / `bar`), `#wbDevice`, and the `#wbShowAdvanced` music-bed
+  disclosure (`#wbMusic`, `#wbMixShape`, `#wbMixMusic`); `#wbLiveState` is the live state
+  line and `#wbLiveRead` the detailed readout. All live calls (`live_start`, `live_status`,
+  `live_stop`, `live_ports`, `live_devices`) are the existing commands.
+- **Sequence deck** (`#seqDeck`): header `SEQUENCE DECK` with `#wbCueCount`, the
+  `#seqDeckSub` config line (`CLOCK · QUANTISE · OSC`), readouts `#wbBeatRead`,
+  `#seqBarRead`, `#wbCueRead`, transport keys `#wbRewind` (Home), `#wbPrev`, `#wbPlay`
+  (Space), `#wbNext`, the BPM knob `#seqBpmSlot` (`#wbBpm`, clamped 20–300, PageUp/Down
+  ×10 steps), `LOOP` (`#seqLoopSlot` → `#wbLoop`, `L`), `Q` (`#seqQuantSlot` →
+  `#seqQuantKey`, cycles now / beat / bar) and the nine-cue paging control `#seqPageCtl`
+  (`#seqPagePrev` / `#seqPageLabel` / `#seqPageNext`, shown only when the document has
+  more than nine cues). The ruler `#seqRuler` (`#seqRulerNums`, `#seqRulerTicks`) doubles as
+  the beat scrubber `#wbBeat`; the recessed rail `#seqRail` lays out the current nine
+  modules `.sd-mod[data-index]` proportionally to `lengthBeats` (click selects + seeks;
+  each shows ramp glyph `#r-cut` / `#r-blend` / `#r-morph`, transition, index, length and
+  name); the carriage `#seqCarriage` (`#seqCarTag`) tracks the beat; the foot
+  `#seqFootLeft` / `#seqFootRight` prints the rail range, span, tempo, meter, loop and the
+  selected cue's in/out transition and length.
 
 ### Surface C — Stage (performance)
 
@@ -306,8 +339,8 @@ from the registry values on every request (`refreshRackGraph()` caches it by
 `[frame, paramValues, sampleBudget()]`, keeps the previous graph on error, and stands aside when a
 loaded/applied custom graph owns the graph). Every row the Rack builds is enabled (the disabled-
 row plumbing was removed with the dead controls): the Rack renders only the ids in
-`RACK_LAYOUT`, `RACK_3D_IDS` and `RACK_ADVANCED_IDS`; the Show scene form renders only its
-`SCENE_LAYOUT` Look rows with `wb`-prefixed ids (`wbParam-look-*`).
+`RACK_LAYOUT`, `RACK_3D_IDS` and `RACK_ADVANCED_IDS`. The SEQ surface's `SCENE SIGNAL` and
+`SCREEN · LOOK` panels build their knobs from the registry (`seqUi.sceneKnobs` / `seqUi.lookKnobs`).
 
 ### Keyboard map
 
@@ -540,8 +573,9 @@ paths, host lanes and CC bindings.
   `owb_graph::modules::PARAM_REGISTRY_IDS`, pinned by a parity test that fails when a module param
   has no registry row, when the class differs, or when the numbers disagree (two documented
   exceptions: the signed `xform.sx/sy` range and the `morph.t` default, both addressed later).
-  The Show scene form (`buildSceneControls()`) uses the same row builder with a `wb` prefix
-  (`wbParam-*`), rendering only the Look rows (preview-only per-cue overrides). The static Rack
+  The SEQ `SCENE SIGNAL` / `SCREEN · LOOK` panels build the same plate knobs from the registry;
+  Look knobs are stored per scene (`sceneLook`) when the cue names a scene, else preview-only
+  per-cue overrides. The static Rack
   and Settings controls (`#lookTabs`, `#selProfile`, `#settingsPreviewRes`,
   `#settingsPreviewFps`) are views over the same table (`look.kind`, `profile.kind`,
   `render.raster`, `render.preview_fps`), kept in sync by `syncStaticControl()` after every
