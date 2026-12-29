@@ -82,20 +82,23 @@ moved into `plate.css`. There are no legacy top-bar/status-bar elements in the D
   `role="dialog"`, `aria-modal="true"`, an accessible title, a close `×`, Esc and backdrop
   close (inert while a render runs). Sections are numbered uppercase legends (`01 SOURCE` …).
 
-### Standalone preview — `owb scope` (D9)
+### Standalone preview — `owb scope`
 
-There is no plugin editor (the CLAP plugins are retired, #18). The standalone preview is the
+There is no plugin editor (the CLAP plugins were retired, #18). The standalone preview is the
 CLI: `owb scope <file.owb>` steps the show runtime on the internal clock at `--fps` and serves
 the frames over HTTP MJPEG (`/`, `/stream.mjpg`, `/frame.jpg`) for `--res`, `--port`, `--bind`,
-`--look` and `--seconds` — the same browser-window pattern `owb view` uses. The GUI's own Stage
-surface is Surface C below.
+`--look` and `--seconds` — the same browser-window pattern `owb view` uses (`docs/live.md`
+§Standalone preview). The GUI's own Stage surface is Surface C below.
 
 ### Screenshots
 
-All six current captures are **1440×880** at device scale 1, taken in headless Chromium against
-`app/web` with the mock Tauri bridge (synthetic preview frame, a three-cue mock document for the
-SEQ capture); the laptop run (`docs/laptop-test.md` §7) replaces them with real-window captures
-of the same names.
+All six captures are **1440×880** at device scale 1, taken in headless Chromium against
+`app/web` with the mock Tauri bridge. The frame on the CRT is a **real engine frame** —
+`owb render --text OWB --frames 3` (1024², ideal-dc, photoreal scope look, sha256
+`59e83eb289edff3c25b773be4401a81258823bbacf92249a456a1bb4bee3f349`), Lanczos-downscaled to
+the 512² preview raster and fed through the mock bridge's preview/raw/render channels (no
+synthetic gradient). The SEQ capture uses the three-cue mock document; the laptop run
+(`docs/laptop-test.md` §7) replaces them with real-window captures of the same names.
 
 | File | State |
 |---|---|
@@ -804,7 +807,7 @@ for the current UI.
 
 ### What has been run
 
-- **CI / workspace.** The last full gate ran `cargo test --workspace` with **1,482 passed, 0
+- **CI / workspace.** The last full gate ran `cargo test --workspace` with **1,323 passed, 0
   failed** (all crates, including `owb-project` mix/CC/scene tests, `project_transport` and the
   CLI `project_render` showcase tests), `owb selftest` **ALL PASS (9/9)**, and `cargo metadata
   --locked` clean. The GUI crate's own suite (126 `#[test]` functions in
@@ -819,8 +822,8 @@ for the current UI.
 - **Headless Chromium harness (mock bridge, 1440×880).** Six captures in `docs/images/`
   (`rack`, `sequencer`, `stage`, `render`, `settings`, `drawer`); boot probe `topbar:false`,
   `statusbar:false`, five stylesheets, body/scroll == viewport, `bodyBg rgb(27, 30, 29)`;
-  boot `84 [data-param]` nodes; SEQ open `READY · 3 CUES · 68.0 BEATS · LOOP ON` with `.has-frame`; Stage canvas 512²;
-  Render sheet source Rack loop, card 620×744; Settings card 580×844 with MIDI IN section and
+  boot `77 [data-param]` nodes; SEQ open `READY · 3 CUES · 68.0 BEATS · LOOP ON` with `.has-frame`; Stage canvas 512²;
+  Render sheet source Rack loop, card 620×727; Settings card 580×844 with MIDI IN section and
   version; drawer 12 sections; zero console errors.
 - **Interaction smoke (same harness).** Render job completes with a mock AV job
   (`{frames:120,res:1024,fps:60,look:'scope',profile:'ideal-dc',wav:'/tmp/owb-render-test.wav',video:'/tmp/owb-render-test.mp4'}`, `DONE`, summary `24 frames · clip 0.40 s · 60 fps ·
@@ -858,7 +861,8 @@ Export PNG, open/save, live, triggers and the keyboard map are in the new plate.
 Settings are restyled, not reduced (all eight Render sections / 36 ids and all five Settings
 sections / 36 ids are present). The row that needs a laptop (B11: real ffmpeg WAV+MP4) is
 exercised in the harness mock flow; the real-ffmpeg run is a laptop-test checklist item and not a
-missing UI path. Old view code (top bar, status bar, `styles.css`, `#btnProjectView`,
+missing UI path — the WAV and MP4 paths it stands for are the same `owb-cli` render the GUI
+drives. Old view code (top bar, status bar, `styles.css`, `#btnProjectView`,
 `#devToggle`, `#footVersion`, `#footMsg`, `#btnSettings` header gear, `budget-marker`) was
 deleted only after every row had a new anchor.
 

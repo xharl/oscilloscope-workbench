@@ -516,7 +516,7 @@ mod tests {
         /// - `warp.kind` is a structural selector: it names the node kind
         /// (bend / twist / taper / spherize), not a parameter slot inside a node.
         /// - `inst.*` are instrument-voice parameters (gain, glide, keytrack,
-        /// deflection, pitch_mode) on `owb-instrument`; they have no graph node.
+        /// deflection, pitch_mode); they have no graph node.
         /// - `mix.*` are mixer gains / law (post-scan audio); no graph node.
         const NON_GRAPH_IDS: &[&str] = &[
             "warp.kind",

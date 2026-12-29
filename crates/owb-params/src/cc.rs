@@ -177,7 +177,7 @@ impl CcBinding {
 /// The CC-learn map: which `(channel, cc)` drives which parameter, plus the transient
 /// learn slot.
 ///
-/// Serializable as a whole (a session/plugin state saves its bindings); the learn slot
+/// Serializable as a whole (a session state saves its bindings); the learn slot
 /// is temporary UI state and is skipped by serde.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct CcLearn {
@@ -749,7 +749,7 @@ mod tests {
         let registry = registry();
         let mut learn = CcLearn::new();
 
-        // The plugin never exposes screen/verb entries, but a standalone session may
+        // Screen/verb entries are outside the automatable signal set, but a session may
         // bind anything in the registry: `bind` must not filter by class.
         learn
             .bind(&registry, full(0, 40, "look.exposure"))

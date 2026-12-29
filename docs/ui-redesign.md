@@ -58,8 +58,8 @@ by definition and nothing else is visible.
 8. **Signal vs screen are separated — visibly and by contract.** The Rack's rail reads as two
    master blocks: **SIGNAL** (Source · Shape · Scan — these change the XY audio a host will
    automate) over a hairline, then **SCREEN · preview only** (Look — CRT appearance, never an
-   audio sample). `live-design.md` §4.1 defines the class rules; the instrument plugin exposes
-   signal-class parameters only. The UI makes the class obvious instead of hiding it.
+   audio sample). `live-design.md` §4.1 defines the class rules (signal-class parameters only
+   are automatable / CC-bindable). The UI makes the class obvious instead of hiding it.
 
 ## 2. App shell (all surfaces)
 
@@ -150,9 +150,7 @@ display (never host params of the instrument):
 | **▸ Advanced** (disclosure, closed by default) | mixed | **signal:** Motion period/phase (`motion.period_beats`, `motion.phase`) + Loop length (`pLoop`); Blank samples (`pBlankN`), Budget (`pAlloc`); camera raw vectors (`cam.eye/target/up`). **screen:** Blanking (`pBlank` — `HardJump`/`ZBlank` only toggles `Frame.z`), Look type `Scope │ Oracle` (`lookTabs`), Profile (`selProfile`), Raster (`selRes`), Preview fps (`selPlayFps`), Reset tube defaults (`btnTubeReset`) | `motion.period_beats/phase`, `motion.loop`, `scan.blank_samples`, `scan.budget`, `cam.eye/target/up` · `scan.blanking`, `look.kind`, `profile`, `render.raster`, `render.preview_fps` | `05 Motion` rows, rest of `04 Scanner`, stage toolbar selects, `Tube` facts/reset, raw camera |
 
 `inst.*` parameters (output gain, glide, pitch mode) are not on this screen: the Rack authors
-the picture; the instrument's audio settings live in the `owb-instrument` plugin editor/DAW.
-Note that the prototype's `owb-plug` param currently named `exposure` is that audio gain
-(`inst.gain`) — the real CRT exposure is the screen-class `look.exposure` above.
+the picture; the CRT exposure is the screen-class `look.exposure` above.
 
 **Centre**: one scope canvas (`scopeScreen`/`scopeImg`/`scopeCanvas`), the bezel, the OSD
 (`osdChannel`, `osdRes`, `osdFrame`, `osdProfile`, `osdLook`), and **one status line** under
@@ -206,8 +204,7 @@ dump. Nothing here is on screen unless `D` is pressed.
   (table: `on` (note/cc/osc/audio), value, action, target — editable, `+ row`, save; the per-row
   **Fire** buttons move to the developer panel), `▸ Advanced`. Overrides are shown with their
   class: **screen** (look) edits only the preview; **signal** (geometry, motion, samples,
-  transition) would also change audio if the show emits any (live-design §4.1) — screen params
-  are the show plugin's host params, since its output is the picture. Graph JSON textarea
+  transition) would also change audio if the show emits any (live-design §4.1). Graph JSON textarea
   (`wbCueGraph`) and cue facts (`wbCueProfile`, `wbCueMotion`, `wbCueLook`, `wbCueBeats`,
   `wbCueOsc`, `wbCueNodes`) are removed from the default view (facts → dev panel).
   The scene form's signal rows include **`Morph t`** (when the oscillation has a morph) — the
@@ -280,7 +277,7 @@ combined.)
 
 | # | Question | Options | Recommendation | Status |
 |---|---|---|---|---|
-| U1 | Where does **Go live** live? | Show only / also a Rack button (play the rack live) | Show only in 0.2; Rack's play stays the preview transport; instrument live comes via the plugin | **DECIDED** |
+| U1 | Where does **Go live** live? | Show only / also a Rack button (play the rack live) | Show only in 0.2; Rack's play stays its own transport | **DECIDED** |
 | U2 | **Look** group placement | left column group `04 Look` (as drawn) / strip under the scope | left column (one column of parameters; keeps the scope + transport clean) | **DECIDED** |
 | U3 | **Profile** selector (`ideal-dc` etc.) | Advanced / visible / scene parameter | Advanced (rarely changed; a scene may still pin it) | **DECIDED** |
 | U4 | **Cue list editing** | inline edit + reorder / drag & drop | inline `+ cue`, delete, ◀ ▶ reorder buttons; drag later | **DECIDED** |
@@ -288,9 +285,9 @@ combined.)
 | U6 | **First-run copy** | pre-filled `OWB` / empty + hint | as today (pre-filled `OWB`) — already an inviting screen | **DECIDED** |
 | U7 | **Stage scope** | Show only / any surface with `F` | from Show; Rack `F` = full-screen preview too | **DECIDED** |
 | U8 | **Developer drawer** in release builds | hidden toggle / menu item / absent | `D` always available; documented in `?`; hidden from menus | **DECIDED** |
-| U9 | **Keep device look** as a host param in plugins? | yes (automatable) / scene-only | scene-only, exposed in `Advanced` | **DECIDED** |
+| U9 | **Keep device look** as an editable parameter? | yes / scene-only | scene-only, exposed in `Advanced` | **DECIDED** |
 | U10 | **Contrast / sizing** | WCAG AA target (4.5:1 body text) | yes — the earlier UI pass already raised the faint tokens to AA | **DECIDED** |
-| U11 | **How loud is the signal/screen split in the Rack?** | master headers `SIGNAL` / `SCREEN preview only` + hairline (as mockup) / same rail unmarked, class only in the plugin / two sub-tabs inside the rail | master headers + hairline + caption — the split is a product rule (live-design §4.1), cost is ~24 px of rail | **DECIDED** |
+| U11 | **How loud is the signal/screen split in the Rack?** | master headers `SIGNAL` / `SCREEN preview only` + hairline (as mockup) / same rail unmarked / two sub-tabs inside the rail | master headers + hairline + caption — the split is a product rule (live-design §4.1), cost is ~24 px of rail | **DECIDED** |
 | U12 | **Where do the 3D transform controls live?** | `▸ 3D transform` disclosure inside Shape (as mockup) / a fourth full group in SIGNAL / all in `▸ Advanced` | disclosure under Shape — 2D quick set stays; 3D stack is one click away, signal-class and automatable | **DECIDED** |
 | U13 | **Where does Morph live on the Rack?** | SIGNAL group between Shape and Scan (as mockup) / inside Shape / Advanced only | own SIGNAL group — it is the headline new operator (§4.3), one slider + one target select | **DECIDED** |
 | U14 | **Where does Motion live on the Rack?** | own SIGNAL group `Motion` (preset + amount) between Shape and Morph (as mockup) / inside Shape / Advanced only | own group — "animate a static input" is the core promise (§4.2.1); period/phase and custom tracks under Advanced | **DECIDED** |
@@ -361,4 +358,4 @@ the Stage phase is part of the UI trim.
 ## 12. Non-goals for this pass
 
 Themes (light mode), mobile/touch layout, drag-and-drop timeline, an in-app graph editor,
-plugin editor windows (see `live-design.md` §5.4), changing the visual identity tokens.
+changing the visual identity tokens.

@@ -60,9 +60,9 @@ most Windows 10 installs).
   which covers Ubuntu 22.04+, Debian 12+ and RHEL 9. If the image is retired, move to
   `ubuntu-24.04` (glibc 2.39) and say so in the CHANGELOG.
 - The Linux job runs `owb selftest` + a small render on the built binary before packaging.
-- `owb-gui` is built with plain `cargo build --release` (`bundle.active` is false in
-  `tauri.conf.json`): the artifacts are plain binaries, not installers. Installers are a
-  roadmap item.
+- `owb-gui` is built with the Tauri CLI (`tauri build --bundles …`), and `release.yml` ships its
+  installers: an NSIS setup `.exe` (Windows, per-user) and a `.deb` + `.AppImage` (Linux) beside
+  the portable archives. No binary is code-signed.
 - The delete/re-tag of a broken release is done from the Releases page; if a workflow rerun is
   needed, delete the tag and push it again after the fix.
 - SHA256 files are attached next to each archive; verify with `sha256sum -c` (Linux) or

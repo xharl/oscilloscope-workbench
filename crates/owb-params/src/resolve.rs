@@ -144,7 +144,7 @@ impl std::fmt::Display for Layer {
 /// the [`ParamSpec`] — see the module docs for the full rule.
 ///
 /// The store owns no locks and is plain data: one `&mut` writer at a time (the GUI
-/// thread, the plugin's parameter callback) is the caller's arrangement.
+/// thread, the CLI, a live session) is the caller's arrangement.
 #[derive(Debug, Clone)]
 pub struct ParamStore {
     registry: Registry,

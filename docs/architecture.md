@@ -105,8 +105,8 @@ Evaluation: topological, memoised on `(input version, param version)`. Static su
 cost 0 per frame. Ordering is solved on shape-version change and cached; animated geometry
 keeps the previous stroke order (stable ids) to avoid per-frame stroke swaps.
 
-WASM user modules (later, optional) over the same typed-port contract; v1: built-in Rust
-modules + registry.
+v1: built-in Rust modules + registry (the registry is the typed-port boundary; no plugin
+module path is planned).
 
 ## 6. Scheduling and the real-time contract
 
@@ -373,10 +373,9 @@ oscilloscope-workbench/
   tests/           golden frames, seam, determinism
 ```
 
-As built (2026-12-29): the core crates (`owb-core`, `owb-params`, `owb-sim`, `owb-scan`,
-`owb-import`, `owb-geom`, `owb-dsp`, `owb-graph`, `owb-control`, `owb-audio`, `owb-project`,
-`owb-react`, `owb-cli`) plus `app/` (Tauri v2) — and the four CLAP plugin crates
-(`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) being retired (#18). The
+As built: thirteen crates — `owb-core`, `owb-params`, `owb-sim`, `owb-scan`, `owb-import`,
+`owb-geom`, `owb-dsp`, `owb-graph`, `owb-control`, `owb-audio`, `owb-react`, `owb-project`,
+`owb-cli` — plus `app/` (Tauri v2). The four CLAP plugin crates were retired (#18). The
 README's *Layout* table is authoritative; the project layer (`owb-project`, `.osc`/`.owb`)
 came after this note — see `docs/project.md`.
 

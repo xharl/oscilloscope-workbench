@@ -1,7 +1,7 @@
 //! owb-params — the parameter registry: one table, one source of truth.
 //!
-//! Every consumer of a numeric parameter — the GUI Rack, CLAP host parameters, the
-//! CC-learn map, OSC/MIDI event paths, scene snapshots and modulators — reads the
+//! Every consumer of a numeric parameter — the GUI Rack, the CC-learn map, OSC/MIDI
+//! event paths, scene snapshots and modulators — reads the
 //! parameter's description from here instead of carrying a private copy of its range
 //! and default. The crate is a **leaf**: it depends on nothing else in the workspace
 //! (`owb-graph` and the rest depend on it, never the other way round), and it is
@@ -56,8 +56,7 @@
 //! one dense value row per [`resolve::Layer`] (base / track / automation / trigger /
 //! manual), the highest present layer wins, `release` hands the id back to the next
 //! lower value, and every read clamps through [`resolve`] at read time. It is the one
-//! resolver the GUI, CLI `--param`, the plugin hosts, CC/OSC and the scene/track
-//! layers share.
+//! resolver the GUI, CLI `--param`, CC/OSC and the scene/track layers share.
 //!
 //! # Serialisation
 //!
@@ -321,17 +320,16 @@ impl Registry {
         self.specs.iter().filter(move |s| s.class == class)
     }
 
-    /// The instrument's host-parameter list: `class == Signal && automatable`,
-    /// excluding the `mix.*` mixer ids (signal-class and automatable in the registry —
-    /// the Rack reads them through it — but not wired into the CLAP instrument's host
-    /// parameters).
+    /// The automatable signal set: `class == Signal && automatable`, excluding the
+    /// `mix.*` mixer ids (signal-class and automatable in the registry — the Rack reads
+    /// them through it — but the mixer gains are applied by the mixer, not this set).
     pub fn host_params_instrument(&self) -> impl Iterator<Item = &'static ParamSpec> {
         self.specs
             .iter()
             .filter(|s| s.class == ParamClass::Signal && s.automatable && !s.id.starts_with("mix."))
     }
 
-    /// The `owb-show` host-verb ids: every `show.*` entry, in table order.
+    /// The `show.*` verb ids: every `show.*` entry, in table order.
     pub fn host_params_show(&self) -> impl Iterator<Item = &'static ParamSpec> {
         self.specs.iter().filter(|s| s.id.starts_with("show."))
     }

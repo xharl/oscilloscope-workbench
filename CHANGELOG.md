@@ -50,6 +50,40 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   disabled until the draft has a cue; the CRT reads `EMPTY PROJECT` and `#wbHint` points at
   `+ OSC` / `IMPORT .osc`.
 
+### Changed
+
+- **One shared HTTP/JPEG preview server for `owb view` and `owb scope` (issue #19)** — the
+  duplicated latest-frame slot, request parser, three routes (`/`, `/stream.mjpg`,
+  `/frame.jpg`), accept loop and JPEG encoder now live once in `crates/owb-cli/src/cmd/mjpeg.rs`
+  (`mjpeg::Shared<P: PreviewSite>`, `serve`, `handle_conn`, `stream_multipart`, `sleep_until`,
+  `encode_jpeg`); `scope.rs`/`view.rs` keep their pages, encoder wrappers and thread-name
+  prefixes (`owb-scope` / `owb-view`). No behaviour change; no test touched (the CLI tests pass
+  unchanged).
+- **`docs/gui.md` Known limits refreshed against the shipped build (issue #10)** — the
+  "No installers" bullet is gone (replaced by the unsigned-installers bullet: NSIS setup
+  `.exe`, `.deb`, `.AppImage` ship from `release.yml` on tags; SmartScreen warns, no code
+  signing), the B11 hardware row, Stage bullet and screenshots paragraph now describe the
+  shipped build. The six `docs/images/owb-gui-*.png` captures (and the README hero) were
+  recaptured with a **real engine frame** — `owb render --text OWB --frames 3` (1024², sha256
+  `59e83eb2…`), Lanczos-downscaled to the 512² preview raster — instead of the mock bridge's
+  synthetic gradient. `docs/release.md`'s stale "no installers" note was corrected to match
+  `release.yml` and `tauri.conf.json` (`bundle.active: true`).
+
+### Removed
+
+- **Dormant CLAP plugin crates retired (issue #18)** — deleted `owb-instrument` (6,779 lines,
+  68 tests), `owb-show-plug` (5,495 / 62), `owb-mix-plug` (2,380 / 26) and `owb-plug` (1,153 /
+  18) from the workspace: no remaining crate depended on them, and their `nih_plug` (git rev
+  `41d4866f…`) and `clap-sys` entries are gone from `Cargo.lock` (workspace tests 1,497 → 1,323
+  passed, 0 failed). `docs/instrument.md` and `docs/plugin-design.md` are deleted; the
+  `owb scope` section moved to `docs/live.md` §Standalone preview; `docs/live.md`,
+  `docs/live-design.md`, `docs/mix.md`, `docs/gui.md`, `docs/architecture.md`, `docs/project.md`,
+  `docs/rack-mixer.md`, `docs/ui-redesign.md`, `docs/windows.md`, `docs/laptop-test.md`,
+  `README.md` and `ROADMAP.md` no longer describe a plugin (retirement notes only). The desktop
+  app (Rack / Sequencer / Stage) and the CLI (`owb show`, `owb scope`, the `owb-react` audio tap)
+  are the live surfaces; DAW control is MIDI CC, OSC and MIDI clock. The note → scan-loop-rate
+  mapping and the plugin-side ring consumer are not salvaged.
+
 ### Fixed
 
 - **SEQ's nameplate LCD and `RACK │ SEQ` rocker sat a keycap off the Rack's, and the live

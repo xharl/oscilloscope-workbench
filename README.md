@@ -29,7 +29,7 @@ CRT look); and the Tauri v2 desktop GUI in `app/` on its M1 TEK-2400 Rack plate 
 and Stage surfaces are shown in [Desktop GUI](#desktop-gui)).*
 
 **Status: v0.3.0-beta.1** — headless core, audio output, the desktop GUI and the project layer
-are working. `cargo test --workspace` is green (1,482 tests at the last gate), the GUI crate's
+are working. `cargo test --workspace` is green (1,323 tests at the last gate), the GUI crate's
 own suite (126 tests) runs on the Linux and Windows CI runners, `owb selftest` passes 9/9 against
 `tests/data/numbers.json`, and the CRT replica check reports 1 LSB @ 512² / 2 LSB @ 1024². The
 live surfaces are the **Stage** view, the headless show (`owb show --dry`), the standalone
@@ -162,9 +162,16 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
 - **Audio tap** (`owb-react`): turns a live or replayed stereo stream (a WAV through
   `owb show --tap`) into level, low/mid/high band energy, flux/onset and tempo/phase features
   for the show's audio trigger rows and tap modulators — [`docs/live.md`](docs/live.md).
-- **Retired** — the CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`,
-  `owb-plug`) are no longer planned and their crates are being removed (#18); the CLI and the
-  GUI are the product and DAW control is protocol-level (MIDI CC, OSC, MIDI clock, audio out).
+- **Mixer** (`owb-dsp` + `owb-project` + the Rack): the shape × music mixer — the `.owb` shape
+  timeline summed with a stereo music bed (per-channel gains, fader laws, a 5 ms gain ramp
+  live, the Rack's channel A × channel B with a WAV bed or a live input stream) —
+  [`docs/mix.md`](docs/mix.md).
+- **Parameter registry** (`owb-params`): the one table (62 entries: 47 `signal`, 9 `screen`,
+  6 `verb`), validation, layered precedence resolver, CC-learn map — the GUI Rack, the CLI and
+  the live session all read it ([`docs/live.md`](docs/live.md) §Registry).
+- **Removed** — the CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`,
+  `owb-plug`) were retired (#18); the CLI and the GUI are the product and DAW control is
+  protocol-level (MIDI CC, OSC, MIDI clock, audio out).
 
 ## Command line
 
@@ -234,15 +241,18 @@ The live program (`docs/live-design.md`) is built from these pieces:
 
 | piece | what it is | reference |
 |---|---|---|
-| show | the `.owb` played as a VJ show — scenes, the trigger table, quantised launches, a JSONL control log: `owb show --dry` | [`docs/live.md`](docs/live.md) |
-| audio tap | `owb-react` — level, bands, flux/onset, tempo/phase from a replayed stereo stream (`owb show --tap <wav>`) | [`docs/live.md`](docs/live.md) §tap |
-| standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show | [`docs/live.md`](docs/live.md) |
-| Stage | the chrome-less full-bleed tube in the desktop app | [`docs/gui.md`](docs/gui.md) |
-| Rack mixer | channel A (the generator) × channel B (a stereo WAV bed or a live capture stream), `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law` | [`docs/rack-mixer.md`](docs/rack-mixer.md) |
+| Rack | the live instrument in the app: the parameter registry, MIDI CC learn, the 3D / motion / morph stack, the Rack mixer (WAV bed or live input stream) and the audible play thread (`rack_play_*`) | [`docs/gui.md`](docs/gui.md) |
+| show | `owb show --dry` runs `ShowRuntime` headless (scenes, trigger table, quantised launches, JSONL control log); the app's **SEQ** runs the `.owb` timeline with **Go live** (cpal sink, MIDI clock or dry) and **Stage** output | [`docs/live.md`](docs/live.md) |
+| audio tap | `owb-react` — WAV replay and streaming feature extraction (level, bands, flux/onset, tempo/phase); `owb show --dry --tap <wav>` drives audio trigger rows and tap modulators | [`docs/live.md`](docs/live.md) §tap, §Audio tap acceptance |
+| standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show on the internal clock (`/`, `/stream.mjpg`, `/frame.jpg`) | [`docs/live.md`](docs/live.md) §Standalone preview |
+| mixer | `owb project play --music` / the GUI live run sum the shape timeline with a stereo bed (per-channel gains, 5 ms live ramp); the Rack's G MIXER applies the same `mix_into` to channel A × channel B | [`docs/mix.md`](docs/mix.md) |
 
-The CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) are retired
-and their crates are being removed (#18). DAW control is protocol-level: MIDI CC bindings,
-OSC (`/owb/session/*`, `/owb/param/*`), MIDI clock, and audio in/out.
+The CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) were retired
+and their crates removed (#18). DAW control is protocol-level: MIDI CC bindings, OSC
+(`/owb/session/*`, `/owb/param/*`), MIDI clock, and audio in/out.
+
+The mix rule: frame `k` is `shape(k) · gs + bed[k·n .. k·n+n] · gm` — the same arithmetic in
+`owb project render --music`, the live CLI/GUI run and the Rack.
 
 ## Desktop GUI
 
@@ -261,7 +271,8 @@ status strip. `S` opens Settings, `?` the key map, `D` the developer drawer.
 
 *Rack — the instrument plate: nameplate, panels A SOURCE, B SHAPE (with the `3D TRANSFORM`
 disclosure), C MOTION, D SCAN, E SCREEN · LOOK, F OUTPUT and G MIXER around the CRT, transport
-and flow strip. Harness capture at 1440×880 with the mock bridge (synthetic frame).*
+and flow strip. Harness capture at 1440×880 with the mock bridge feeding a real engine frame
+(`owb render --text OWB`).*
 
 - **Rack** (instrument / author) — every control is built from the registry (`param_registry`,
   `get_params`, `set_param`): source `TEXT │ FILE` with the glyph edited in the control LCD,
@@ -303,12 +314,12 @@ and flow strip. Harness capture at 1440×880 with the mock bridge (synthetic fra
 
 *Sequencer (SEQ) — the `.owb` deck: cue field, scene signal + Look, triggers/jack bay, Go live,
 live config, sequence deck with cue modules, and the SEQ status strip. Harness capture at
-1440×880 with the mock bridge (a three-cue mock document).*
+1440×880 with the mock bridge (a three-cue mock document, the real engine frame).*
 
 ![Stage surface — the tube](docs/images/owb-gui-stage.png)
 
 *Stage — the full-bleed tube and HUD over the current surface (entered from SEQ or Rack). Harness
-capture at 1440×880 with the mock bridge.*
+capture at 1440×880 with the mock bridge (the real engine frame).*
 
 The **Render** and **Settings** sheets and the `?` key map and `D` developer drawer are rebuilt
 in the same plate style with every field and section of the earlier dialogs (see
@@ -319,8 +330,8 @@ fallback when `ffmpeg` is missing); Settings keeps audio output, **MIDI IN**, pl
 and preview fps, the screen look rows and profile, and version.
 
 Architecture, command contract, verified behaviour, measured timings and known limits:
-[`docs/gui.md`](docs/gui.md). The standalone `owb scope` preview of a show (no GUI) is the
-`scope` command above ([`docs/live.md`](docs/live.md)). On Windows (MSVC, Build Tools,
+[`docs/gui.md`](docs/gui.md). The standalone `owb scope` preview of a show (no GUI) is
+[`docs/live.md`](docs/live.md) §Standalone preview. On Windows (MSVC, Build Tools,
 WebView2, WASAPI/WinMM): [`docs/windows.md`](docs/windows.md). Offline use: the GUI does not
 need network access.
 
@@ -350,8 +361,7 @@ Sources, formulas and calibrated defaults: [`docs/crt-display.md`](docs/crt-disp
 | `owb-control` | time, events, queue, MIDI (+ 24-ppqn clock follower), OSC, SMF, modulators |
 | `owb-audio` | ring, output chain, crossfade, AudioSink, cpal device sink (ALSA / WASAPI) |
 | `owb-cli` | `owb` binary: selftest, render, sim, run, bench, view, play, convert, osc render, project render/play, show, scope |
-| `owb-react` | visual-thread audio tap: level, low/mid/high bands, flux/onset, tempo/phase; WAV replay |
-| `owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug` | retired CLAP plugin crates — not part of the product; being removed (#18) |
+| `owb-react` | audio tap: WAV replay + streaming features — level, low/mid/high bands, flux/onset, tempo/phase |
 | `owb-project` | `.osc`/`.owb` documents, `ProjectEngine` (cut/blend/morph, beat-driven), `Session` (triggers, quantise, hold/resume, `/owb/session/*`), `ShowRuntime` (scenes, triggers, quantised launches), tap modulators |
 | `app/` | Tauri v2 desktop workbench: static web UI + Rust engine worker (`src-tauri/`) |
 
@@ -366,9 +376,8 @@ and test helpers), `assets/` (test fixtures).
 
 The docs map — every file in `docs/`:
 
-- [docs/instrument.md](docs/instrument.md) — retired: `owb-instrument` reference (41 host parameters, MIDI mapping, voice engine, state, CC-learn, transport, `owb scope`, acceptance tables); the crate is being removed (#18).
-- [docs/mix.md](docs/mix.md) — retired: `owb-mix-plug` reference (the shape × music mixer as a CLAP effect, offline parity rule); the crate is being removed (#18).
-- [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the acceptance tables (the show-plugin ones describe a retired crate, #18), and the real-time loopback acceptance.
+- [docs/mix.md](docs/mix.md) — the shape × music mixer: the `mix_into` arithmetic, the offline/CLI/GUI parity rule, the oscillation `mix` block and Rack mixer, headroom, tests.
+- [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the **audio tap acceptance** table and the `owb scope` standalone preview.
 - [docs/gui.md](docs/gui.md) — desktop GUI: Rack / Sequencer (SEQ) / Stage, the Rack mixer and MIDI CC, the Render/Settings sheets, edit classes and fast-seek, the keyboard map, the full Tauri command contract, measured perf numbers and the **known limits**.
 - [docs/rack-mixer.md](docs/rack-mixer.md) — Rack mixer design spec: channel A × channel B, gains, crossfade law, audible play; implemented through slice 2 (stream capture, slice 3, is not built).
 - [docs/ui-review-gui-refactor-c936338.md](docs/ui-review-gui-refactor-c936338.md) — laptop UI review of the GUI refactor (48 findings B01–B48, ThinkPad T530).
@@ -383,16 +392,16 @@ The docs map — every file in `docs/`:
 - [docs/link.md](docs/link.md) — the optional Ableton Link backend (`--features link`): `ablink`, API, measurements.
 - [docs/release.md](docs/release.md) — how releases are built and published.
 - [docs/windows.md](docs/windows.md) — Windows build: MSVC toolchain, WebView2, WASAPI audio, WinMM MIDI, troubleshooting.
-- [docs/images/](docs/images/) — README images and the current GUI captures: `owb-gui-rack.png`, `owb-gui-sequencer.png`, `owb-gui-stage.png`, `owb-gui-render.png`, `owb-gui-settings.png`, `owb-gui-drawer.png` (all captured at 1440×880 with the mock bridge).
+- [docs/images/](docs/images/) — README images and the current GUI captures: `owb-gui-rack.png`, `owb-gui-sequencer.png`, `owb-gui-stage.png`, `owb-gui-render.png`, `owb-gui-settings.png`, `owb-gui-drawer.png` (1440×880 harness captures, mock bridge with a real engine frame).
 - [CHANGELOG.md](CHANGELOG.md) · [ROADMAP.md](ROADMAP.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ## Known limits (beta)
 
-- **CLAP plugins retired** — the instrument, show and mixer plugins (`owb-instrument`,
-  `owb-show-plug`, `owb-mix-plug`, `owb-plug`) are no longer planned and their crates are
-  being removed (#18). The CLI and the GUI are the product; DAW control is protocol-level
-  (MIDI CC, OSC `/owb/session/*` and `/owb/param/*`, MIDI clock, audio in/out). There is no
-  MIDI-note play in the app.
+- **CLAP plugins removed** — the instrument, show and mixer plugins (`owb-instrument`,
+  `owb-show-plug`, `owb-mix-plug`, `owb-plug`) were retired and their crates removed (#18). The
+  CLI and the GUI are the product; DAW control is protocol-level (MIDI CC, OSC
+  `/owb/session/*` and `/owb/param/*`, MIDI clock, audio in/out). There is no MIDI-note play in
+  the app.
 - **Live show** — Stage output is the window surface only: NDI/Spout and recording are
   documented later work ([`docs/live.md`](docs/live.md) §Stage output path). The audio tap's
   tested paths are the replay (`owb show --dry --tap`); nothing yet drives the tap from the

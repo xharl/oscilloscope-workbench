@@ -27,9 +27,8 @@ Rev 5 (Xavier, 2026-12-27): **mute applies everywhere** — live outputs, previe
 offline renders alike (D8).
 
 This is not the Show's timeline music bed (`owb project render --music`, the Show live
-panel) and not the CLAP `owb-mix-plug` host mixer: both stay. The arithmetic is their
-arithmetic (`owb_dsp::mix::mix_into`), the bed is their bed
-(`owb_audio::music::MusicBed`).
+panel): that stays. The arithmetic is shared (`owb_dsp::mix::mix_into`), the bed is
+`owb_audio::music::MusicBed`.
 
 ## 0. What exists today (audited)
 
@@ -177,9 +176,9 @@ New module `owb-audio::capture` (cpal **input**; `cpal 0.18.2` is already a depe
   `kind: "input" | "loopback"`.
 - **Not sample-locked to the DAW clock.** The stream runs on its own device clock with a
   40 ms buffer; drift shows up as the occasional `underrun`/`overrun` count in the status
-  readout, not as a glitch. Sample-exact DAW integration stays where it already is:
-  `owb-show-plug` / `owb-mix-plug` inside the DAW (the DAW is the host and the clock).
-  The Rack stream source is a monitor-grade path, and the UI says so
+  readout, not as a glitch. Sample-exact DAW integration would need a plugin inside the DAW
+  (the DAW is the host and the clock); that path is retired. The Rack stream source is a
+  monitor-grade path, and the UI says so
   (`#mixStreamNote`: `input stream — not sample-locked to the DAW`).
 
 ## 3. The Rack is audible by default; optional mute
@@ -645,8 +644,8 @@ Resolved by issue #11 (slice 3):
 
 ## 12. Non-goals (v1)
 
-- Sample-locked DAW sync — that is `owb-show-plug` / `owb-mix-plug` in the DAW. The stream
-  source is monitor-grade with a visible dropout count.
+- Sample-locked DAW sync — that would need a plugin inside the DAW (retired path). The
+  stream source is monitor-grade with a visible dropout count.
 - Per-channel L/R trims, polarity invert, a limiter, meters, an EQ/effects chain.
 - Looping the bed in step with the Rack loop, bed start offsets, a sync/LTC chase.
 - Recording the live Rack output to disk (the Render dialog already writes WAV/MP4).
@@ -654,5 +653,3 @@ Resolved by issue #11 (slice 3):
   while the Rack is paused (no audio thread, no capture).
 - A per-oscillation mixer editor in the SEQ surface (the `.owb` block is applied and
   round-trips; editing it in the GUI is the Rack's job).
-- Instrument (`owb-instrument`) host parameters for `mix.*` — the ids exist in the shared
-  registry, but wiring them into the CLAP instrument is a separate change.

@@ -22,7 +22,8 @@
 //!
 //! This is a monitor-grade path: the capture runs on its own device clock with a ~40 ms
 //! buffer, so drift shows up as the occasional counted dropout, not as a glitch.
-//! Sample-locked DAW integration is `owb-show-plug` / `owb-mix-plug` inside the DAW.
+//! Sample-locked DAW integration is out of scope; the capture is monitor-grade by
+//! design.
 //!
 //! This module has no hardware in its unit tests: [`CaptureSource::scripted`] hands back
 //! a [`CaptureProducer`] that pushes device-rate blocks through the very same conversion

@@ -38,8 +38,8 @@
 //!
 //! No device, no wall clock: the internal clock is stepped by exactly `dt` per frame, frames
 //! are rendered (so the engine really runs) and dropped. Frame `k` is rendered at the centre
-//! of its span, `(k + 0.5) . dt . bpm / 60` — the same grid `owb project render` and the mix
-//! plugin use (`docs/mix.md`), so a `--dry --music` frame is the render's frame of the same
+//! of its span, `(k + 0.5) . dt . bpm / 60` — the same grid `owb project render` and the
+//! GUI live run use (`docs/mix.md`), so a `--dry --music` frame is the render's frame of the same
 //! index. Without `--frames`/`--seconds` a dry run plays one pass of the set
 //! (`ceil(total_beats / beats_per_frame)` frames, the count `project render` prints for the
 //! same project). A pass past [`MAX_FRAMES`] is the *same* `limit 200000` usage error
@@ -987,7 +987,7 @@ fn run_project(args: &Args, input: &PathBuf, out: &mut dyn fmt::Write) -> Result
 
 /// `--dry`: the deterministic virtual clock. No device, no wall clock — frame `k` is
 /// produced at the centre of its span, beat `(k + 0.5) . dt . bpm / 60` (the grid
-/// `owb project render` and the mix plugin use), and dropped.
+/// `owb project render` and `owb project play --music` use), and dropped.
 fn dry_run(
     args: &Args,
     session: &mut Session,
@@ -1012,7 +1012,7 @@ fn dry_run(
     let mut outcome = info.outcome(true);
     session.transport_start(0.0);
     // Frame k is rendered at the centre of its span, `(k + 0.5)·beats_per_frame` — the grid
-    // `owb project render` and the mix plugin use (`docs/mix.md`). Half a step first, then
+    // `owb project render` and `owb project play --music` use (`docs/mix.md`). Half a step first, then
     // one whole step per frame; the internal transport ignores the `now_secs` argument.
     session.advance_internal(dt * 0.5);
     for k in 0..frames {
@@ -1494,7 +1494,7 @@ mod tests {
     }
 
     /// The dry run renders frame k at its centre: `(k + 0.5)·beats_per_frame`, the grid
-    /// `owb project render` and the mix plugin use (docs/mix.md). Pinned at the `Session`
+    /// `owb project render` and `owb project play --music` use (docs/mix.md). Pinned at the `Session`
     /// level too: a fresh internal transport reads beat 0, half a frame step reads half a
     /// frame of beats.
     #[test]
