@@ -3463,7 +3463,7 @@
 
   // Fetch the host's audio input devices (`audio_inputs`); `[]` on a host that reports
   // none or cannot enumerate — the STREAM source stays hidden then.
-  async function loadMixInputs() {
+  async function loadMixInputs(quiet = true) {
     try {
       const list = await invoke('audio_inputs');
       state.mixInputs = Array.isArray(list) ? list.filter((d) => d && d.id) : [];
@@ -3473,7 +3473,7 @@
       state.mixInputsError = errText(err);
     }
     state.mixInputsLoaded = true;
-    if (state.mixInputsError) logUi(`audio inputs failed \u2014 ${state.mixInputsError}`);
+    if (state.mixInputsError && !quiet) logUi(`audio inputs failed \u2014 ${state.mixInputsError}`);
     if (state.mix.source === 'stream' && !mixInputsAvailable()) {
       // No capture device on this host: the STREAM source cannot be offered.
       state.mix.source = 'none';
@@ -6029,7 +6029,7 @@
     if (mixDevice) mixDevice.addEventListener('change', (e) => setMixDevice(e.target.value));
     const mixDeviceRefresh = $('#rackMixDeviceRefresh');
     if (mixDeviceRefresh) mixDeviceRefresh.addEventListener('click', () => {
-      loadMixInputs().catch((err) => logUi(`audio inputs failed \u2014 ${errText(err)}`));
+      loadMixInputs(false).catch((err) => logUi(`audio inputs failed \u2014 ${errText(err)}`));
     });
     const fileDrop = $('#fileDrop');
     if (fileDrop) {
