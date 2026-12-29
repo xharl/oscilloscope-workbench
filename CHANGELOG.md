@@ -148,6 +148,25 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Changed
 
+- **Docs aligned with the live-tap, take and motion work; README trimmed** — `docs/gui.md` now
+  documents the Rack's audio-tap path (the play thread taps channel B pre-mix, latches
+  `Oscillation.tap_modulators` once per tap frame, and the preview draws the play thread's
+  frames when a file bed with modulators plays), the live run's tap (the `--music` bed pumped
+  through `TapPump` before `frame_now`), and the full wire shapes (`RackRequest.tapModulators`,
+  `PreviewRequest.loopPlay`/`liveFrames`, `ProjectDoc.scenes` and the oscillator fields,
+  `LiveStatus.dry`/`music`/`mixShape`/`mixMusic`, `RenderRequest.cc*`). The Rack preset list now
+  names the 14 `MOTION_PRESETS`, `IMPORT .osc` is no longer described as unwired, and the
+  CI/suite numbers are the `test` job's 1,548 and the GUI crate's 148 at `65716fa`.
+  `docs/project.md` documents the `.osc` `MotionSpec` (preset list, `tracks` wire shape, legacy
+  `mode`), `tap_modulators` (oscillation and project level), `camera`, `morph` (nested `target`,
+  sweep eases), the SEQ deck thumbnails / jack-bay arm / take recorder in the UI contract,
+  `ShowRuntime::fire_row`/`scene` and the tap delegation, and `owb show`'s `--tap` and `--param`;
+  its "out of scope" line no longer claims recording and audio output are unimplemented.
+  `docs/rack-mixer.md`'s rev-4 line and §10 no longer say slice 3 is unscheduled (issue #11
+  landed it). The README is trimmed (449 → 307 lines): the duplicated crate table folded into
+  the feature list, the GUI/CLI prose cut back to the docs, and the known limits corrected —
+  the audio tap is live-fed and band-scoped onsets fire, `STREAM` capture is in, `rack-mixer`
+  slice 3 is in.
 - **The replay window is a setting (issue #22)** — Settings → PLAYBACK gains **Replay tail**
   (0–600 frames, default 96, persisted as `replayTailFrames`): the cap on the Rack's fast-seek
   replay window, which still comes from the tube's time constants (`ceil(ln 48 · τ · fps)`, 12

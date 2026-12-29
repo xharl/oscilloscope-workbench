@@ -22,7 +22,8 @@ oscillation's mixer**; **`.osc` is the Rack's default save format** (`.owb` for 
 settings** (no mix controls of its own).
 Rev 4 (Xavier, 2026-12-27): **channel gains are in dB** (not linear `×`); a saved stream
 device missing on the machine **falls back to the default input** with a visible note
-(D7); stream capture (slice 3) is still to be scheduled (O6, §10.1).
+(D7); stream capture (slice 3) was still to be scheduled at that point — O6 was resolved later
+by issue #11 (§10.1, §11).
 Rev 5 (Xavier, 2026-12-27): **mute applies everywhere** — live outputs, previews and
 offline renders alike (D8).
 
@@ -548,7 +549,7 @@ CaptureStatus { device, rate, channels, bufferedMs, underruns, overruns }`, `clo
 - CI: the existing `test` job (fmt, tests, selftest, CLI smoke) covers the Rust side; the
   capture test skips on a host with no input device, like the cpal output tests do.
 
-## 10. Slices (delivery order)
+## 10. Slices (delivery order) — all three landed
 
 1. **Mixer core, UI and the document block** — 4 registry ids (dB gains, law default
    `smooth`), `FaderLaw`/`fader`/`db_to_gain`/`rack_gains`, `RackRequest.mix`
@@ -569,7 +570,7 @@ Each slice is a separate branch/PR; 1 is useful alone (gains/law applied in rend
 a saved document), 2 is what makes the Rack an audible instrument in the GUI, 3 is the
 only slice that needs new audio-hardware code.
 
-### Slice 3 brief (for the O6 decision: stream capture now or later)
+### Slice 3 brief (landed with issue #11 — kept for the record; O6 resolved, §11)
 
 What slice 3 is, concretely:
 
