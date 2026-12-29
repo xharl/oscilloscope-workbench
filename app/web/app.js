@@ -197,6 +197,11 @@
       // canonical READY line after a short hold).
       statusFlash: '',
       statusFlashTimer: 0,
+      // SEQ deck thumbnails (#22): fingerprint -> { url, beat, width } cache, the pump
+      // timer and the one-request-at-a-time flag.
+      thumbs: new Map(),
+      thumbTimer: 0,
+      thumbBusy: false,
       // ── live playback (#31): the backend transport snapshot, polled ──
       live: null,       // last live_status reply; kept after Stop so the strip shows the final snapshot (#110)
       liveTimer: null,  // poll timer
@@ -208,7 +213,7 @@
   };
 
   // App-wide settings persisted by the backend (`get_settings` / `save_settings`).
-  const DEFAULT_SETTINGS = { audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512, previewFps: 10 };
+  const DEFAULT_SETTINGS = { audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512, previewFps: 10, replayTailFrames: 96, replaySettleMs: 300 };
   let appSettings = { ...DEFAULT_SETTINGS };
 
   const IMPORT_KINDS = {
@@ -386,6 +391,19 @@
     return 'S';
   }
 
+  // Replay policy settings (issue #22): the Settings **Replay tail** cap (frames; 0 =
+  // exact replay only — the fast-seek path is never sent) and the **Exact settle** idle
+  // delay (ms) before a moving signal edit's exact frame replaces the fast-seek frame.
+  function replayTailFrames() {
+    const v = Number(appSettings.replayTailFrames);
+    return Number.isFinite(v) ? Math.max(0, Math.min(600, Math.round(v))) : DEFAULT_SETTINGS.replayTailFrames;
+  }
+
+  function replaySettleMs() {
+    const v = Number(appSettings.replaySettleMs);
+    return Number.isFinite(v) ? Math.max(0, Math.min(5000, Math.round(v))) : DEFAULT_SETTINGS.replaySettleMs;
+  }
+
   function clearExactTimer() {
     if (editState.exactTimer) {
       clearTimeout(editState.exactTimer);
@@ -393,7 +411,7 @@
     }
   }
 
-  function scheduleExactReplay(delay = 300) {
+  function scheduleExactReplay(delay = replaySettleMs()) {
     clearExactTimer();
     editState.exactTimer = setTimeout(() => {
       editState.exactTimer = 0;
@@ -419,7 +437,7 @@
         editState.fastSeekWanted = true;
         editState.exactPending = false;
         editState.exactSentAt = 0;
-        scheduleExactReplay(300);
+        scheduleExactReplay();
       } else {
         editState.fastSeekWanted = false;
         editState.exactPending = true;
@@ -441,7 +459,7 @@
   // still settling, keep the 300 ms idle timer running toward the exact replay.
   function noteParamCommit(id) {
     editState.knobDrag.delete(id);
-    if (editState.fastSeekWanted) scheduleExactReplay(300);
+    if (editState.fastSeekWanted) scheduleExactReplay();
     // The edit is committed: flush its queued write now instead of waiting for the next
     // animation frame, and never leave a look edit behind the drag's coalescing window.
     const pending = paramWriteQueue.get(id);
@@ -788,7 +806,8 @@
         // while the audio thread kept playing), so modulating a 3D transform knob during
         // playback froze the preview. The exact frame runs on Space-stop (`stopPlay`) and
         // before an export (`ensureExactReplay`).
-        fastSeek: editState.fastSeekWanted && !editState.exactPending,
+        // Replay tail 0 = exact only: never send fast-seek (issue #22).
+        fastSeek: replayTailFrames() > 0 && editState.fastSeekWanted && !editState.exactPending,
       };
       if (state.tube) {
         req.exposure = numberOrUndefined(state.tube.exposure);
@@ -2774,6 +2793,9 @@
         state.preview.res = res;
         setSelectValue($('#settingsPreviewRes'), String(res));
         updateScopeStatus();
+        // Thumbnails are keyed on the raster: rebuild the visible page so the rail asks
+        // for its cues at the new raster (issue #22).
+        if (state.workbench && wbp().doc) updateSeqRail(wbp().doc);
         break;
       }
       case 'render.preview_fps': {
@@ -4589,6 +4611,11 @@
     const fps = $('#settingsPreviewFps');
     if (fps) fps.value = String(Math.round(state.preview.playFps));
     setText('#settingsPreviewFpsValue', String(Math.round(state.preview.playFps)));
+    const tail = $('#settingsReplayTail');
+    if (tail) tail.value = String(replayTailFrames());
+    const settle = $('#settingsReplaySettle');
+    if (settle) settle.value = String(replaySettleMs());
+    setText('#settingsReplaySettleValue', String(replaySettleMs()));
   }
 
   // Apply persisted settings: the audio device lands in `appSettings`; the raster and
@@ -4611,6 +4638,12 @@
       midiInPort: s.midiInPort ? String(s.midiInPort) : null,
       previewRes: rasterRes,
       previewFps: fps,
+      replayTailFrames: Number.isFinite(Number(s.replayTailFrames))
+        ? Math.max(0, Math.min(600, Math.round(Number(s.replayTailFrames))))
+        : DEFAULT_SETTINGS.replayTailFrames,
+      replaySettleMs: Number.isFinite(Number(s.replaySettleMs))
+        ? Math.max(0, Math.min(5000, Math.round(Number(s.replaySettleMs))))
+        : DEFAULT_SETTINGS.replaySettleMs,
     };
     syncMidiSettingsUi();
     if (appSettings.audioOutputDevice === null ||
@@ -4711,6 +4744,14 @@
       ? resSpec.discrete.indexOf(String(rasterRaw))
       : rasterIndexFor(rasterRaw);
     const fps = clampPreviewFps(fpsIn && fpsIn.value);
+    const tailIn = $('#settingsReplayTail');
+    const settleIn = $('#settingsReplaySettle');
+    const replayTail = tailIn
+      ? Math.max(0, Math.min(600, Math.round(Number(tailIn.value) || 0)))
+      : replayTailFrames();
+    const replaySettle = settleIn
+      ? Math.max(0, Math.min(5000, Math.round(Number(settleIn.value) || 0)))
+      : replaySettleMs();
     try {
       // The dialog edits the registry params; save_settings persists the resulting
       // values plus the audio device for the next launch.
@@ -4734,6 +4775,8 @@
         midiInPort: ($('#settingsMidiDevice') && $('#settingsMidiDevice').value) || null,
         previewRes: state.preview.res,
         previewFps: state.preview.playFps,
+        replayTailFrames: replayTail,
+        replaySettleMs: replaySettle,
       };
       await invoke('save_settings', { settings });
       appSettings = { ...settings };
@@ -4767,6 +4810,8 @@
         midiInPort: null,
         previewRes: state.preview.res,
         previewFps: state.preview.playFps,
+        replayTailFrames: DEFAULT_SETTINGS.replayTailFrames,
+        replaySettleMs: DEFAULT_SETTINGS.replaySettleMs,
       };
       await invoke('save_settings', { settings });
       appSettings = { ...settings };
@@ -5987,6 +6032,10 @@
     $('#settingsPreviewFps').addEventListener('input', (e) => {
       setText('#settingsPreviewFpsValue', String(clampPreviewFps(e.target.value)));
     });
+    $('#settingsReplaySettle').addEventListener('input', (e) => {
+      const v = Math.max(0, Math.min(5000, Math.round(Number(e.target.value) || 0)));
+      setText('#settingsReplaySettleValue', String(v));
+    });
     $('#settingsSave').addEventListener('click', saveSettingsFromDialog);
     $('#settingsReset').addEventListener('click', resetSettingsToDefaults);
     // #rackReset is a plate keycap wired in buildRackShell (onClick -> resetRackParams).
@@ -7177,6 +7226,7 @@
     // `owb project render --out` writes at this beat.
     if (rerender) renderProjectFrame(true);
     else pushPlayingState('project');
+    scheduleSeqThumbs(0);
   }
 
   function wbTogglePlay() {
@@ -7562,6 +7612,7 @@
     refreshSeqStatus();
     setProjectBeatUi();
     if (was && rerender) renderProjectFrame(true);
+    scheduleSeqThumbs(0);
   }
 
   /// Poll the backend transport (~15 Hz) and draw the beat it reports. The poll
@@ -7922,6 +7973,151 @@
     if (slider && slider.max !== String(total)) slider.max = String(total);
   }
 
+  // ── SEQ deck thumbnails (issue #22) ────────────────────────────────────
+  // Every cue module's glass tile carries the full render of the cue's first **settled**
+  // frame (`project_thumbnail`): the cue's look, the project's first-cue profile, the
+  // full-raster CRT composite, single exposure — byte-identical to
+  // `owb project render --out --beat <startBeat + transitionBeats>` at the same raster.
+  // The settled beat is used so a blend/morph cue shows itself rather than the outgoing
+  // cue at amount 0 (`Project::locate` keeps `outgoing` while `beat_in_cue < span`); for
+  // a cut cue it is the cue's start beat. Thumbnails are cached by a fingerprint of
+  // everything the frame depends on — raster, document tempo, sample budget and path,
+  // the project render profile (the first cue's oscillation), the cue, its oscillation
+  // and its scene — so an edited cue invalidates only its own thumbnail. Only the
+  // visible nine-cue page is rendered, one request at a time, and never while the
+  // preview plays or a cue edit is in flight.
+  const SEQ_THUMB_CACHE_MAX = 96;
+
+  function seqThumbRaster() {
+    return Math.max(1, Math.round(Number(state.preview.res) || 512));
+  }
+
+  function seqThumbKey(doc, cue, raster) {
+    if (!doc || !cue) return '';
+    const oscs = doc.oscillations || [];
+    const findOsc = (c) => (c ? oscs.find((o) => o.name === (c.resolvedOscillation || c.oscillation)) || null : null);
+    const osc = findOsc(cue);
+    const scene = cue.scene ? (doc.scenes || []).find((s) => s.name === cue.scene) || null : null;
+    const first = doc.cues && doc.cues[0];
+    const firstOsc = findOsc(first);
+    return JSON.stringify([
+      raster,
+      Number(doc.bpm) || 0,
+      Number(doc.samplesPerFrame) || 0,
+      firstOsc ? firstOsc.profile : '',
+      doc.path || '',
+      cue,
+      osc,
+      scene,
+    ]);
+  }
+
+  function seqThumbStore(key, reply) {
+    const thumbs = wbp().thumbs;
+    if (!thumbs) return;
+    const url = `data:image/png;base64,${reply.pngBase64}`;
+    thumbs.delete(key);
+    thumbs.set(key, {
+      url,
+      beat: Number(reply.beat) || 0,
+      width: Number(reply.width) || 0,
+    });
+    while (thumbs.size > SEQ_THUMB_CACHE_MAX) {
+      thumbs.delete(thumbs.keys().next().value);
+    }
+  }
+
+  function seqThumbTitle(entry) {
+    return `Rendered frame at beat ${entry.beat.toFixed(2)} — ${entry.width}² full render`;
+  }
+
+  function seqThumbApplyDom(cueIndex, key) {
+    const entry = wbp().thumbs ? wbp().thumbs.get(key) : null;
+    const mod = document.querySelector(`#seqRail .sd-mod[data-index="${Number(cueIndex)}"]`);
+    const glass = mod ? mod.querySelector('.sd-m-glass') : null;
+    if (!glass || glass.dataset.thumbKey !== key || !entry) return;
+    let img = glass.querySelector('img');
+    if (!img) {
+      img = document.createElement('img');
+      img.alt = '';
+      img.decoding = 'async';
+      img.draggable = false;
+      img.src = entry.url;
+      glass.appendChild(img);
+    }
+    img.dataset.thumbKey = key;
+    glass.classList.add('has-thumb');
+    glass.title = seqThumbTitle(entry);
+  }
+
+  function seqThumbMissing() {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues.length) return [];
+    const raster = seqThumbRaster();
+    const start = wbp().page * SEQ_CUE_PAGE;
+    const slice = doc.cues.slice(start, start + SEQ_CUE_PAGE);
+    const thumbs = wbp().thumbs || new Map();
+    const out = [];
+    for (const cue of slice) {
+      const key = seqThumbKey(doc, cue, raster);
+      if (!key || thumbs.has(key)) continue;
+      out.push({ cueIndex: Number(cue.index), key, raster });
+    }
+    return out;
+  }
+
+  function scheduleSeqThumbs(delay = 120) {
+    const p = wbp();
+    if (p.thumbTimer) clearTimeout(p.thumbTimer);
+    p.thumbTimer = setTimeout(() => {
+      p.thumbTimer = 0;
+      pumpSeqThumbs();
+    }, delay);
+  }
+
+  // One thumbnail request at a time, only while the SEQ deck is visible and nothing else
+  // owns the render worker: playback, a live run, an in-flight cue-edit batch or a dirty
+  // deck (an edit not yet written) all come first — the worker's document would be ahead
+  // of the one on screen, and a thumbnail between preview frames costs cadence.
+  async function pumpSeqThumbs() {
+    const p = wbp();
+    if (p.thumbBusy) return;
+    if (!state.workbench || p.playing || liveActive() || seqEdits.inflight || p.dirty) return;
+    p.thumbBusy = true;
+    try {
+      for (;;) {
+        if (!state.workbench || wbp().playing || liveActive() || seqEdits.inflight || wbp().dirty) return;
+        const next = seqThumbMissing()[0];
+        if (!next) return;
+        let reply;
+        try {
+          reply = await invoke('project_thumbnail', {
+            req: { cueIndex: next.cueIndex, resolution: next.raster },
+          });
+        } catch (err) {
+          logUi(`project_thumbnail: ${errText(err)}`);
+          const mod = document.querySelector(`#seqRail .sd-mod[data-index="${Number(next.cueIndex)}"]`);
+          const glass = mod ? mod.querySelector('.sd-m-glass') : null;
+          if (glass && glass.dataset.thumbKey === next.key) {
+            glass.title = `Thumbnail failed — ${errText(err)}`;
+          }
+          return;
+        }
+        if (!reply || !reply.pngBase64) return;
+        seqThumbStore(next.key, reply);
+        // The reply is filed under the fingerprint the request was built for; show it only
+        // when that state is still the one on screen (a save that landed meanwhile rebuilds
+        // the rail and asks for the new key).
+        const cur = wbp().doc;
+        const cue = cur && cur.cues[next.cueIndex];
+        if (!cur || !cue || seqThumbKey(cur, cue, next.raster) !== next.key) continue;
+        seqThumbApplyDom(next.cueIndex, next.key);
+      }
+    } finally {
+      p.thumbBusy = false;
+    }
+  }
+
   function updateSeqRail(doc) {
     const rail = $('#seqRail');
     if (!rail) return;
@@ -7958,7 +8154,22 @@
       svg.appendChild(use);
       ramp.appendChild(svg);
       const glass = seqEl('span', 'sd-m-glass');
-      glass.title = 'No frame thumbnail asset — dark glass tile';
+      const thumbKey = seqThumbKey(doc, cue, seqThumbRaster());
+      glass.dataset.thumbKey = thumbKey;
+      const thumb = thumbKey && wbp().thumbs ? wbp().thumbs.get(thumbKey) : null;
+      if (thumb) {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.decoding = 'async';
+        img.draggable = false;
+        img.dataset.thumbKey = thumbKey;
+        img.src = thumb.url;
+        glass.appendChild(img);
+        glass.classList.add('has-thumb');
+        glass.title = seqThumbTitle(thumb);
+      } else {
+        glass.title = 'Rendering cue thumbnail…';
+      }
       body.append(ramp, glass);
       const foot = seqEl('span', 'sd-m-foot');
       foot.append(
@@ -7968,6 +8179,7 @@
       mod.append(top, body, foot, seqEl('span', 'sd-m-name', cueLabel(cue)));
       rail.appendChild(mod);
     }
+    scheduleSeqThumbs();
     const ctl = $('#seqPageCtl');
     if (ctl) ctl.hidden = pages <= 1;
     setText('#seqPageLabel', `${seqPad2(start + 1)}–${seqPad2(Math.max(start + 1, Math.min(doc.cues.length, start + slice.length)))}`);

@@ -16,6 +16,16 @@ const MIN_PREVIEW_RES: u32 = 128;
 const MAX_PREVIEW_RES: u32 = 1024;
 /// Default raster edge in pixels.
 const DEFAULT_PREVIEW_RES: u32 = 512;
+/// Fast-seek replay window cap in frames (issue #22): `0` disables the fast-seek path
+/// entirely (every edit replays exactly from frame 0); `N` caps the tail window the
+/// look's time constants ask for at `N` frames. Upper bound = 10 s at 60 fps.
+const MAX_REPLAY_TAIL_FRAMES: u32 = 600;
+/// Default fast-seek replay window: the engine's own `DEFAULT_SEEK_TAIL` (96 frames).
+const DEFAULT_REPLAY_TAIL_FRAMES: u32 = 96;
+/// Idle delay before a moving signal edit settles on the exact replay, milliseconds.
+const MAX_REPLAY_SETTLE_MS: u32 = 5000;
+/// Default settle delay: the 300 ms the Rack has always used.
+const DEFAULT_REPLAY_SETTLE_MS: u32 = 300;
 /// Rack playback frames per second: lower / upper bound (`preview_fps`).
 const MIN_PREVIEW_FPS: f64 = 1.0;
 const MAX_PREVIEW_FPS: f64 = 60.0;
@@ -41,6 +51,13 @@ pub struct AppSettings {
     pub preview_res: u32,
     /// Rack playback frames per second, 1..=60.
     pub preview_fps: f64,
+    /// Fast-seek replay window cap in frames (0..=600, issue #22): `0` = exact replay
+    /// only (the fast-seek path is never sent); `N` = cap the tail window, computed from
+    /// the tube's time constants, at `N` frames. Default 96.
+    pub replay_tail_frames: u32,
+    /// Idle delay in milliseconds before a moving signal edit settles on the exact
+    /// replay (0..=5000). Default 300.
+    pub replay_settle_ms: u32,
 }
 
 impl Default for AppSettings {
@@ -51,6 +68,8 @@ impl Default for AppSettings {
             midi_in_port: None,
             preview_res: DEFAULT_PREVIEW_RES,
             preview_fps: DEFAULT_PREVIEW_FPS,
+            replay_tail_frames: DEFAULT_REPLAY_TAIL_FRAMES,
+            replay_settle_ms: DEFAULT_REPLAY_SETTLE_MS,
         }
     }
 }
@@ -64,6 +83,8 @@ pub fn normalize(settings: &mut AppSettings) {
     } else {
         DEFAULT_PREVIEW_FPS
     };
+    settings.replay_tail_frames = settings.replay_tail_frames.min(MAX_REPLAY_TAIL_FRAMES);
+    settings.replay_settle_ms = settings.replay_settle_ms.min(MAX_REPLAY_SETTLE_MS);
 }
 
 /// Load `settings.json` from `dir`; a missing, unreadable or malformed file (including an
@@ -132,6 +153,8 @@ mod tests {
         assert_eq!(settings.midi_in_port, None);
         assert_eq!(settings.preview_res, 512);
         assert_eq!(settings.preview_fps, 10.0);
+        assert_eq!(settings.replay_tail_frames, 96);
+        assert_eq!(settings.replay_settle_ms, 300);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -144,6 +167,8 @@ mod tests {
             midi_in_port: Some("Launchpad MIDI 1".into()),
             preview_res: 256,
             preview_fps: 24.0,
+            replay_tail_frames: 48,
+            replay_settle_ms: 0,
         };
         save(&dir, &settings).expect("save settings");
         assert_eq!(load(&dir), settings);
@@ -195,6 +220,8 @@ mod tests {
         assert_eq!(settings.midi_in_port, None);
         assert_eq!(settings.preview_res, 256);
         assert_eq!(settings.preview_fps, 10.0);
+        assert_eq!(settings.replay_tail_frames, 96);
+        assert_eq!(settings.replay_settle_ms, 300);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -207,6 +234,7 @@ mod tests {
             midi_in_port: Some("Arturia KeyStep".into()),
             preview_res: 512,
             preview_fps: 10.0,
+            ..AppSettings::default()
         };
         save(&dir, &settings).expect("save settings with MIDI input");
         let text = fs::read_to_string(dir.join("settings.json")).expect("read settings.json");
@@ -275,10 +303,14 @@ mod tests {
             midi_in_port: None,
             preview_res: 1,
             preview_fps: 0.0,
+            replay_tail_frames: 0,
+            replay_settle_ms: 0,
         };
         normalize(&mut low);
         assert_eq!(low.preview_res, 128);
         assert_eq!(low.preview_fps, 1.0);
+        assert_eq!(low.replay_tail_frames, 0, "0 is the exact-replay setting");
+        assert_eq!(low.replay_settle_ms, 0);
 
         let mut high = AppSettings {
             audio_output_device: None,
@@ -286,10 +318,14 @@ mod tests {
             midi_in_port: None,
             preview_res: 5000,
             preview_fps: 999.0,
+            replay_tail_frames: 99_999,
+            replay_settle_ms: 99_999,
         };
         normalize(&mut high);
         assert_eq!(high.preview_res, 1024);
         assert_eq!(high.preview_fps, 60.0);
+        assert_eq!(high.replay_tail_frames, 600);
+        assert_eq!(high.replay_settle_ms, 5000);
 
         let mut inside = AppSettings {
             audio_output_device: None,
@@ -297,6 +333,8 @@ mod tests {
             midi_in_port: None,
             preview_res: 256,
             preview_fps: 24.0,
+            replay_tail_frames: 48,
+            replay_settle_ms: 0,
         };
         normalize(&mut inside);
         assert_eq!(inside.preview_res, 256);
@@ -312,6 +350,7 @@ mod tests {
                 midi_in_port: None,
                 preview_res: 512,
                 preview_fps: value,
+                ..AppSettings::default()
             };
             normalize(&mut settings);
             assert_eq!(settings.preview_fps, 10.0, "fps {value} must map to 10.0");

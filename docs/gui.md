@@ -258,6 +258,12 @@ drops the binding (`state.rackOsc = null`).
 - **Exact replay gates**: `Export PNG`, the paused frame after playback, save and render never
   carry `fastSeek`; `exportPng()` first runs one `fastSeek: false` render when the last shown
   frame was a fast-seek frame.
+- **Replay policy** (issue #22): Settings → PLAYBACK → **Replay tail** caps the fast-seek window
+  in frames (`0` = never send `fastSeek`: every edit replays exactly from frame 0; default 96 =
+  the look's own `ceil(ln 48 · τ · fps)` window, unchanged); **Exact settle** is the idle delay
+  (default 300 ms) before the exact frame replaces the fast-seek frame — both persisted in
+  `settings.json` (`replayTailFrames`, `replaySettleMs`) and applied to the render worker at
+  boot and on Save. A cue's deck thumbnail is single-exposure, so it never replays at all.
 
 #### Audible play, MIDI CC learn, mixer, export
 
@@ -367,7 +373,16 @@ the same plate vocabulary.
   `#seqPageCtl` (`#seqPagePrev`/`#seqPageLabel`/`#seqPageNext`) when there are more than nine
   cues. The ruler `#seqRuler` (`#seqRulerNums`, `#seqRulerTicks`) doubles as the beat scrubber
   `#wbBeat`; `#seqRail` lays out the current nine `.sd-mod[data-index]` modules proportionally
-  to `lengthBeats` (click selects and seeks); `#seqCarriage`/`#seqCarTag` tracks the beat;
+  to `lengthBeats` (click selects and seeks); each module's glass tile `.sd-m-glass` carries a
+  **real rendered frame thumbnail** — the cue's first settled frame at the render raster, the
+  full single-exposure render (`project_thumbnail`), equal to `owb project render --out --beat
+  <startBeat + transitionBeats>`; a `cut` cue's settled beat is its start beat, a `blend` /
+  `morph` cue's is the first frame past its transition window (its literal first frame is the
+  outgoing cue at amount 0). Thumbnails are cached by a fingerprint of the frame's inputs (the
+  raster, tempo, sample budget and path, the first cue's profile, the cue, its oscillation and
+  its scene), so an edited cue invalidates only its own tile; only the visible nine-cue page is
+  rendered, one request at a time, never while the preview plays or a cue edit is in flight;
+  `#seqCarriage`/`#seqCarTag` tracks the beat;
   `#seqFootLeft`/`#seqFootRight` prints the rail range, span, tempo, meter, loop and selected
   cue transition. `Digit3`–`Digit9` jump to a cue.
 - **Save**: `SAVE` writes the `.owb` through `project_save` (bpm, loop, cue lengths/ops,
@@ -443,17 +458,21 @@ the same plate vocabulary.
   `live_devices`, first option `System default`, `#settingsAudioRefresh`, `#settingsAudioNote`);
   **MIDI IN** (`#settingsMidiEnable`, `#settingsMidiDevice`, `#settingsMidiRefresh`, note
   `#settingsMidiNote` from `midi_ports`, persisted as `midiInEnabled` / `midiInPort`); **PLAYBACK** (`#settingsPreviewRes`
-  256/384/448/512/640/768, `#settingsPreviewFps` 1–60, `#settingsPreviewFpsValue`);
+  256/384/448/512/640/768, `#settingsPreviewFps` 1–60, `#settingsPreviewFpsValue`,
+  `#settingsReplayTail` 0–600 frames — the fast-seek replay window cap, 0 = exact replay only —
+  and `#settingsReplaySettle` 0–2000 ms, `#settingsReplaySettleValue` — the idle delay before a
+  moving signal edit settles on the exact frame, issue #22);
   **SCREEN** (`#rackScreenGroups` over `look.exposure/bloom/halo/persistence`,
   `#rackAdvancedScreen` over `scan.blanking`, `#lookTabs` Scope/Oracle, `#selProfile`,
   `#btnTubeReset` Reset Look defaults — the same views as Rack panel E, kept in sync by
   `syncStaticControl()`); **VERSION** (`#settingsVersion`, filled from `boot()`). `#settingsSave`
   writes the raster/fps to the registry and posts `save_settings`
-  (`audioOutputDevice`, `midiInEnabled`, `midiInPort`, `previewRes`, `previewFps`), applies the
-  MIDI-IN open/close to the CC runtime, then shows `saved` in `#settingsStatus`;
+  (`audioOutputDevice`, `midiInEnabled`, `midiInPort`, `previewRes`, `previewFps`,
+  `replayTailFrames`, `replaySettleMs`), applies the MIDI-IN open/close to the CC runtime and
+  the replay tail to the render worker, then shows `saved` in `#settingsStatus`;
   `#settingsReset` sets `render.raster` 512, `render.preview_fps` 10 and writes
   `{audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512,
-  previewFps: 10}`. Settings persist in `<app config dir>/settings.json` and load at boot via
+  previewFps: 10, replayTailFrames: 96, replaySettleMs: 300}`. Settings persist in `<app config dir>/settings.json` and load at boot via
   `get_settings`; `get_settings` returns the stored value unchanged, while the UI applies the
   nearest allowed raster to an old `previewRes: 1024` (768, and logs why) and clamps fps to
   1–60.
@@ -566,8 +585,8 @@ edits at the field level.
 `app/src-tauri/src/lib.rs` exposes the engine over Tauri IPC. The webview bridge is
 `window.__TAURI__.core.invoke(command, args)`; the names below are the **wire names** (two
 commands are Rust functions renamed to `preview_start`/`preview_update` so the front end sees the
-same names as before the CC echo wrapper). 46 commands total; the original 29 names are
-unchanged, the other 17 are additive.
+same names as before the CC echo wrapper). 51 commands total; the original 29 names are
+unchanged, the other 22 are additive.
 
 | Command | Request → response |
 |---|---|
@@ -577,8 +596,8 @@ unchanged, the other 17 are additive.
 | `set_param` | `{ id, value }` → clamped value. Unknown id is an error and changes nothing; a non-finite value resolves to the spec default; `xform.*` writes go through to the live transform/document; a screen-class id never reaches the audio. |
 | `reset_params` | no args → the fresh `get_params` map after every id is back at its spec default, the transform at identity and the cached plan dropped. The Rack `RESET` key. |
 | `rack_graph` | `{ req: RackRequest { source, values, frame, samples?, fs?, bpm?, mix? } }` → graph JSON (`owb_project::rack::rack_graph`, pure — no worker round-trip). Chain: `source → reflect → fit → xform → warp → project → scan`, every registry value written by id, `motion.*` preset tracks evaluated at the frame's beat. `source` is `{kind:'text', text, height?}` or `{kind:'import', nodeKind, path}`; `samples`/`fs`/`bpm` default 1600/96000/120. Only malformed requests error (empty text/path, non-finite `height`/`fs`/`bpm`, non-positive rates). |
-| `get_settings` | no args → `AppSettings { audioOutputDevice: string \| null, midiInEnabled, midiInPort: string \| null, previewRes, previewFps }` from `<app config dir>/settings.json`; missing/malformed file → defaults (`audioOutputDevice:null`, MIDI off, `previewRes:512`, `previewFps:10`; a malformed file is kept as `settings.json.bak`). |
-| `save_settings` | `{ settings }` → `()`; normalizes (`previewRes` 128–1024, `previewFps` 1–60, non-finite fps → 10), writes atomically (temp sibling + rename), and applies the MIDI-IN enable/port to the CC runtime. |
+| `get_settings` | no args → `AppSettings { audioOutputDevice: string \\| null, midiInEnabled, midiInPort: string \\| null, previewRes, previewFps, replayTailFrames, replaySettleMs }` from `<app config dir>/settings.json`; missing/malformed file → defaults (`audioOutputDevice:null`, MIDI off, `previewRes:512`, `previewFps:10`, `replayTailFrames:96`, `replaySettleMs:300`; a malformed file is kept as `settings.json.bak`). |
+| `save_settings` | `{ settings }` → `()`; normalizes (`previewRes` 128–1024, `previewFps` 1–60, non-finite fps → 10, `replayTailFrames` 0–600, `replaySettleMs` 0–5000), writes atomically (temp sibling + rename), and applies the MIDI-IN enable/port to the CC runtime and the **Replay tail** cap to the render worker. |
 | `render` | `{ req: RenderRequest { graph, frame, profile, resolution, look, streamFs, samples, exposure?, bloom?, halo?, persistence?, animate?, loopFrames?, reset?, debug?, preview?, previewResolution?, fastSeek?, seedParams?, motion*?, bpm?, music?, mixShape?, mixMusic?, mixFrame? } }` → JSON `RenderResponse` (PNG base64 data URL + `mime`, width/height/RGB flag, `resolution` composite raster, `simResolution`, frame info, timings `totalMs`/`renderMs`/`evalMs`/`crtMs`/`encodeMs`/`advanceMs`, `imageBytes`, pipeline order, energy stats, optional `DebugData { n, xy, z, seamJump }`). Used for the paused debug trace (`debug:true`) and any PNG-path preview; `seedParams:true` only for custom/loaded graphs. |
 | `render_raw` | `{ req: RenderRequest }` → binary `tauri::ipc::Response`: `[u32 LE meta_len][meta JSON][RGB8]`; the raw preview payload (`preview` RGB8 only; oracle rejects preview). |
 | `save_rendered_png` | `{ path, frame? }` → `()`. Writes the last rendered frame as PNG; refuses a stale `frame` naming both frames; the job runs at the head of the worker queue. The app passes the shown project frame index on SEQ/Stage and the Rack frame on Rack; `project_frame_raw` records project frames in the same export slots. |
@@ -597,6 +616,7 @@ unchanged, the other 17 are additive.
 | `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `oscSet` (replace an existing oscillation in place by name), `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
 | `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |
 | `project_render` | `{ req: ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset?, exposure?, bloom?, halo?, persistence?, music?, mixShape?, mixMusic?, mixFrame?, cc? } }` → the `render_raw` layout (`[u32 meta][RGB8]`) whose meta adds `beat`, `totalBeats`, `bpm`, `cueIndex`, `cueOscillation`, `beatInCue`, `transitionKind`, `transitionProgress`, `transitionAmount`, `outgoingCue`. The preserved raw single-frame project path (the live SEQ preview uses `preview_start`/`preview_update` with a project surface request). |
+| `project_thumbnail` | `{ req: ProjectThumbnailRequest { cueIndex, resolution? } }` → `ProjectThumbnail { cueIndex, beat, frameIndex, width, height, profile, totalMs, pngBase64 }` (issue #22): the cue's first settled frame rendered single-exposure at the full raster — equal to `owb project render --out --beat <startBeat + transitionBeats>` at the same `--res` — as a base64 PNG for the deck tile. Runs on the render worker on a throwaway tube: the preview tube and the export slots are restored, and the engine transport is pinned to the document's bpm/looping for the render. |
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
 | `live_stop` | no args → the last `LiveStatus` after stopping/joining the run. |
@@ -719,7 +739,8 @@ saved `audioOutputDevice` setting when left on `default output`.
   sequential frames keep state; seeking advances skipped frames through `chain.process`/
   `beam.process_gated` byte-identically; a rebuild resets the tube in place (`ScopeSim::reset_for`,
   not a 9 MB re-allocation); every composite writes into one `Engine`-held `Vec`. `fastSeek`
-  shortens replay to `ceil(ln 48 · τ · fps)` frames (12 at 60 fps), used only for live edits.
+  shortens replay to `ceil(ln 48 · τ · fps)` frames (12 at 60 fps), capped by the Settings
+  **Replay tail** value (default 96, 0 = exact only), used only for live edits.
   The dual-resolution preview keeps the beam at the chosen full raster while compositing at
   `previewResolution` (≤ 256² on Rack; the Settings list allows up to 768² for the SEQ/plate
   preview); pausing re-composites the current full-res energy with `advance_ms ≈ 0`; raw RGB8
@@ -929,6 +950,14 @@ deleted only after every row had a new anchor.
   read-only in the drawer.
 - **SEQ/Stage preview look** is the photoreal CRT composite; the grayscale oracle raster stays
   an editor-only look (no `look` switch on the project preview).
+- **SEQ deck thumbnails** (issue #22) are rendered on demand for the visible nine-cue page at the
+  Settings preview raster, one request at a time on the render worker, and deferred while the SEQ
+  transport plays, a live run owns the transport or a cue edit is in flight — a freshly edited
+  page shows the dark glass tile until the worker is free. Each thumbnail is the cue's first
+  settled frame (`startBeat + transitionBeats`, single exposure), so a `blend` / `morph` tile
+  shows the cue itself, not its literal first frame (the outgoing cue at amount 0). A cue whose
+  transition spans its whole length has no settled beat and shows its last frame. The cache is
+  in-memory, keyed on a fingerprint of the frame's inputs, and does not survive an app restart.
 - **Stage** is the window surface only: NDI/Spout and recording are later work. There is no
   plugin (the CLAP crates are retired, #18); `owb scope` is the standalone preview.
 - **Unsigned binaries.** Installers are published since v0.3.0-beta.1 (NSIS setup `.exe`, `.deb`,
