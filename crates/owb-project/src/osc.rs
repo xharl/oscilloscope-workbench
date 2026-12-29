@@ -1403,11 +1403,11 @@ mod tests {
             assert!(!err.is_empty());
         }
 
-        // An unknown motion mode is a clean serde error naming the variant.
+        // An unknown motion preset is a clean serde error naming the variant.
         let good = to_osc_json(&Oscillation::new("x", graph())).unwrap();
-        let bad_mode = good.replace("\"preset\": \"off\"", "\"preset\": \"wobble\"");
-        let err = parse_osc(&bad_mode).expect_err("an unknown motion mode must fail");
-        assert!(err.contains("wobble"), "{err}");
+        let bad_preset = good.replace("\"preset\": \"off\"", "\"preset\": \"sideways\"");
+        let err = parse_osc(&bad_preset).expect_err("an unknown motion preset must fail");
+        assert!(err.contains("sideways"), "{err}");
     }
 
     #[test]

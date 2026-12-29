@@ -1716,6 +1716,7 @@ mod tests {
             bpm: 120.0,
             mix,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         }
     }
 

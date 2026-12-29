@@ -47,9 +47,9 @@ use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, automation_sample, check_imports, parse_project, prepare_project,
     resolve_import_paths, resolve_mix_paths, to_project_json, validate_cc_bindings, AutoMove,
-    CcBinding, Cue, Ease, MixLaw, MixSource, MotionMode, MotionPreset, MotionSpec, MotionTrack,
-    OscLook, OscMix, OscMotion, Project, ProjectEngine, Quantise, ShowClock, ShowRuntime,
-    Transition, TransitionKind, Trigger, TriggerAction,
+    CcBinding, Cue, Ease, MixLaw, MixSource, MotionPreset, MotionSpec, OscLook, OscMix, Project,
+    ProjectEngine, Quantise, ShowClock, ShowRuntime, Transition, TransitionKind, Trigger,
+    TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -6740,6 +6740,7 @@ mod tests {
             motion_amp: None,
             motion_period_beats: None,
             motion_phase: None,
+            motion_tracks: None,
             bpm: None,
             reset: false,
             debug: true,
@@ -8526,7 +8527,8 @@ mod tests {
         assert_eq!(look.slow_frac, crystal.slow_frac);
         assert_eq!(look.slow_tau_ms, crystal.slow_tau_ms);
         let motion = scene.motion.clone().expect("scene motion is carried");
-        assert_eq!(motion.mode, "spin");
+        assert_eq!(motion.preset, "spin_z", "legacy `spin` maps to the spin_z bundle");
+        assert_eq!(motion.mode, "spin", "the legacy four-mode spelling is kept");
         assert_eq!(motion.period_beats, 6.0);
         assert_eq!(motion.amp, crystal.motion_amp, "unpatched field seeded from the oscillation");
         assert_eq!(motion.phase, crystal.motion_phase);
@@ -8568,6 +8570,7 @@ mod tests {
         assert_eq!(look.bloom, 0.4);
         assert_eq!(look.halo, 0.12);
         let motion = saved.scenes[0].motion.clone().expect("motion");
+        assert_eq!(motion.preset, "spin_z", "unpatched preset kept");
         assert_eq!(motion.mode, "spin", "unpatched mode kept");
         assert_eq!(motion.period_beats, 6.0);
         assert_eq!(motion.amp, 0.25);
@@ -8860,6 +8863,7 @@ mod tests {
         assert_eq!(look.slow_tau_ms, doc.oscillations[0].slow_tau_ms);
         assert_eq!(look.bloom, doc.oscillations[0].bloom);
         let motion = scene.motion.clone().expect("motion");
+        assert_eq!(motion.preset, "sway");
         assert_eq!(motion.mode, "sway");
         assert_eq!(motion.period_beats, 3.0);
         assert_eq!(motion.amp, 0.3);
@@ -9184,6 +9188,7 @@ mod tests {
             bpm: 120.0,
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         };
         let graph = owb_project::rack::rack_graph(&req).expect("the Rack graph builds");
         let json = graph.to_json_pretty().expect("the graph prints");
@@ -10942,6 +10947,7 @@ mod tests {
     #[test]
     fn osc_save_open_round_trips_the_mixer_and_graph() {
         use owb_project::osc::{MixLaw, MixSource, OscMix, Oscillation, OscMotion};
+        use owb_project::{MotionMode, MotionSpec};
 
         let dir = std::env::temp_dir().join(format!("owb-gui-osc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -10951,12 +10957,12 @@ mod tests {
         let graph = Graph::from_json(&test_graph("text", "HI")).expect("the graph parses");
         let mut osc = Oscillation::new("intro", graph.clone());
         osc.profile = "ideal-dc".into();
-        osc.motion = OscMotion {
+        osc.motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.2,
             phase: 0.25,
-        };
+        });
         osc.look = OscLook {
             exposure: 3.2,
             bloom: 0.3,
@@ -11266,6 +11272,7 @@ mod tests {
             bpm: req.bpm.unwrap_or(120.0),
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         })
         .expect("the rack graph builds")
         .to_json()
@@ -11981,6 +11988,7 @@ mod tests {
             bpm: 120.0,
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         }
     }
 

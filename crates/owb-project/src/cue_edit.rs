@@ -761,7 +761,7 @@ mod tests {
             phase: 0.0,
         });
         p.set_scene_motion("warm", Some(sway.clone())).unwrap();
-        assert_eq!(p.scenes[1].motion, Some(sway));
+        assert_eq!(p.scenes[1].motion, Some(sway.clone()));
         let mut bad = sway.clone();
         bad.period_beats = 0.0;
         let err = p.set_scene_motion("warm", Some(bad)).unwrap_err();
@@ -769,7 +769,7 @@ mod tests {
             err.contains("warm") && err.contains("period_beats"),
             "{err}"
         );
-        assert_eq!(p.scenes[1].motion, Some(sway));
+        assert_eq!(p.scenes[1].motion, Some(sway.clone()));
         p.set_scene_motion("warm", None).unwrap();
         assert_eq!(p.scenes[1].motion, None);
 
