@@ -43,6 +43,18 @@
 //! `morph.*` ids are ignored here (`morph.t` / `morph.mode` would need a `morph` node
 //! this graph does not carry).
 //!
+//! # Patching a bound graph
+//!
+//! [`patch_rack_graph`] is the write-back of the SEQ ↔ Rack binding: the Rack edits an
+//! oscillation whose graph may hold nodes its chain never builds (`hatch`, `resample`,
+//! `select-group`, `morph`), and a full rebuild would drop them. It rewrites what the Rack
+//! controls and leaves everything else alone — the source node ([`source_node_index`])
+//! takes the request's source kind and text, the first warp node's kind follows
+//! `warp.kind`, and every registry id with a target in the graph is written through
+//! [`crate::targets::write`] (a slot that already reads back the value is not touched).
+//! [`graph_values`] is the read direction: the registry values a graph carries, the
+//! inverse of the registry pass of [`rack_graph`].
+//!
 //! # Motion and the beat
 //!
 //! Motion (`docs/live-design.md` §4.2.1) is the preset bundle (`motion.preset`, one of
@@ -73,7 +85,7 @@
 use std::collections::BTreeMap;
 
 use owb_dsp::mix::{FaderLaw, MixGains};
-use owb_graph::{Graph, Node};
+use owb_graph::{Graph, Node, Registry};
 use owb_params::table::{registry, MIX_LAWS, MOTION_PRESETS, WARP_KINDS};
 use serde::{Deserialize, Serialize};
 
@@ -154,26 +166,7 @@ fn default_bpm() -> f64 {
 /// animation looks it up by id).
 pub fn rack_graph(req: &RackRequest) -> Result<Graph, String> {
     // Rule 4: only the request's own shape is an error.
-    match &req.source {
-        RackSource::Text { text, height } => {
-            if text.trim().is_empty() {
-                return Err("rack: text source is empty".to_string());
-            }
-            if !height.is_finite() {
-                return Err(format!(
-                    "rack: text source height must be finite, got {height}"
-                ));
-            }
-        }
-        RackSource::File { node_kind, path } => {
-            if path.trim().is_empty() {
-                return Err("rack: file source path is empty".to_string());
-            }
-            if node_kind.trim().is_empty() {
-                return Err("rack: file source node kind is empty".to_string());
-            }
-        }
-    }
+    check_source(&req.source)?;
     if !req.fs.is_finite() || req.fs <= 0.0 {
         return Err(format!(
             "rack: sample rate fs must be finite and > 0, got {}",
@@ -246,6 +239,147 @@ pub fn rack_graph(req: &RackRequest) -> Result<Graph, String> {
     }
 
     Ok(graph)
+}
+
+/// The request's source must name something to draw: a non-empty glyph string with a
+/// finite height, or a non-empty file path and import kind. Shared by [`rack_graph`] and
+/// [`patch_rack_graph`].
+fn check_source(source: &RackSource) -> Result<(), String> {
+    match source {
+        RackSource::Text { text, height } => {
+            if text.trim().is_empty() {
+                return Err("rack: text source is empty".to_string());
+            }
+            if !height.is_finite() {
+                return Err(format!(
+                    "rack: text source height must be finite, got {height}"
+                ));
+            }
+        }
+        RackSource::File { node_kind, path } => {
+            if path.trim().is_empty() {
+                return Err("rack: file source path is empty".to_string());
+            }
+            if node_kind.trim().is_empty() {
+                return Err("rack: file source node kind is empty".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The graph's source node: the node with id `source` when its kind is a source kind
+/// (`text` or `import-…`), otherwise the first `text` / `import-…` node in graph order.
+/// `None` when the graph carries no source node.
+pub fn source_node_index(graph: &Graph) -> Option<usize> {
+    let is_source = |kind: &str| kind == "text" || kind.starts_with("import-");
+    graph
+        .nodes
+        .iter()
+        .position(|node| node.id == "source" && is_source(&node.kind))
+        .or_else(|| graph.nodes.iter().position(|node| is_source(&node.kind)))
+}
+
+/// First node in graph order whose kind is a `warp-*` module — the node the `warp.*`
+/// registry ids resolve to (the same pick as `crate::targets`).
+fn first_warp_node(graph: &Graph) -> Option<usize> {
+    graph.nodes.iter().position(|node| {
+        node.kind
+            .strip_prefix("warp-")
+            .is_some_and(|kind| WARP_KINDS.contains(&kind))
+    })
+}
+
+/// The index of the graph's first warp node in [`WARP_KINDS`] (`warp-bend` → 0,
+/// `warp-spherize` → 3) — the value the registry's `warp.kind` selector carries. `None`
+/// when the graph has no warp node.
+pub fn warp_kind_index(graph: &Graph) -> Option<usize> {
+    first_warp_node(graph).and_then(|index| {
+        let kind = graph.nodes[index].kind.strip_prefix("warp-")?;
+        WARP_KINDS.iter().position(|want| *want == kind)
+    })
+}
+
+/// Read a graph document back into registry values: every registry id with a graph slot
+/// (through [`crate::targets::read`]) plus `warp.kind` from the first warp node's kind —
+/// the inverse of the registry pass of [`rack_graph`]. Ids the graph has no node for are
+/// left out, so a caller applies only the values the graph actually carries.
+pub fn graph_values(graph: &Graph) -> BTreeMap<String, f64> {
+    let mut values = BTreeMap::new();
+    for spec in registry().iter() {
+        if let Ok(value) = targets::read(graph, spec.id) {
+            values.insert(spec.id.to_string(), value);
+        }
+    }
+    if let Some(index) = warp_kind_index(graph) {
+        values.insert("warp.kind".to_string(), index as f64);
+    }
+    values
+}
+
+/// Rewrite one node's kind in place: the node id and every edge stay; the parameter vector
+/// becomes the new module's defaults (a longer vector than the module accepts is a
+/// compile error, so the old one is never carried over).
+fn set_node_kind(graph: &mut Graph, index: usize, kind: &str) {
+    let defaults: Vec<f64> = Registry::builtin()
+        .describe(kind)
+        .map(|desc| desc.params.iter().map(|spec| spec.default).collect())
+        .unwrap_or_default();
+    let node = &mut graph.nodes[index];
+    node.kind = kind.to_string();
+    node.params = defaults;
+}
+
+/// Patch a graph in place with the Rack's state — the write-back of the SEQ ↔ Rack
+/// binding, where [`rack_graph`] would rebuild the chain and drop every node it does not
+/// build.
+///
+/// What the Rack controls is rewritten; everything else survives:
+///
+/// - the source node ([`source_node_index`]) takes `source`'s kind and text;
+/// - the first warp node's kind follows `warp.kind` when `values` carries it;
+/// - every registry id in `values` with a target in the graph is written through
+///   [`crate::targets::write`], unless the slot already reads back that value (so the
+///   document keeps its own encoding: a short parameter vector stays short, a stored
+///   out-of-range value is not clamped). Ids with no target are ignored.
+///
+/// A node whose kind changes is rewritten in place, so its id and edges stay. The kinds
+/// written are the registry's own: `text` / `import-…` for the source, `warp-…` for the
+/// warp node. Only the source's own shape is an error (same rules as [`rack_graph`]).
+pub fn patch_rack_graph(
+    graph: &mut Graph,
+    source: &RackSource,
+    values: &BTreeMap<String, f64>,
+) -> Result<(), String> {
+    check_source(source)?;
+    if let Some(index) = source_node_index(graph) {
+        let (kind, text) = match source {
+            RackSource::Text { text, .. } => ("text", text.as_str()),
+            RackSource::File { node_kind, path } => (node_kind.as_str(), path.as_str()),
+        };
+        if graph.nodes[index].kind != kind {
+            set_node_kind(graph, index, kind);
+        }
+        graph.nodes[index].text = text.to_string();
+    }
+    if values.contains_key("warp.kind") {
+        let want = format!(
+            "warp-{}",
+            WARP_KINDS[discrete_index(values, "warp.kind", WARP_KINDS.len() - 1)]
+        );
+        if let Some(index) = first_warp_node(graph) {
+            if graph.nodes[index].kind != want {
+                set_node_kind(graph, index, &want);
+            }
+        }
+    }
+    for (id, value) in values {
+        if matches!(targets::read(graph, id), Ok(current) if current == *value) {
+            continue;
+        }
+        let _ = targets::write(graph, id, *value);
+    }
+    Ok(())
 }
 
 /// Samples per frame for `req`: `scan.samples` (resolved through its registry spec)
@@ -991,5 +1125,240 @@ mod tests {
             (gains.shape[0] - 0.501_187_2).abs() < 1e-4,
             "0 dB default fader keeps -6 dB on A: {gains:?}"
         );
+    }
+
+    /// A hand-authored graph the Rack did not build: the Rack chain plus a `hatch` node
+    /// (`source → reflect → fit → xform → warp → hatch → project → scan`), every slot at a
+    /// value that differs from the registry default so a rewritten slot shows. `scan` keeps
+    /// a one-parameter vector (a short vector is legal: the rest take the module defaults).
+    fn hatch_stack() -> Graph {
+        let mut g = Graph::new();
+        let source = g.add_node(
+            Node::new("source", "text")
+                .with_text("OWB")
+                .with_params(vec![2.5]),
+        );
+        let reflect = g.add_node(Node::new("reflect", "reflect"));
+        let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.12]));
+        let xform = g.add_node(Node::new("xform", "transform").with_params(vec![
+            0.1, -0.2, 15.0, 1.2, 0.8, 0.0, 0.0, 0.0, 1.0, 0.05, 0.0, 0.0,
+        ]));
+        let warp = g.add_node(Node::new("warp", "warp-bend").with_params(vec![0.3, 1.0]));
+        let hatch = g.add_node(Node::new("hatch", "hatch").with_params(vec![0.04, 30.0]));
+        let project = g.add_node(
+            Node::new("project", "project").with_params(vec![0.0, 1.5, 0.0, 0.0, 0.0, 5.0]),
+        );
+        let scan = g.add_node(Node::new("scan", "scan").with_params(vec![2048.0]));
+        for (from, to) in [
+            (source, reflect),
+            (reflect, fit),
+            (fit, xform),
+            (xform, warp),
+            (warp, hatch),
+            (hatch, project),
+            (project, scan),
+        ] {
+            g.connect((from, 0), (to, 0));
+        }
+        g
+    }
+
+    /// Issue #9: the Rack writes back into the bound graph in place. A hand-authored graph
+    /// with a `hatch` node round-trips the `graph_read_params` pass (`graph_values`), one
+    /// Rack edit, and the patch (`patch_rack_graph`) — and only the edited slot differs.
+    #[test]
+    fn patch_rack_graph_round_trips_a_hatch_graph_through_one_rack_edit() {
+        let mut graph = hatch_stack();
+        let before = graph.clone();
+
+        // The Rack's registry while bound: the app's whole store (defaults here) with the
+        // graph's own values read over it.
+        let mut values = default_values();
+        for (id, value) in graph_values(&graph) {
+            values.insert(id, value);
+        }
+        // The graph's values came back, not the registry defaults.
+        assert_eq!(values["hatch.spacing"], 0.04);
+        assert_eq!(values["hatch.angle_deg"], 30.0);
+        assert_eq!(values["xform.ty"], -0.2);
+        assert_eq!(values["warp.amount"], 0.3);
+        assert_eq!(values["warp.axis"], 1.0);
+        assert_eq!(values["warp.kind"], 0.0, "warp-bend");
+        assert_eq!(values["source.height"], 2.5);
+        assert_eq!(values["scan.samples"], 2048.0);
+        // Ids with no node in the graph stay out of the read.
+        let read = graph_values(&graph);
+        assert!(!read.contains_key("morph.t"));
+        assert!(!read.contains_key("select.group"));
+        assert!(!read.contains_key("resample.max_step"));
+
+        // One Rack edit: Translate Y to 0.4. (The store also carries every non-graph id —
+        // look.*, motion.*, mix.*, inst.*, render.* — which the patch must ignore.)
+        values.insert("xform.ty".to_string(), 0.4);
+        let source = RackSource::Text {
+            text: "OWB".to_string(),
+            height: 2.5,
+        };
+        patch_rack_graph(&mut graph, &source, &values).expect("the bound graph patches");
+
+        // Only the edited slot changed: every node, kind, text, parameter vector and edge
+        // is as authored (the short scan vector stays short, the hatch node untouched).
+        let mut want = before.clone();
+        targets::write(&mut want, "xform.ty", 0.4).expect("xform.ty writes");
+        assert_eq!(graph, want, "one Rack edit changes exactly one slot");
+        assert_eq!(graph.edges, before.edges, "every edge survives");
+
+        // The hatch node still sits between warp and project.
+        let hatch = graph.node_index("hatch").expect("the hatch node survives");
+        assert_eq!(graph.nodes[hatch].kind, "hatch");
+        assert_eq!(graph.nodes[hatch].params, vec![0.04, 30.0]);
+        let warp = graph.node_index("warp").expect("warp node");
+        let project = graph.node_index("project").expect("project node");
+        assert!(graph
+            .edges
+            .contains(&owb_graph::Edge::new((warp, 0), (hatch, 0))));
+        assert!(graph
+            .edges
+            .contains(&owb_graph::Edge::new((hatch, 0), (project, 0))));
+
+        // The patched graph compiles and renders at the scan's sample count.
+        let mut plan = graph
+            .compile(&Registry::builtin())
+            .expect("the patched graph compiles");
+        let frame = plan
+            .eval_frame(&FrameCtx::new(0, 2048, 96_000.0))
+            .expect("the patched graph renders");
+        assert_eq!(frame.n, 2048, "the hatch node still feeds the scan");
+    }
+
+    /// `warp.kind` names a node kind, not a slot: the patch swaps the first warp node's
+    /// kind in place (id and edges kept, parameters reset to the new module's defaults), and
+    /// the read direction reports the node's kind back as `warp.kind`, so a graph whose
+    /// selector was never touched round-trips as it was.
+    #[test]
+    fn patch_rack_graph_swaps_the_warp_kind_in_place() {
+        let source = RackSource::Text {
+            text: "OWB".to_string(),
+            height: 2.5,
+        };
+        let mut graph = hatch_stack();
+        let before = graph.clone();
+        let mut values = graph_values(&graph);
+        assert_eq!(values["warp.kind"], 0.0, "warp-bend reads back as 0");
+
+        // Untouched: the selector matches the node and nothing moves.
+        patch_rack_graph(&mut graph, &source, &values).expect("no-op patch");
+        assert_eq!(graph, before, "an untouched warp kind round-trips");
+
+        // The Rack edit: warp.kind -> spherize (index 3) and amount 0.6.
+        values.insert("warp.kind".to_string(), 3.0);
+        values.insert("warp.amount".to_string(), 0.6);
+        patch_rack_graph(&mut graph, &source, &values).expect("warp.kind patches");
+
+        let warp = graph
+            .node_index("warp")
+            .expect("the warp node keeps its id");
+        assert_eq!(graph.nodes[warp].kind, "warp-spherize");
+        assert_eq!(
+            graph.nodes[warp].params,
+            vec![0.6],
+            "spherize carries `amount` only, at the Rack's value"
+        );
+        assert_eq!(graph.edges, before.edges, "the edges are untouched");
+        let after = graph_values(&graph);
+        assert_eq!(after["warp.kind"], 3.0);
+        assert!(
+            !after.contains_key("warp.axis"),
+            "spherize has no axis slot"
+        );
+        assert_eq!(
+            graph.nodes[graph.node_index("hatch").expect("hatch node")].params,
+            vec![0.04, 30.0],
+            "the hatch node is untouched"
+        );
+        graph
+            .compile(&Registry::builtin())
+            .expect("the swapped graph compiles");
+
+        // And back: twist (index 1) reads `warp.axis` again.
+        values.insert("warp.kind".to_string(), 1.0);
+        values.insert("warp.axis".to_string(), 2.0);
+        patch_rack_graph(&mut graph, &source, &values).expect("warp.kind patches back");
+        assert_eq!(graph.nodes[warp].kind, "warp-twist");
+        assert_eq!(graph.nodes[warp].params, vec![0.6, 2.0]);
+        graph
+            .compile(&Registry::builtin())
+            .expect("the twist graph compiles");
+    }
+
+    /// The Rack's source (text ↔ file) is the graph's source node, not a registry slot: the
+    /// patch rewrites the node in place — same id, same edges — and an import kind carries no
+    /// parameters while `text` carries its `height` slot.
+    #[test]
+    fn patch_rack_graph_rewrites_the_source_node_in_place() {
+        let mut graph = hatch_stack();
+        let before = graph.clone();
+        let src = source_node_index(&graph).expect("the text source");
+        assert_eq!(graph.nodes[src].id, "source");
+        let mut values = default_values();
+        for (id, value) in graph_values(&graph) {
+            values.insert(id, value);
+        }
+
+        // Text -> file: the path goes to the node's text channel, the kind becomes the
+        // import module, the height slot is gone.
+        let file = RackSource::File {
+            node_kind: "import-svg".to_string(),
+            path: "assets/logo.svg".to_string(),
+        };
+        patch_rack_graph(&mut graph, &file, &values).expect("the file source patches");
+        assert_eq!(graph.node_index("source"), Some(src), "the id stays");
+        assert_eq!(graph.nodes[src].kind, "import-svg");
+        assert_eq!(graph.nodes[src].text, "assets/logo.svg");
+        assert!(
+            graph.nodes[src].params.is_empty(),
+            "an import kind has no parameters"
+        );
+        assert_eq!(graph.edges, before.edges, "the edges stay");
+        assert_eq!(graph_values(&graph).get("source.height"), None);
+        assert_eq!(source_node_index(&graph), Some(src));
+
+        // File -> text: kind `text`, the glyph string, and the height slot from the registry.
+        values.insert("source.height".to_string(), 3.0);
+        let text = RackSource::Text {
+            text: "HI".to_string(),
+            height: 3.0,
+        };
+        patch_rack_graph(&mut graph, &text, &values).expect("the text source patches");
+        assert_eq!(graph.nodes[src].kind, "text");
+        assert_eq!(graph.nodes[src].text, "HI");
+        assert_eq!(graph.nodes[src].params, vec![3.0]);
+        assert_eq!(graph_values(&graph)["source.height"], 3.0);
+        assert_eq!(graph.edges, before.edges, "the edges stay");
+        graph
+            .compile(&Registry::builtin())
+            .expect("the rewritten source compiles");
+
+        // A graph with no source node and no warp node patches what it has and never panics.
+        let mut bare = Graph::new();
+        let scan = bare.add_node(Node::new("scan", "scan"));
+        let _ = scan;
+        let mut bare_values = default_values();
+        bare_values.insert("xform.tx".to_string(), 1.0);
+        patch_rack_graph(&mut bare, &text, &bare_values)
+            .expect("no source to patch is not an error");
+        assert_eq!(bare.nodes.len(), 1, "no node is invented");
+
+        // The source's own shape is still checked (same rules as `rack_graph`).
+        let empty = RackSource::Text {
+            text: "   ".to_string(),
+            height: 1.0,
+        };
+        assert!(patch_rack_graph(&mut graph, &empty, &values).is_err());
+        let empty_path = RackSource::File {
+            node_kind: "import-svg".to_string(),
+            path: String::new(),
+        };
+        assert!(patch_rack_graph(&mut graph, &empty_path, &values).is_err());
     }
 }
