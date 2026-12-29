@@ -926,9 +926,27 @@ impl ProjectEngine {
         Self::with_registry(project, &Registry::builtin())
     }
 
+    /// [`ProjectEngine::new`] for an in-memory draft: the one rule relaxed is "a project
+    /// has at least one cue" ([`Project::validate_draft`]), so the workbench's empty
+    /// untitled SEQ document has an engine. It renders nothing until a cue exists —
+    /// [`ProjectEngine::frame_at`] refuses such a project with a message.
+    pub fn new_draft(project: &Project) -> Result<Self, String> {
+        Self::compile(project, &Registry::builtin(), false)
+    }
+
     /// [`ProjectEngine::new`] with a host-supplied module catalogue.
     pub fn with_registry(project: &Project, registry: &Registry) -> Result<Self, String> {
-        project.validate()?;
+        Self::compile(project, registry, true)
+    }
+
+    /// The shared constructor: `require_cues` picks [`Project::validate`] (a document)
+    /// or [`Project::validate_draft`] (the untitled draft).
+    fn compile(project: &Project, registry: &Registry, require_cues: bool) -> Result<Self, String> {
+        if require_cues {
+            project.validate()?;
+        } else {
+            project.validate_draft()?;
+        }
         let n = project.samples_per_frame(registry)?;
         let mut oscs = Vec::with_capacity(project.oscillations.len());
         for (i, osc) in project.oscillations.iter().enumerate() {
@@ -1048,6 +1066,11 @@ impl ProjectEngine {
     pub fn frame_at(&mut self, beat: f64) -> Result<Frame, String> {
         if !beat.is_finite() {
             return Err(format!("frame_at: beat must be finite, got {beat}"));
+        }
+        // A draft engine (built by `with_registry` only when the project validated) is
+        // never cue-less; `new_draft` is, so refuse instead of indexing `cues[0]`.
+        if self.project.cues.is_empty() {
+            return Err(format!("project {:?} has no cues", self.project.name));
         }
         let pos = self.project.locate(beat);
         let transition = self.project.cues[pos.cue_index].transition;

@@ -4,6 +4,23 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ## [Unreleased]
 
+### Added
+
+- **SEQ opens on an untitled empty `.owb` document** (`project_new`) — the deck no longer
+  greys the cue field out when no file is open: SEQ calls `project_new`, which installs an
+  in-memory draft (`path` empty, `name: "untitled"`, bpm 120, no cues, no oscillations), so
+  `+ OSC` / `IMPORT .osc` add the first oscillation and its cue, `+ CUE` appends another, the
+  edits land in memory (`project_save { path: "" }` — `cueAdd` takes `after: null` to append
+  to the empty list), and SAVE picks a path and writes the first `.owb`. An empty project is
+  still never written: `to_project_json` validates strictly, so SAVE on a cue-less draft
+  answers "nothing to save yet". The draft rule is `Project::validate_draft` (every
+  `Project::validate` check except "needs at least one cue"; `commit` uses it only while the
+  project has no cue yet), `ProjectEngine::new_draft` compiles an empty project, and
+  `frame_at` refuses it with a message instead of indexing `cues[0]`. Cue-dependent SEQ
+  controls (kind, ease, beats, len, scene/look knobs, delete/move, Play, step, Go live) stay
+  disabled until the draft has a cue; the CRT reads `EMPTY PROJECT` and `#wbHint` points at
+  `+ OSC` / `IMPORT .osc`.
+
 ### Fixed
 
 - **Rack preview froze while modulating a 3D-transform (or any signal-class) knob during

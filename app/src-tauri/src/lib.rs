@@ -1397,7 +1397,14 @@ impl ProjectSession {
         bound_project_samples(&mut resolved, MAX_SAMPLES);
         // The built-in catalogue, i.e. the same registry `owb project render` uses
         // (`ProjectEngine::new`), so a beat renders the same pixels here and in the CLI.
-        let engine = ProjectEngine::new(&resolved)?;
+        // An empty `path` is the untitled draft (`project_new`): it may hold zero cues,
+        // so it compiles under the draft rule (`ProjectEngine::new_draft`); a document
+        // on disk still validates strictly.
+        let engine = if path.is_empty() {
+            ProjectEngine::new_draft(&resolved)?
+        } else {
+            ProjectEngine::new(&resolved)?
+        };
         Ok(Self {
             path,
             project,
@@ -1407,6 +1414,14 @@ impl ProjectSession {
             key: None,
             deposited_beat: None,
         })
+    }
+
+    /// The workbench's default document (`project_new`): an untitled, empty project — no
+    /// cues, no oscillations, `path` empty — so SEQ is usable before any `.owb` exists.
+    /// SAVE picks a path and writes the first file (`project_save` with a real path
+    /// validates strictly, so an empty project still cannot be written).
+    fn new_draft() -> Result<Self, String> {
+        Self::from_project(String::new(), Project::new("untitled"))
     }
 }
 
@@ -3003,6 +3018,17 @@ impl Engine {
     // `project_save` hand the UI a plain summary and `project_frame_raw`
     // renders any beat through the same `ScopeSim` + `CrtTables` as the editor.
 
+    /// Install the default untitled document (`project_new`): SEQ opens on it when no
+    /// `.owb` is open, so the cue field (`+ OSC`, `IMPORT .osc`, `+ CUE`) is live and SAVE
+    /// can write the first file. It has no cues and no oscillations; any open project —
+    /// a document or an earlier draft — is replaced.
+    pub fn project_new(&mut self) -> Result<ProjectDoc, String> {
+        let session = ProjectSession::new_draft()?;
+        let doc = project_doc(&session)?;
+        self.project = Some(session);
+        Ok(doc)
+    }
+
     /// Open a `.owb` document (`project_open`), replacing any open project.
     ///
     /// Parse errors are `owb_project::parse_project`'s own messages (they name the
@@ -3052,6 +3078,17 @@ impl Engine {
         }
         if let Some(triggers) = &edits.triggers {
             project.triggers = triggers.clone();
+        }
+        // An empty `path` is the untitled draft (`project_new`): there is no file to
+        // write, so the edit lands in memory and the reply is the rebuilt document. A
+        // draft may hold zero cues (`validate_draft`); a real `.owb` below goes through
+        // `to_project_json`, which refuses an empty project.
+        if path.is_empty() {
+            project.validate_draft()?;
+            let draft = ProjectSession::from_project(String::new(), project)?;
+            let doc = project_doc(&draft)?;
+            self.project = Some(draft);
+            return Ok(doc);
         }
         let text = to_project_json(&project)?;
         write_atomic(path, text.as_bytes())?;
@@ -4358,6 +4395,8 @@ enum Job {
     ),
     /// Project screen (issue #30): open / save a `.owb`, render a beat, fire a trigger.
     ProjectOpen(String, mpsc::Sender<Result<ProjectDoc, String>>),
+    /// The untitled empty document SEQ opens on when no `.owb` is open (`project_new`).
+    ProjectNew(mpsc::Sender<Result<ProjectDoc, String>>),
     ProjectSave {
         path: String,
         edits: ProjectEdits,
@@ -4483,6 +4522,9 @@ impl EngineHandle {
                             guarded(&mut engine, "project_open", reply, |e| {
                                 e.project_open(&path)
                             })
+                        }
+                        Job::ProjectNew(reply) => {
+                            guarded(&mut engine, "project_new", reply, |e| e.project_new())
                         }
                         Job::ProjectSave { path, edits, reply } => {
                             guarded(&mut engine, "project_save", reply, |e| {
@@ -4727,6 +4769,14 @@ async fn save_rendered_png(
 #[tauri::command]
 async fn project_open(handle: State<'_, EngineHandle>, path: String) -> Result<ProjectDoc, String> {
     on_worker(&handle, move |tx| Job::ProjectOpen(path, tx)).await?
+}
+
+/// The default untitled document (`project_new`): an empty project (no cues, no
+/// oscillations, no file) that SEQ opens on, so the cue field works before any `.owb`
+/// exists and SAVE can write the first one.
+#[tauri::command]
+async fn project_new(handle: State<'_, EngineHandle>) -> Result<ProjectDoc, String> {
+    on_worker(&handle, move |tx| Job::ProjectNew(tx)).await?
 }
 
 /// Apply bpm / loop / cue lengths / trigger-map edits, write the `.owb`, and reply with
@@ -5779,6 +5829,7 @@ pub fn run() {
             osc_open,
             osc_save,
             project_open,
+            project_new,
             project_save,
             project_transport,
             project_render,
@@ -7937,6 +7988,108 @@ mod tests {
             edits.ops[0]
         );
         let _ = fs::remove_file(&path);
+    }
+
+    /// The SEQ default document (`project_new`): an untitled empty project — no cues, no
+    /// oscillations, `path` empty — so the cue field is live before any `.owb` exists.
+    /// Its first edit (`oscAdd` + `cueAdd`, the `+ OSC` / `IMPORT .osc` batch) lands in
+    /// memory on the empty path, the cue plays, and SAVE to a picked path writes the
+    /// first `.owb`. An empty project still cannot be written.
+    #[test]
+    fn project_new_is_an_empty_draft_that_takes_its_first_cue_and_saves() {
+        use owb_project::osc::Oscillation;
+
+        let mut e = Engine::new();
+        let doc = e.project_new().expect("the default untitled document");
+        assert_eq!(doc.path, "");
+        assert_eq!(doc.name, "untitled");
+        assert!(doc.cues.is_empty(), "a new draft has no cue");
+        assert!(doc.oscillations.is_empty(), "a new draft has no oscillation");
+        assert_eq!(doc.total_beats, 0.0);
+        assert_eq!(doc.bpm, 120.0);
+        // An edit that leaves no cue lands in memory (there is no file to write), so
+        // the deck's bpm/loop rows work on the empty document too.
+        let draft = e
+            .project_save(
+                "",
+                &ProjectEdits {
+                    bpm: Some(130.0),
+                    ..Default::default()
+                },
+            )
+            .expect("an unsaved draft saves in memory");
+        assert_eq!(draft.path, "");
+        assert_eq!(draft.bpm, 130.0);
+        assert!(draft.cues.is_empty());
+        // An empty project is never written: SAVE requires at least one cue.
+        let dir = std::env::temp_dir().join(format!("owb-gui-draft-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp dir");
+        let target = dir.join("untitled.owb");
+        let err = e
+            .project_save(target.to_str().unwrap(), &ProjectEdits::default())
+            .expect_err("an empty project cannot be saved to a file");
+        assert!(err.contains("no cues"), "unexpected error: {err}");
+        assert!(!target.exists(), "a refused save writes no file");
+
+        // `+ OSC`: the oscillation and the cue that plays it in one batch, on the empty
+        // path (what `IMPORT .osc` sends too). `after: null` appends to the empty list.
+        let osc = Oscillation::new(
+            "osc",
+            Graph::from_json(&test_graph("text", "HI")).expect("the graph parses"),
+        );
+        let filled = e
+            .project_save(
+                "",
+                &ProjectEdits {
+                    ops: vec![
+                        ProjectEdit::OscAdd {
+                            oscillation: osc.clone(),
+                        },
+                        ProjectEdit::CueAdd {
+                            after: None,
+                            oscillation: "osc".into(),
+                            scene: None,
+                            length_beats: 4.0,
+                            transition: None,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .expect("oscAdd + cueAdd on the draft");
+        assert_eq!(filled.path, "", "still unsaved");
+        assert_eq!(filled.oscillations.len(), 1);
+        assert_eq!(filled.cues.len(), 1);
+        assert_eq!(filled.total_beats, 4.0);
+        assert_eq!(filled.cues[0].resolved_oscillation, "osc");
+        // The draft's cue renders through the editor's frame path.
+        e.project_frame_raw(&project_req(1.0))
+            .expect("the draft's first cue renders");
+
+        // SAVE: the picked path writes the first `.owb` and the session adopts it.
+        let saved = e
+            .project_save(
+                target.to_str().unwrap(),
+                &ProjectEdits {
+                    bpm: Some(130.0),
+                    cue_length_beats: Some(vec![4.0]),
+                    ..Default::default()
+                },
+            )
+            .expect("SAVE writes the first .owb");
+        assert_eq!(saved.path, target.to_str().unwrap());
+        assert_eq!(saved.bpm, 130.0);
+        assert_eq!(saved.cues.len(), 1);
+        let reopened = e
+            .project_open(target.to_str().unwrap())
+            .expect("the written .owb re-opens");
+        assert_eq!(reopened.oscillations.len(), 1);
+        assert_eq!(reopened.cues.len(), 1);
+        // `project_open` replaces a draft: the open document is now the file.
+        let doc2 = e.project_open(target.to_str().unwrap()).expect("re-open");
+        assert_eq!(doc2.path, target.to_str().unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #71: the preview composite (256²) and the pause composite (512²) shared one

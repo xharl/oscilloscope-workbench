@@ -916,6 +916,22 @@ impl Project {
     /// Check every rule of docs/project.md §2. Errors name the offending cue, oscillation
     /// or trigger; nothing is normalised or silently repaired.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_rules(true)
+    }
+
+    /// The in-memory draft rule (the workbench's untitled SEQ document): every check
+    /// [`Project::validate`] makes except "a project needs at least one cue", so an
+    /// empty document exists until the first oscillation/cue is added. A `.owb` on disk
+    /// is still written through [`to_project_json`], which validates strictly — an empty
+    /// project cannot be saved, and [`ProjectEngine::frame_at`] refuses it with a
+    /// message instead of indexing a cue that is not there.
+    ///
+    /// [`ProjectEngine::frame_at`]: crate::engine::ProjectEngine::frame_at
+    pub fn validate_draft(&self) -> Result<(), String> {
+        self.validate_rules(false)
+    }
+
+    fn validate_rules(&self, require_cues: bool) -> Result<(), String> {
         // The band is owb_control's, so a `.owb` file, a `--bpm` and an OSC tempo message
         // all accept exactly the same tempos.
         if !(self.bpm.is_finite() && (MIN_BPM..=MAX_BPM).contains(&self.bpm)) {
@@ -1023,7 +1039,7 @@ impl Project {
             }
         }
 
-        if self.cues.is_empty() {
+        if require_cues && self.cues.is_empty() {
             return Err(format!("project {:?} has no cues", self.name));
         }
 
@@ -1640,6 +1656,46 @@ mod tests {
 
         // The demo itself is valid.
         assert!(demo().validate().is_ok());
+    }
+
+    /// The in-memory draft (`project_new`): an empty project passes `validate_draft` and
+    /// `ProjectEngine::new_draft` builds, while `validate`, `to_project_json` and
+    /// `ProjectEngine::new` still refuse it — a `.owb` on disk needs a cue. The first
+    /// cue builds through the edit API (the draft rule holds until a cue exists), and
+    /// `frame_at` refuses an empty draft with a message instead of panicking.
+    #[test]
+    fn empty_project_is_a_draft_never_a_document() {
+        let empty = Project::new("untitled");
+        assert!(empty.validate().unwrap_err().contains("no cues"));
+        empty.validate_draft().expect("an empty draft validates");
+        assert!(to_project_json(&empty).unwrap_err().contains("no cues"));
+        assert!(ProjectEngine::new(&empty).unwrap_err().contains("no cues"));
+        let mut draft = ProjectEngine::new_draft(&empty).expect("the draft engine builds");
+        let err = draft.frame_at(0.0).unwrap_err();
+        assert!(err.contains("no cues"), "{err}");
+
+        // The `+ OSC` batch on the draft: add the oscillation, then the cue that plays it.
+        let mut p = Project::new("untitled");
+        p.add_oscillation(osc("a"))
+            .expect("an oscillation lands on the empty draft");
+        let index = p
+            .add_cue(None, cue("a", 4.0, Transition::cut()))
+            .expect("the first cue appends to the empty draft");
+        assert_eq!(index, 0);
+        assert_eq!(p.total_beats(), 4.0);
+        p.validate()
+            .expect("a draft with one cue is a valid document");
+        let mut engine = ProjectEngine::new(&p).expect("the filled draft compiles strictly");
+        engine.frame_at(1.0).expect("the first cue renders");
+
+        // A cue naming an oscillation the draft does not hold is still refused, and the
+        // draft is left empty (nothing half-applied).
+        let mut bad = Project::new("untitled");
+        let err = bad
+            .add_cue(None, cue("nope", 4.0, Transition::cut()))
+            .unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+        assert!(bad.cues.is_empty(), "a refused edit changes nothing");
     }
 
     #[test]
