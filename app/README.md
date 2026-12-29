@@ -96,6 +96,8 @@ checks are the laptop runs in `docs/laptop-test.md`.
 
 - The Rack edits the curated plate graph; arbitrary graphs use the custom-graph JSON path (preview
   only — audible play and the Rack render job refuse a custom graph).
-- Stream channel B (`source = stream`) is not offered until `owb-audio::capture` lands.
+- Stream channel B (`source = stream`) needs a real capture device: `audio_inputs` lists the host's
+  inputs (plus WASAPI/macOS loopback endpoints); a device-less host keeps `OFF │ FILE`. Real-device
+  operation is the laptop checklist (`docs/laptop-test.md` HW16–HW17).
 - Hardware-only paths (audible devices, real MIDI ports, real oscilloscope) are verified by the
   laptop checklist, not in CI.

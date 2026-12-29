@@ -436,8 +436,9 @@ The docs map — every file in `docs/`:
   the laptop-test hardware checklist — the headless harness covers the mock bridge and the dry
   play thread only. The DAW MIDI-clock path awaits a host with a MIDI port.
 - **GUI Rack** — one oscillation: there is no `morph` node in the Rack graph (morph is a SEQ
-  cue transition). **Stream capture is not built**: the mixer's `STREAM` source row is hidden;
-  only `TEXT`/`FILE` sources and the document `mix` file bed exist. MIDI CC can bind
+  cue transition). The mixer's channel B is a stereo WAV bed or a live input stream
+  (`STREAM`, offered when the host reports a capture device via `audio_inputs` — ALSA/PipeWire
+  capture, WASAPI loopback; a ~40 ms monitor-grade ring, not sample-locked to a DAW). MIDI CC can bind
   signal-class ids only (screen- and verb-class ids are refused) and CC 20–23 are reserved for
   the mixer; a loaded `.osc`/custom graph follows a CC on the audible play thread and the knob
   echo but the preview frame does not rebuild the custom graph — a custom graph is

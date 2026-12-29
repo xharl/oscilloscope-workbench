@@ -868,6 +868,56 @@
   font-size: 9px;
   letter-spacing: 0;
 }
+.rk-mix-stream {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 2px;
+}
+.rk-mix-stream[hidden] {
+  display: none;
+}
+.rk-mix-stream-field {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+}
+.rk-mix-device {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  font: 500 9.5px/1 var(--pl-f-mono);
+  color: var(--pl-lcd-ink);
+  background: linear-gradient(180deg, #b5c2ae 0%, #a6b49f 100%);
+  border: 1px solid #4e544c;
+  border-radius: 2px;
+}
+.rk-mix-stream-field .pl-key {
+  flex: none;
+  height: 15px;
+  min-width: 17px;
+  padding: 0 4px;
+  font-size: 9px;
+  letter-spacing: 0;
+}
+.rk-mix-stream-stat,
+.rk-mix-stream-note {
+  flex-basis: 100%;
+  min-width: 0;
+  font: 500 8.5px/1.2 var(--pl-f-mono);
+  color: var(--pl-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rk-mix-stream-stat.is-warn {
+  color: #8a3d1f;
+}
 .rk-mix-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);

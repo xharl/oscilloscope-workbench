@@ -161,12 +161,15 @@ in every inline oscillation of a `.owb` project:
   the defaults (source `none`, law `smooth`, gains `0 dB`, xfade `0`, unmuted), and no `mix`
   key is written back — existing documents round-trip byte-identical.
 - In the desktop GUI the block is edited in the Rack **G MIXER** panel (source rocker
-  `TEXT │ FILE`, file row, gain/xfade rings and law switch; `M`/`MUTE` is the monitor mute
-  remembered with the document). The Rack play thread (`rack_play_*`) applies the same
-  `mix_gains` through a 5 ms `RampedGains` per sample so a gain or mute change does not
-  click; the offline Rack render uses `RackRequest.mix` below; the Render sheet shows the
-  resulting mixer state read-only on its `MIXER` line. `STREAM` is not offered in the GUI
-  yet — the source row is hidden until capture lands.
+  `OFF │ FILE │ STREAM`, file row, stream input row with `#rackMixDevice` fed by
+  `audio_inputs` and the `#rackMixStreamStat` readout, gain/xfade rings and law switch;
+  `M`/`MUTE` is the monitor mute remembered with the document). The Rack play thread
+  (`rack_play_*`) applies the same `mix_gains` through a 5 ms `RampedGains` per sample so a
+  gain or mute change does not click; the offline Rack render uses `RackRequest.mix` below;
+  the Render sheet shows the resulting mixer state read-only on its `MIXER` line. The
+  `STREAM` source is offered only when the host reports a capture device (`audio_inputs`
+  non-empty — `owb_audio::capture::input_devices`), and `source = stream` is accepted by
+  the live Rack only: `owb-cli::api::render_rack` still refuses it.
 - Validation (`Oscillation::validate`, errors name the oscillation) rejects a non-finite or
   out-of-range gain (`-60..=12` dB), a non-finite `xfade` or one outside `0..=1`, and
   `source = file` without a non-empty `path`; `stream` needs no device. `prepare_project`

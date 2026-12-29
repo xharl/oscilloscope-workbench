@@ -135,6 +135,15 @@
                     <button type="button" class="pl-key pl-key--sm" id="rackMixClear" title="Clear the bed">×</button>
                   </div>
                 </div>
+                <div class="rk-mix-stream" id="rackMixStreamRow" hidden>
+                  <span class="rk-mix-k">Input</span>
+                  <div class="rk-mix-stream-field">
+                    <select class="rk-mix-device" id="rackMixDevice" aria-label="Audio input device"></select>
+                    <button type="button" class="pl-key pl-key--sm" id="rackMixDeviceRefresh" title="Re-list the host's audio input devices" aria-label="Refresh audio input devices">↻</button>
+                  </div>
+                  <div class="rk-mix-stream-stat" id="rackMixStreamStat">input stream — not sample-locked to the DAW</div>
+                  <div class="rk-mix-stream-note" id="rackMixStreamNote">preview shows channel A only while paused</div>
+                </div>
                 <div class="rk-mix-grid" id="rackMixGrid"></div>
                 <div class="rk-mix-read-row">
                   <span class="rk-mix-readout" id="rackMixXfadeRead">A 1.000 · B 0.000</span>

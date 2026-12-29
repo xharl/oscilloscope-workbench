@@ -6,6 +6,20 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Rack mixer stream input (issue #11)** — channel B can be a live audio input: new
+  `owb-audio::capture` (`CaptureSource::open(device, fs)`: cpal input stream → ~40 ms stereo
+  ring at the device rate, 1 ch duplicated / 2 ch straight / >2 ch first two, integer formats
+  normalised, non-finite → 0, stereo-linked resampler to the stream rate when the device
+  does not run at 96 kHz, `read()` zero-fills shortfalls and counts underrun, a full ring
+  drops whole frames and reports overrun, `status()` for the readout; `input_devices()`
+  lists capture endpoints plus WASAPI/macOS loopback endpoints; no new dependency, no
+  hardware in the unit tests — a scripted `CaptureProducer` drives the same conversion and
+  ring path). The Rack play thread accepts `source = stream` (a missing saved device falls
+  back to the default input with the D7 note in `status.mix.deviceNote`; offline renders
+  still refuse a stream), the `audio_inputs` command feeds the G MIXER `STREAM` row
+  (`#rackMixDevice`, `#rackMixDeviceRefresh`, `#rackMixStreamStat`), and the playing preview
+  draws the play thread's last mixed frame (`LiveFrameSlot` → `PreviewRequest.liveFrames` →
+  `Engine::preview_live_frame`) while the paused preview stays channel A only.
 - **SEQ ↔ Rack: the selected cue's oscillation is the Rack's instrument.** Switching to the
   Rack from SEQ loads the selected cue's oscillation there — its source (text or file), every
   registry value its graph carries (`graph_read_params`, the inverse of `rack_graph` through
