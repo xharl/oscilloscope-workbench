@@ -100,8 +100,9 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   fingerprint of everything the frame depends on (raster, document tempo, sample budget and
   path, the first cue's profile, the cue, its oscillation, its scene), renders only the visible
   nine-cue page, one request at a time, and defers while the SEQ transport plays, a live run
-  owns the transport or a cue/deck edit is unsaved — an edited cue invalidates only its own
-  tile. No new SEQ control.
+  owns the transport or a cue/deck edit is unsaved — a cue edit invalidates its own tile and
+  every tile whose cue it changed (a LEN edit moves the following cues' start beats). No new
+  SEQ control.
 - **Rack mixer stream input (issue #11)** — channel B can be a live audio input: new
   `owb-audio::capture` (`CaptureSource::open(device, fs)`: cpal input stream → ~40 ms stereo
   ring at the device rate, 1 ch duplicated / 2 ch straight / >2 ch first two, integer formats

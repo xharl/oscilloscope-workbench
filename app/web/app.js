@@ -8902,7 +8902,8 @@
   // a cut cue it is the cue's start beat. Thumbnails are cached by a fingerprint of
   // everything the frame depends on — raster, document tempo, sample budget and path,
   // the project render profile (the first cue's oscillation), the cue, its oscillation
-  // and its scene — so an edited cue invalidates only its own thumbnail. Only the
+  // and its scene — so a cue edit invalidates its own tile and every tile whose cue the
+  // edit changed (a LEN edit moves the following cues' start beats). Only the
   // visible nine-cue page is rendered, one request at a time, and never while the
   // preview plays or a cue edit is in flight.
   const SEQ_THUMB_CACHE_MAX = 96;
@@ -9522,12 +9523,15 @@
       const sceneName = raw && typeof raw === 'object' && typeof raw.scene === 'string' ? raw.scene : '';
       if (rawAction === 'scene' && sceneName !== '') {
         cell.classList.add('is-fire');
+        // The click is wired on every scene row (issue #73): a disarmed or not-live jack
+        // answers on the status strip (`wbFireTrigger` names what is missing) instead of
+        // swallowing the click — only the armed button look/role is gated by ARM + a run.
+        cell.addEventListener('click', () => wbFireTrigger(index));
         if (wbp().trigArm && liveActive()) {
           cell.classList.add('is-armed');
           cell.setAttribute('role', 'button');
           cell.setAttribute('tabindex', '0');
           cell.setAttribute('aria-label', `Fire trigger row ${index + 1}: scene ${sceneName}`);
-          cell.addEventListener('click', () => wbFireTrigger(index));
           cell.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
