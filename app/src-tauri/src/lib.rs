@@ -8213,7 +8213,8 @@ mod tests {
     #[test]
     fn graph_read_params_inverts_rack_graph_and_osc_set_replaces_in_place() {
         let e = Engine::new();
-        let mut values = params::default_values();
+        let mut values: std::collections::BTreeMap<String, f64> =
+            params::default_values().into_iter().collect();
         values.insert("warp.amount".into(), 0.42);
         values.insert("fit.margin".into(), 0.17);
         values.insert("hatch.angle_deg".into(), 33.0); // the Rack chain has no hatch node
