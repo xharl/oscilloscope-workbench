@@ -737,6 +737,7 @@ mod tests {
                 Cue::new("b", 8.0, Transition::cut()),
             ],
             triggers: Vec::new(),
+            automation: Vec::new(),
         }
     }
 

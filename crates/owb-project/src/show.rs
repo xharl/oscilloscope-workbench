@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use owb_control::midi::MidiMsg;
-use owb_control::osc::OscMessage;
+use owb_control::osc::{OscMessage, SessionRouteError};
 use owb_core::frame::Frame;
 
 use crate::engine::ProjectEngine;
@@ -342,6 +342,23 @@ impl ShowRuntime {
     /// Feed one audio-tap reading (delegates to [`Session::on_audio`]).
     pub fn on_audio(&mut self, event: AudioEvent, quantise: Quantise) -> bool {
         self.session.on_audio(event, quantise)
+    }
+
+    /// Switch to the scene called `name` at `quantise` — the same rail a `scene` trigger row
+    /// and `/owb/session/scene/<name>` take, and what the workbench's jack-bay fire button
+    /// calls. `Err` (nothing queued) when the project has no such scene.
+    pub fn scene(&mut self, name: &str, quantise: Quantise) -> Result<(), SessionRouteError> {
+        self.session.scene(name, quantise)
+    }
+
+    /// Fire trigger row `row` by hand at `quantise`: the row's action lands on the same rail
+    /// a live MIDI/OSC event uses ([`Session::fire_row`]).
+    ///
+    /// A `scene` row's switch lands through the session's scene hook, so this is the
+    /// jack-bay button: arm it in the UI, click it, and the scene launches on the run's
+    /// quantise like a mapped controller would have done it.
+    pub fn fire_row(&mut self, row: usize, quantise: Quantise) -> Result<(), String> {
+        self.session.fire_row(row, quantise)
     }
 
     // ---- tap modulators ----------------------------------------------------------------
@@ -806,6 +823,7 @@ mod tests {
                 Trigger::new(TriggerOn::Note(39), TriggerAction::Scene("verse".into()))
                     .with_quantise(Quantise::NextBeat),
             ],
+            automation: Vec::new(),
         };
         p.validate().expect("show fixture must be valid");
         p
@@ -1379,6 +1397,7 @@ mod tests {
                 Trigger::new(TriggerOn::Note(60), TriggerAction::Scene("s".into()))
                     .with_quantise(Quantise::Now),
             ],
+            automation: Vec::new(),
         };
         project
             .validate()
