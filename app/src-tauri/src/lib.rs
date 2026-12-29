@@ -47,9 +47,9 @@ use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, automation_sample, check_imports, parse_project, prepare_project,
     resolve_import_paths, resolve_mix_paths, to_project_json, validate_cc_bindings, AutoMove,
-    CcBinding, Cue, Ease, MixLaw, MixSource, MotionPreset, MotionSpec, OscLook, OscMix, Project,
-    ProjectEngine, Quantise, ShowClock, ShowRuntime, Transition, TransitionKind, Trigger,
-    TriggerAction,
+    CcBinding, Cue, Ease, MixLaw, MixSource, MotionPreset, MotionSpec, MotionTrack, OscLook,
+    OscMix, Project, ProjectEngine, Quantise, ShowClock, ShowRuntime, Transition, TransitionKind,
+    Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -188,8 +188,12 @@ pub struct Engine {
     /// Animation mode/loop of the last render (mode changes rewind state;
     /// per-frame sway/spin/pulse values do not). The trailing `[u64; 5]` are the
     /// motion request's `to_bits` fields (`preset, amp, period_beats, phase, bpm`):
-    /// changing a motion parameter rewinds, the per-frame beat does not.
-    last_anim: Option<(String, u64, [u64; 5])>,
+    /// changing a motion parameter rewinds, the per-frame beat does not. The last
+    /// element is the effective `custom` track bundle (issue #67): `custom` tracks are
+    /// evaluated into the transform every frame, so an edited bundle rewinds state the
+    /// same way a motion parameter does — without it, Apply on a held frame hit
+    /// `already_current` and composited the stale beam.
+    last_anim: Option<(String, u64, [u64; 5], Option<Vec<MotionTrack>>)>,
     /// Single cache slot of per-pixel CRT tables (see [`Engine::tables_for`]).
     tables: Option<CachedTables>,
     /// `CrtTables` builds since the engine started (observability / tests).
@@ -2345,7 +2349,16 @@ impl Engine {
     /// still reported). The animation math works on the `transform` node's 12-parameter
     /// set, padded from the module defaults (`tx, ty, rot_deg, sx, sy, tz, rx, ry, sz,
     /// sh_xy, sh_xz, sh_yz`).
-    fn apply_animation(&mut self, req: &RenderRequest) -> Result<Vec<f64>, String> {
+    ///
+    /// Returns the transform vector written to the plan and, for the `custom` preset
+    /// only, the effective track bundle that produced it: that bundle is the
+    /// [`Engine::last_anim`] key element of issue #67, and `None` for every other preset
+    /// because their tracks are a pure function of the motion request fields the key
+    /// already carries.
+    fn apply_animation(
+        &mut self,
+        req: &RenderRequest,
+    ) -> Result<(Vec<f64>, Option<Vec<MotionTrack>>), String> {
         let plan = self.plan.as_mut().ok_or("no compiled plan")?;
         let mut p = self.base_xform.clone();
         while p.len() < 5 {
@@ -2355,6 +2368,7 @@ impl Engine {
             });
         }
         let loop_n = req.loop_frames.clamp(1, MAX_LOOP) as f64;
+        let mut effective_tracks: Option<Vec<MotionTrack>> = None;
         let frame = req.frame as f64;
         let phase = 2.0 * std::f64::consts::PI * (frame / loop_n);
         match req.animate.as_str() {
@@ -2417,6 +2431,12 @@ impl Engine {
                 _ => owb_project::motion::preset_tracks(preset, amp, period, motion_phase),
             };
             let writes = owb_project::motion::eval_tracks(&tracks, beat);
+            if preset == MotionPreset::Custom {
+                // Keep the bundle the frame was evaluated with as the animation key
+                // element (issue #67): an edited `custom` bundle must rewind like a
+                // motion parameter, not reuse the cached beam.
+                effective_tracks = Some(tracks);
+            }
 
             const XFORM_DEFAULTS: [f64; 12] =
                 [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
@@ -2455,7 +2475,7 @@ impl Engine {
                     .map_err(|e| format!("set transform: {e}"))?;
             }
         }
-        Ok(p)
+        Ok((p, effective_tracks))
     }
 
     /// The preview request with the app's MIDI CC bindings applied at the tick.
@@ -2591,7 +2611,7 @@ impl Engine {
         profile.res = res;
 
         self.ensure_plan(&req.graph, req.seed_params)?;
-        let xform_params = self.apply_animation(req)?;
+        let (xform_params, motion_tracks) = self.apply_animation(req)?;
         let opt_bits = |v: Option<f64>| v.map(f64::to_bits).unwrap_or(u64::MAX);
         let anim_key = (
             req.animate.clone(),
@@ -2603,6 +2623,7 @@ impl Engine {
                 opt_bits(req.motion_phase),
                 opt_bits(req.bpm),
             ],
+            motion_tracks,
         );
         if self
             .last_anim
@@ -2610,8 +2631,9 @@ impl Engine {
             .map(|k| k != &anim_key)
             .unwrap_or(false)
         {
-            // Animation mode/loop or a motion parameter changed under the same graph:
-            // rewind state. Per-frame sway/motion values are not a rewind trigger.
+            // Animation mode/loop, a motion parameter or the `custom` track bundle
+            // changed under the same graph: rewind state. Per-frame sway/motion values
+            // are not a rewind trigger.
             self.sim = None;
             self.sim_key = None;
             self.last_frame = None;
@@ -12114,6 +12136,65 @@ mod tests {
         q.motion_preset = Some(2.0);
         let rewound = e.render(&q).unwrap();
         assert!(rewound.advance_ms > 0.0);
+    }
+
+    /// Issue #67: applying an edited `custom` motion track to a held frame redraws it.
+    /// The tracks are evaluated into the transform every frame, but neither cache key
+    /// (`anim_key`, `sim_key`) carried them, so the Motion sheet's Apply re-rendered the
+    /// same frame and `already_current` composited the cached beam: the paused picture
+    /// did not change.
+    #[test]
+    fn applying_a_custom_motion_track_redraws_the_held_frame() {
+        let custom = params::spec("motion.preset")
+            .and_then(|s| s.discrete.as_deref())
+            .and_then(|labels| labels.iter().position(|label| *label == "custom"))
+            .expect("motion.preset has a custom label") as f64;
+        let mut e = Engine::new();
+        let mut q = req(test_graph("text", "HI"));
+        q.motion_preset = Some(custom);
+        q.motion_amp = Some(0.1);
+        q.motion_period_beats = Some(2.0);
+        q.motion_phase = Some(0.0);
+        q.bpm = Some(120.0);
+        q.motion_tracks = Some(Vec::new());
+        let before = e.render(&q).unwrap();
+        // The identical request again composites the held frame from the cached beam.
+        let cached = e.render(&q).unwrap();
+        assert_eq!(before.png_base64, cached.png_base64);
+
+        // A `xform.rz` keyframe track that is non-zero at t = 0 (the issue's repro: Apply
+        // on a held frame commits the bundle and re-renders the same frame).
+        use owb_control::modulate::{Ease as ModEase, Keyframe, Keyframes};
+        use owb_project::motion::{TrackMode, TrackSource};
+        q.motion_tracks = Some(vec![MotionTrack {
+            target: "xform.rz".into(),
+            source: TrackSource::Keyframes(Keyframes::new(vec![
+                Keyframe {
+                    t: 0.0,
+                    value: 10.0,
+                    ease: ModEase::Linear,
+                },
+                Keyframe {
+                    t: 1.0,
+                    value: 200.0,
+                    ease: ModEase::Linear,
+                },
+            ])),
+            amount: 1.0,
+            offset: 0.0,
+            period_beats: 2.0,
+            phase: 0.0,
+            mode: TrackMode::Add,
+        }]);
+        let after = e.render(&q).unwrap();
+        assert_eq!(after.frame_index, 0, "the held frame is still frame 0");
+        assert_ne!(
+            before.png_base64, after.png_base64,
+            "applying a t=0 motion track left the held frame unchanged"
+        );
+        // Unchanged tracks keep the cached held frame.
+        let again = e.render(&q).unwrap();
+        assert_eq!(after.png_base64, again.png_base64);
     }
 
     /// Captured-frame preview (issue #11): `Engine::preview_live_frame` rasterises the

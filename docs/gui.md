@@ -509,9 +509,11 @@ the same plate vocabulary.
   the source summary, and the `motion.tracks[i]` JSON exactly as the document stores it
   (`pre.t mt-json`). Footer: `Revert` (`#motionRevert`, back to the last applied list) and
   `Apply to oscillation` (`#motionApply` → `state.motionTracks`, switches `motion.preset`
-  to `custom`, marks the Rack dirty and re-renders). The Rack preview, the debug render and
-  `.osc` save all read the same list (`motionTracks` in `RackRequest` / `RenderRequest`,
-  `motion.tracks` in the `.osc`).
+  to `custom`, marks the Rack dirty and re-renders — an edited `custom` bundle is part of the
+  engine's animation key (`last_anim`), so Apply on a held frame rewinds the simulator and
+  replays `0..frame` instead of compositing the cached beam, issue #67). The Rack preview,
+  the debug render and `.osc` save all read the same list (`motionTracks` in `RackRequest` /
+  `RenderRequest`, `motion.tracks` in the `.osc`).
 - **Settings sheet** (`#settingsDialog`, title `#settingsTitle`, `#settingsCloseX`, Esc/backdrop
   close; surface keys swallowed while open): **AUDIO** (`#settingsAudioDevice` from
   `live_devices`, first option `System default`, `#settingsAudioRefresh`, `#settingsAudioNote`);

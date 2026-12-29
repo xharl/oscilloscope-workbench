@@ -226,6 +226,18 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   `app/web` with the mock Tauri bridge (open the showcase → cue 9 `hatch-plate` → Rack →
   `fit.margin` 0.08 → 0.22 → SEQ: the `oscSet` payload carries `look.slow_tau_ms` 40 and no
   `mix` key).
+- **Motion Tracks Apply redraws a held frame (issue #67)** — the engine's animation key
+  (`Engine::last_anim`) carried the motion request fields (`preset, amp, period_beats, phase,
+  bpm`) but not the `custom` track bundle, and `sim_key` does not carry it either, so
+  `Apply to oscillation` on a paused frame hit `already_current` and recomposited the cached
+  beam: the track was live in `rack_graph` but the picture did not change until the frame
+  stepped. `apply_animation` now returns the effective `custom` bundle it evaluated and
+  `render_frame` keys on it beside the motion fields (present only for the `custom` preset,
+  so built-in presets keep the same key) — which rewinds the simulator and replays `0..frame`
+  like any motion parameter change. Regression test
+  `applying_a_custom_motion_track_redraws_the_held_frame` (frame 0 differs after a t=0
+  `xform.rz` keyframe track is applied; unchanged tracks still reuse the cached frame).
+  `docs/gui.md`, `docs/live.md` updated.
 - **A device-rate fallback resampled the finished frame instead of building at the device's rate
   (issue #39)** — the Rack's live play thread asked `CpalSink` for the request's `fs` (96 kHz)
   and, on a device with no 2-channel configuration at that rate, the sink converted the built

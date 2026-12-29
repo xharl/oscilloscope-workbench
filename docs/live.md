@@ -159,7 +159,11 @@ a variant `cam` group interpolates only its overridden `cam.*` slots per frame.
   (read only when the resolved preset is `custom`; `rack_graph` Rule 3 evaluates them
   instead of a bundle), the preview/`RenderRequest` in `motion_tracks`, and the app's
   `motion_preset_tracks` command exposes `preset_tracks` for the GUI sheet's read-only
-  preset list and its `Copy to custom`.
+  preset list and its `Copy to custom`. On the preview/render engine the effective `custom`
+  bundle is part of the animation key (`Engine::last_anim`, issue #67): an edited list
+  rewinds and replays `0..frame` like a motion parameter change, so Apply on a held frame
+  redraws it; built-in presets key `None` because their bundle is a pure function of the
+  motion request fields.
 
 ### CLI `--param id=value`
 
