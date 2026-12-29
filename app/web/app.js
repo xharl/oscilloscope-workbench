@@ -6973,9 +6973,10 @@
       keys = points
         .map((k, i) => {
           const cx = X(k.t).toFixed(1);
+          const cxIn = Math.min(x1 - 8, Math.max(x0 + 8, Number(cx)));
           const cy = Y(motionNum(k.value, 0)).toFixed(1);
           const sel = i === selectedKey ? ' mt-key--sel' : '';
-          return `<path d="M${cx} ${(Number(cy) - 6).toFixed(1)} L${(Number(cx) + 6).toFixed(1)} ${cy} L${cx} ${(Number(cy) + 6).toFixed(1)} L${(Number(cx) - 6).toFixed(1)} ${cy} Z" class="mt-key${sel}" data-key="${i}"/>`;
+          return `<path d="M${cxIn.toFixed(1)} ${(Number(cy) - 6).toFixed(1)} L${(cxIn + 6).toFixed(1)} ${cy} L${cxIn.toFixed(1)} ${(Number(cy) + 6).toFixed(1)} L${(cxIn - 6).toFixed(1)} ${cy} Z" class="mt-key${sel}" data-key="${i}"/>`;
         })
         .join('');
     }
@@ -7108,7 +7109,7 @@
            ${motionRocker(MOTION_EASES.map((e) => ({ v: e, label: e[0].toUpperCase() + e.slice(1) })), k.ease || 'linear', 'ease')}`
         : '<span class="mt-ksel"><span class="mt-kt">No keys</span></span>';
       krow = `<div class="mt-krow">${values}<button type="button" class="mt-del" id="mtKeyDel" title="Remove the selected key"${dis}>⌫</button></div>`;
-      hint = 'CLICK THE LANE ADDS A KEY · DRAG MOVES BEAT / VALUE · ⌫ REMOVES · EASE: HOLD &gt; SMOOTH &gt; LINEAR (EITHER ENDPOINT)';
+      hint = 'CLICK THE LANE ADDS A KEY · DRAG MOVES BEAT / VALUE · ⌫ REMOVES<br />EASE: HOLD &gt; SMOOTH &gt; LINEAR (EITHER ENDPOINT)';
     } else if (kind === 'lfo') {
       krow = `<div class="mt-krow"><span class="mt-ksel"><span class="mt-kt">Shape</span></span>${motionRocker(
         MOTION_SHAPES.map((s) => ({ v: s, label: s[0].toUpperCase() + s.slice(1) })),
@@ -7189,7 +7190,7 @@
       </section>
       <section class="pl-panel mt-panel">
         <header class="pl-ph"><h2><span class="pl-ix">D</span>Document</h2><span class="mt-cnt">.owb → motion</span></header>
-        <div class="mt-docpath">"preset": "custom" · <b>tracks[${motionUi.ix}]</b></div>
+        <div class="mt-docpath">PATH · <b>motion.tracks[${motionUi.ix}]</b> · preset ${motionEsc(oscPresetName())}</div>
         <pre class="mt-json">${motionEsc(json)}</pre>
         <p class="pl-note mt-note">WRITTEN AS IS · RE-OPENED IDENTICAL</p>
       </section>`;
