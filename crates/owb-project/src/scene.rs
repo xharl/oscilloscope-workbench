@@ -738,6 +738,7 @@ mod tests {
             ],
             triggers: Vec::new(),
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         }
     }
 

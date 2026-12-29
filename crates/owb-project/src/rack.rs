@@ -146,6 +146,15 @@ pub struct RackRequest {
     /// Optional channel-B mixer block; absent = none with `mute = false`.
     #[serde(default)]
     pub mix: Option<RackMix>,
+    /// Audio-tap modulators of the Rack document (`Oscillation::tap_modulators`,
+    /// `docs/live.md` §tap): registry ids driven by the live channel-B music input
+    /// (pre-mix, one tap frame per video frame). The Rack play thread latches them once per
+    /// tap frame over its registry values (`Layer::Track`, under the CC automation layer);
+    /// the graph builder ignores them, [`rack_graph`] only validates them. Absent or empty
+    /// writes no key, so old payloads are unchanged (`deny_unknown_fields` still rejects a
+    /// stray key).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_modulators: Vec<crate::tap_mod::TapModulator>,
 }
 
 fn default_samples() -> u32 {
@@ -167,6 +176,8 @@ fn default_bpm() -> f64 {
 pub fn rack_graph(req: &RackRequest) -> Result<Graph, String> {
     // Rule 4: only the request's own shape is an error.
     check_source(&req.source)?;
+    crate::tap_mod::validate_tap_modulators(&registry(), &req.tap_modulators)
+        .map_err(|err| format!("rack: {err}"))?;
     if !req.fs.is_finite() || req.fs <= 0.0 {
         return Err(format!(
             "rack: sample rate fs must be finite and > 0, got {}",
@@ -487,6 +498,7 @@ mod tests {
             fs: 96_000.0,
             bpm: 120.0,
             mix: None,
+            tap_modulators: Vec::new(),
         }
     }
 
@@ -667,6 +679,7 @@ mod tests {
             fs: 96_000.0,
             bpm: 120.0,
             mix: None,
+            tap_modulators: Vec::new(),
         };
         let graph = rack_graph(&req).expect("the file rack graph builds");
         let mut plan = graph
@@ -954,6 +967,55 @@ mod tests {
         assert_eq!(back.frame, req.frame);
         assert_eq!(back.source, req.source);
         assert_eq!(back.values, req.values);
+    }
+
+    #[test]
+    fn rack_request_tap_modulators_round_trip_and_validate() {
+        use crate::tap_mod::{TapFeature, TapModulator};
+
+        // Old payloads have no `tapModulators` key: an empty list, and no key is written
+        // back (the request round-trips without it).
+        let old = text_request(BTreeMap::new(), 0);
+        let json = serde_json::to_string(&old).expect("the request serialises");
+        assert!(!json.contains("tapModulators"), "{json}");
+
+        let payload = r#"{"source":{"kind":"text","text":"OWB","height":1.0},"values":{},"frame":0,"tapModulators":[{"target":"fit.margin","feature":"high","amount":1.0,"offset":0.0}]}"#;
+        let req: RackRequest = serde_json::from_str(payload).expect("the tap payload parses");
+        assert_eq!(
+            req.tap_modulators,
+            vec![TapModulator {
+                target: "fit.margin".into(),
+                feature: TapFeature::High,
+                amount: 1.0,
+                offset: 0.0,
+            }]
+        );
+        let round = serde_json::to_string(&req).expect("the request serialises");
+        assert!(round.contains("\"tapModulators\""), "{round}");
+        let back: RackRequest = serde_json::from_str(&round).expect("the round trip parses");
+        assert_eq!(back.tap_modulators, req.tap_modulators);
+
+        // The graph builder ignores the modulators (the graph is the same with or without)
+        // but validates them: an unknown target is refused before anything plays.
+        let mut plain = req.clone();
+        plain.tap_modulators.clear();
+        assert_eq!(
+            rack_graph(&req).expect("the tap request builds").to_json(),
+            rack_graph(&plain)
+                .expect("the plain request builds")
+                .to_json(),
+            "the graph builder itself does not read the modulators"
+        );
+        let mut bad = req.clone();
+        bad.tap_modulators = vec![TapModulator {
+            target: "nope.id".into(),
+            feature: TapFeature::Low,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let err = rack_graph(&bad).expect_err("an unknown target is refused");
+        assert!(err.contains("unknown parameter id \"nope.id\""), "{err}");
+        assert!(err.starts_with("rack: "), "{err}");
     }
 
     #[test]

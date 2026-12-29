@@ -1,4 +1,4 @@
-//! The audio trigger bridge: one [`TapFrame`] → up to five [`AudioEvent`]s.
+//! The audio trigger bridge: one [`TapFrame`] → eight [`AudioEvent`]s.
 //!
 //! `owb-project`'s trigger engine already decides what fires
 //! (`TriggerEngine::on_audio` matches a row's `kind` and `band` and applies its threshold,
@@ -8,7 +8,7 @@
 //!
 //! # Mapping
 //!
-//! One [`TapFrame`] becomes five events, always in this order:
+//! One [`TapFrame`] becomes eight events, always in this order:
 //!
 //! | # | kind | band | value |
 //! |---|---|---|---|
@@ -17,24 +17,27 @@
 //! | 3 | `Level` | `Some(Low)` | `frame.low` |
 //! | 4 | `Level` | `Some(Mid)` | `frame.mid` |
 //! | 5 | `Level` | `Some(High)` | `frame.high` |
+//! | 6 | `Onset` | `Some(Low)` | `clamp(frame.low_flux, 0, 1)` |
+//! | 7 | `Onset` | `Some(Mid)` | `clamp(frame.mid_flux, 0, 1)` |
+//! | 8 | `Onset` | `Some(High)` | `clamp(frame.high_flux, 0, 1)` |
 //!
 //! The tap clamps `level` and the three band values to `0..1`, so the bridge re-emits them
-//! as measured; `flux` is `0..3` in the tap (a sum of three band-RMS increments) and is
-//! clamped to `0..1` for the event. The onset value is the **full-band flux**, not
+//! as measured; `flux` is `0..3` in the tap (the sum of the three band-RMS increments) and
+//! is clamped to `0..1` for the full-band event, while each per-band flux is a single band
+//! increment (`0..1`) clamped the same way. An onset value is the **flux**, not
 //! `frame.onset` (the tap's boolean flag): a row's `threshold` decides how bright an onset
 //! has to be to fire, exactly as the engine's `onset` rule documents (`value >= threshold`).
 //!
 //! # Per-band onset contract
 //!
-//! The tap has **no per-band flux**: `TapFrame::flux` is the sum of the positive band-RMS
-//! changes across low, mid and high. The bridge therefore emits `Onset` only with
-//! `band: None`, and a band-scoped onset row (`TriggerOn::Audio(AudioTrigger { kind:
-//! Onset, band: Some(..), .. })`) **simply never fires**: the engine matches `kind` and
-//! `band` by equality, and `band: None` never matches `Some(..)`. This is a deliberate
-//! contract, not a bug — no fake per-band flux is invented here. Serving band-scoped onset
-//! rows needs the tap's later band-flux extension (three per-band flux values per frame,
-//! one event per band); until then a per-band onset row is inert. Level rows are unaffected:
-//! all four level events (full, low, mid, high) are emitted every frame.
+//! The tap measures the positive band-RMS flux of each band separately (`TapFrame::low_flux`
+//! / `mid_flux` / `high_flux`); `TapFrame::flux` is their sum. The bridge emits one `Onset`
+//! reading per band (`band: Some(Low|Mid|High)`) in addition to the full-band `Onset`
+//! reading (`band: None`), so a band-scoped onset row fires on its own band's flux and the
+//! full-band row keeps firing on the sum. The engine matches `kind` and `band` by equality
+//! (`band: None` is the full-band reading, not "any band"), so the four onset events are
+//! the complete set of onset readings: no other onset pairing exists. Level rows are
+//! unaffected: all four level events (full, low, mid, high) are emitted every frame.
 //!
 //! # Hysteresis
 //!
@@ -153,21 +156,27 @@ impl AudioBridge {
         self.hysteresis
     }
 
-    /// One [`TapFrame`] → up to five [`AudioEvent`]s, in this order:
+    /// One [`TapFrame`] → eight [`AudioEvent`]s, in this order:
     ///
     /// ```text
-    /// Onset, band None,        value = clamp(frame.flux, 0, 1)        (full-band flux only)
+    /// Onset, band None,        value = clamp(frame.flux, 0, 1)        (full-band flux)
     /// Level, band None,        value = frame.level
     /// Level, band Some(Low),   value = frame.low
     /// Level, band Some(Mid),   value = frame.mid
     /// Level, band Some(High),  value = frame.high
+    /// Onset, band Some(Low),   value = clamp(frame.low_flux, 0, 1)
+    /// Onset, band Some(Mid),   value = clamp(frame.mid_flux, 0, 1)
+    /// Onset, band Some(High),  value = clamp(frame.high_flux, 0, 1)
     /// ```
     ///
     /// Band hysteresis is applied to the four level values (see [`BridgeSettings`]); the
-    /// onset passes through unmodified (only the `0..1` clamp). A band-scoped onset row
-    /// never fires from this tap — see the module docs' per-band onset contract.
+    /// onset readings pass through unmodified (only the `0..1` clamp). See the module docs'
+    /// per-band onset contract.
     pub fn events(&mut self, frame: &TapFrame) -> Vec<AudioEvent> {
         let flux = frame.flux.clamp(0.0, 1.0);
+        let low_flux = frame.low_flux.clamp(0.0, 1.0);
+        let mid_flux = frame.mid_flux.clamp(0.0, 1.0);
+        let high_flux = frame.high_flux.clamp(0.0, 1.0);
         // Snapshot the dead-band so the four level slots can be borrowed mutably in turn.
         let hysteresis = self.hysteresis;
         let full = smoothed(hysteresis, &mut self.last_full, frame.level);
@@ -199,6 +208,21 @@ impl AudioBridge {
                 kind: AudioKind::Level,
                 band: Some(AudioBand::High),
                 value: high,
+            },
+            AudioEvent {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::Low),
+                value: low_flux,
+            },
+            AudioEvent {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::Mid),
+                value: mid_flux,
+            },
+            AudioEvent {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::High),
+                value: high_flux,
             },
         ]
     }

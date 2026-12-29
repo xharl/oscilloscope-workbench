@@ -52,22 +52,12 @@ use crate::engine::ProjectEngine;
 use crate::project::{Cue, Project, Scene, Transition};
 use crate::scene::{SceneRuntime, SceneState};
 use crate::session::{ClockSource, PositionInfo, Quantise, Session};
-use crate::tap_mod::{self, TapFeature, TapModulator};
+use crate::tap_mod::TapModulator;
 use crate::trigger::{AudioEvent, ControlEvent, TriggerEngine};
 
 /// A scene's single playback cue is effectively unbounded: the scene is driven by its own
 /// local beat until another scene is launched, so the synthetic cue never wraps or clamps.
 const SCENE_CUE_BEATS: f64 = 1.0e9;
-
-/// Sanitise one tap feature into `0..=1`: a non-finite reading is `0.0`, everything else
-/// is clamped.
-fn sanitise_tap_feature(value: f64) -> f64 {
-    if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    }
-}
 
 /// Where a [`ShowRuntime`]'s beat comes from (`docs/live-design.md` §3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +115,6 @@ pub struct ShowRuntime {
     /// Crossfade window length in samples for scene switches (0 = cut).
     scene_fade_samples: u32,
     host: HostTransport,
-    /// Installed tap modulators, driven by [`ShowRuntime::latch_tap`].
-    tap_modulators: Vec<TapModulator>,
 }
 
 impl ShowRuntime {
@@ -170,7 +158,6 @@ impl ShowRuntime {
             outgoing_origin: 0.0,
             scene_fade_samples: fade_samples,
             host: HostTransport::new(bpm),
-            tap_modulators: Vec::new(),
         })
     }
 
@@ -187,6 +174,13 @@ impl ShowRuntime {
     /// The session inside this runtime.
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// The session inside this runtime, mutably — the live audio tap's door
+    /// (`owb_react::TapPump::push(show.session_mut(), …)`), which latches the document's
+    /// modulators and delivers `audio` rows on the show's own clock.
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
     }
 
     /// The trigger engine's matching state and parameter values.
@@ -365,36 +359,26 @@ impl ShowRuntime {
 
     /// Install the tap modulators [`ShowRuntime::latch_tap`] drives.
     ///
-    /// The list is validated against the registry
+    /// A show runtime starts with its document's `Project::tap_modulators` (installed by
+    /// [`Session::new`]); this replaces them. The list is validated against the registry
     /// (`tap_mod::validate_tap_modulators`): an unknown or blank target and a non-finite
     /// `amount` / `offset` are rejected and the previously installed list is left
     /// untouched. An empty list is allowed (no modulator is driven).
     pub fn set_tap_modulators(&mut self, modulators: Vec<TapModulator>) -> Result<(), String> {
-        let registry = self.session.trigger_engine().params().registry();
-        tap_mod::validate_tap_modulators(registry, &modulators)?;
-        self.tap_modulators = modulators;
-        Ok(())
+        self.session.set_tap_modulators(modulators)
     }
 
     /// The installed tap modulators, in latch order.
     pub fn tap_modulators(&self) -> &[TapModulator] {
-        &self.tap_modulators
+        self.session.tap_modulators()
     }
 
     /// Latch one audio-tap frame into the parameter store's modulator slot
-    /// ([`Layer::Track`]).
-    ///
-    /// The tap frame cadence is the lock: the caller calls `latch_tap` once per
-    /// `TapFrame` (feeds it from the WAV replay, from the ring); modulated
-    /// parameters change only when a new frame is latched, never mid-frame. No wall
-    /// clock and no allocation once the modulator list is set (the borrowed slice is
-    /// iterated; its target ids are borrowed, never cloned).
-    ///
-    /// Each feature is sanitised (`!finite -> 0.0`, then clamped to `0..=1`); each
-    /// modulator resolves its target `ParamSpec` from the registry and writes
-    /// `tap_mod::modulated_value(spec.min, spec.max, offset, amount, feature)` through
-    /// [`Session::set_track_param`]. Returns how many values were written; with no
-    /// modulators it is a no-op returning `Ok(0)`.
+    /// ([`Layer::Track`]) — [`Session::latch_tap`], the one implementation the live runs
+    /// and the replay share. The tap frame cadence is the lock: the caller calls it once
+    /// per `TapFrame` (the live runs feed it from the music input, the replay from the
+    /// WAV); modulated parameters change only when a new frame is latched, never mid-frame,
+    /// and the next [`ShowRuntime::frame_now`] renders with the new values.
     ///
     /// [`Layer::Track`]: owb_params::Layer::Track
     ///
@@ -410,48 +394,7 @@ impl ShowRuntime {
         high: f64,
         flux: f64,
     ) -> Result<usize, String> {
-        if self.tap_modulators.is_empty() {
-            return Ok(0);
-        }
-        let features = [
-            sanitise_tap_feature(level),
-            sanitise_tap_feature(low),
-            sanitise_tap_feature(mid),
-            sanitise_tap_feature(high),
-            sanitise_tap_feature(flux),
-        ];
-        let mut written = 0usize;
-        for modulator in &self.tap_modulators {
-            let Some(spec) = self
-                .session
-                .trigger_engine()
-                .params()
-                .registry()
-                .get(&modulator.target)
-            else {
-                return Err(format!(
-                    "show runtime: tap modulator target {:?} is not in the registry",
-                    modulator.target
-                ));
-            };
-            let feature_value = match modulator.feature {
-                TapFeature::Level => features[0],
-                TapFeature::Low => features[1],
-                TapFeature::Mid => features[2],
-                TapFeature::High => features[3],
-                TapFeature::Flux => features[4],
-            };
-            let value = tap_mod::modulated_value(
-                spec.min,
-                spec.max,
-                modulator.offset,
-                modulator.amount,
-                feature_value,
-            );
-            self.session.set_track_param(&modulator.target, value)?;
-            written += 1;
-        }
-        Ok(written)
+        self.session.latch_tap(level, low, mid, high, flux)
     }
 
     // ---- playhead ----------------------------------------------------------------------
@@ -671,11 +614,20 @@ impl ShowRuntime {
     }
 
     /// Render one launched scene's frame at its own local beat.
+    ///
+    /// The session's live parameter layers (trigger `param` rows, latched tap modulators)
+    /// are folded into the scene's engine first, so a tap-driven parameter keeps driving
+    /// the picture after a scene launch, exactly as it does on the timeline.
     fn scene_frame(&mut self, name: &str, local_beat: f64) -> Result<Frame, String> {
+        let overrides = self.session.live_param_overrides();
         let engine = self
             .scene_engines
             .get_mut(name)
             .ok_or_else(|| format!("show runtime: scene {name:?} has no compiled engine"))?;
+        if overrides.is_empty() && engine.param_override_ids() == 0 {
+            return engine.frame_at(local_beat);
+        }
+        engine.apply_param_overrides(&overrides)?;
         engine.frame_at(local_beat)
     }
 }
@@ -736,6 +688,7 @@ mod tests {
     use crate::project::{
         ParamAction, ParamCurve, ProjectSettings, Scene, Trigger, TriggerAction, TriggerOn,
     };
+    use crate::tap_mod::{self, TapFeature};
     use owb_graph::{Graph, Node};
     use serde_json::Value;
 
@@ -824,6 +777,7 @@ mod tests {
                     .with_quantise(Quantise::NextBeat),
             ],
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         };
         p.validate().expect("show fixture must be valid");
         p
@@ -1398,6 +1352,7 @@ mod tests {
                     .with_quantise(Quantise::Now),
             ],
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         };
         project
             .validate()

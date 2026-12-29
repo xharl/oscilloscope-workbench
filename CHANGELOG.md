@@ -32,6 +32,41 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   `bay armed`, `scene <name>`, `lastFire`). Known limits: the take holds `param` moves only
   (scene switches and cue jumps are not written as automation), and the arm gates only the UI's
   own button — a mapped CC/note still fires its row.
+- **The live audio tap (issue #25)** — the audio-reactive modulation path now has live
+  drivers. `owb-react::TapFrame` carries per-band positive flux (`low_flux` / `mid_flux` /
+  `high_flux`, `flux` stays their sum), and `AudioBridge::events` emits **eight**
+  `AudioEvent`s per frame: the full-band onset, the four level readings, then the three
+  band-scoped onsets — so band-scoped `audio` trigger rows fire from their own band's flux
+  and the full-band row keeps firing on the sum. New `owb-react::TapPump` couples `Tap` +
+  `AudioBridge` + `Session` on one clock: `TapPump::for_frames(fs, n)` puts one tap frame on
+  each video frame, `push(session, slice, 2, quantise)` latches the document's modulators
+  once per tap frame (`Session::latch_tap`, `Layer::Track`) and offers the frame's events to
+  `Session::on_audio`. Tap modulators live in the document — `Project::tap_modulators`
+  (`.owb`) and `Oscillation::tap_modulators` (`.osc`), validated, skipped when empty so old
+  documents round-trip byte-identically — and the latched `Layer::Track` values now drive
+  the rendered picture: `Session::frame_now` folds the store's non-base layers into the engine
+  (`ProjectEngine::apply_param_overrides`, which writes the target node slot, keeps
+  `Transform::base` in step for motion and restores the authored value when a layer is
+  released), in the timeline and in a launched scene. The live runs pump the tap from the
+  **live music input, pre-mix**: `owb project play --music` (`.owb` bed slice `k·n..k·n+n`
+  pushed before frame `k` renders; summary gains `, tap N frames, M audio fire(s)`), the GUI
+  live session (`LiveRunner::turn`), the Rack play thread (`RackRequest::tap_modulators`
+  latched over its registry values under the CC layer, from a file bed or a capture-stream
+  read; the preview draws the play thread's frame while a bed with modulators plays), and
+  `owb show --dry --tap <wav>` (each tap frame latched before `ShowRuntime::frame_now`).
+  Tests: `per_band_flux_tracks_each_band_separately`,
+  `band_scoped_onset_rows_fire_from_their_own_band_flux`,
+  `bridge_emits_eight_events_per_frame_in_order`, `pump::tests::*`,
+  `a_latched_tap_modulator_drives_the_rendered_frame_and_hands_it_back`,
+  `a_param_trigger_row_drives_the_rendered_frame`,
+  `project_tap_modulators_round_trip_and_validate`,
+  `osc_tap_modulators_round_trip_and_validate`,
+  `rack_request_tap_modulators_round_trip_and_validate`,
+  `live_dry_music_bed_drives_the_tap_modulators_and_audio_rows`,
+  `show_tap_modulators_drive_the_picture_from_the_replay`; app-side
+  `tap_modulators_drive_the_played_frame_from_the_bed`,
+  `live_runner_drives_the_tap_from_the_music_bed` (CI `app-linux`). `docs/live.md` §tap and
+  the audio tap acceptance table are updated (no `not wired` rows left).
 - **SEQ cue thumbnails in the deck rail (issue #22)** — every cue module's glass tile
   (`.sd-m-glass`) now carries a real rendered frame instead of the dark placeholder: the cue's
   first **settled** frame at the render raster, rendered single-exposure through the full CRT

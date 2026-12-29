@@ -88,6 +88,11 @@
     // with `cc` 0..127 and a signal-class registry id. The backend CC runtime mirrors
     // this list (`midi_bindings`); echo frames drive the bound knobs' arcs.
     ccBindings: [],
+    // Audio-tap modulators of the open document (`Oscillation.tap_modulators`: `{ target,
+    // feature, amount, offset }`). The Rack's channel-B music input latches them once per
+    // tap frame onto the registry (`Layer::Track`) in the play thread; the document list
+    // rides in the `.osc` and in `rack_graph`'s request.
+    tapModulators: [],
     // Registry-backed render state: `paramValues` mirrors the backend parameter store
     // (seeded from `get_params()` at boot, updated by `set_param` / `reset_params`
     // replies). The Rack graph is built by the backend from these values; JS keeps no
@@ -622,6 +627,7 @@
       fs: 96000,
       bpm: 120,
       mix: rackMixBlock(),
+      tapModulators: tapModulatorsPayload(),
     };
   }
 
@@ -713,6 +719,7 @@
       fs: 96000,
       bpm: 120,
       mix: base.mix,
+      tapModulators: base.tapModulators,
     };
   }
 
@@ -778,8 +785,14 @@
       hasB: state.mix.source === 'file' || state.mix.source === 'stream',
       mute: Boolean(state.mix.mute),
       // Captured-frame preview (issue #11): a playing Rack with a stream source draws
-      // the play thread's last mixed frame instead of re-evaluating the graph.
-      liveFrames: surface === 'rack' && playing && state.mix.source === 'stream',
+      // the play thread's last mixed frame instead of re-evaluating the graph. A file bed
+      // with tap modulators draws the play thread's frame too: only those frames carry
+      // the latched modulator values (`Oscillation.tap_modulators`).
+      liveFrames:
+        surface === 'rack' &&
+        playing &&
+        (state.mix.source === 'stream' ||
+          (state.mix.source === 'file' && (state.tapModulators || []).length > 0)),
       // LOOP off: the preview thread stops on the last frame instead of wrapping it
       // behind the front end's back (the project surface loops from its document).
       loopPlay: surface === 'rack' ? Boolean(state.loop) : true,
@@ -4867,6 +4880,35 @@
     return (state.ccBindings || []).find((b) => b.param_id === id) || null;
   }
 
+  // Audio-tap modulators (`Oscillation.tap_modulators`): `{ target, feature, amount,
+  // offset }` rows mapping one tap feature (`level` | `low` | `mid` | `high` | `flux`) to
+  // a registry parameter. Unknown features and blank targets are dropped; `amount`
+  // defaults to 1 and `offset` to 0 (the backend's serde defaults).
+  function normalizeTapModulators(list) {
+    const features = new Set(['level', 'low', 'mid', 'high', 'flux']);
+    const out = [];
+    for (const raw of (Array.isArray(list) ? list : [])) {
+      if (!raw || typeof raw !== 'object') continue;
+      const target = typeof raw.target === 'string' ? raw.target.trim() : '';
+      const feature = String(raw.feature || '').toLowerCase();
+      if (!target || !features.has(feature)) continue;
+      const amount = raw.amount === undefined ? 1 : Number(raw.amount);
+      const offset = raw.offset === undefined ? 0 : Number(raw.offset);
+      if (!Number.isFinite(amount) || !Number.isFinite(offset)) continue;
+      out.push({ target, feature, amount, offset });
+    }
+    return out;
+  }
+
+  function tapModulatorsPayload() {
+    return (state.tapModulators || []).map((m) => ({
+      target: m.target,
+      feature: m.feature,
+      amount: m.amount,
+      offset: m.offset,
+    }));
+  }
+
   // Mirror the bindings to the backend CC runtime; the reply is the validated list.
   async function syncBackendCcBindings() {
     try {
@@ -6579,6 +6621,8 @@
       // The document's MIDI CC bindings travel with the `.osc` (`Oscillation.cc_bindings`);
       // an empty list is omitted by the backend (`skip_serializing_if`).
       cc_bindings: ccBindingsPayload(),
+      // The audio-tap modulators ride in `Oscillation.tap_modulators` the same way.
+      tap_modulators: tapModulatorsPayload(),
     };
   }
 
@@ -6737,6 +6781,7 @@
       mute: Boolean(mix && mix.mute),
     };
     state.ccBindings = normalizeCcBindings(osc.ccBindings || []);
+    state.tapModulators = normalizeTapModulators(osc.tap_modulators || osc.tapModulators || []);
     ccUi.echo = {};
     syncCcMarks();
     renderCcBindings();
@@ -6828,6 +6873,9 @@
     // The document's CC bindings ride in `Oscillation.cc_bindings`: load them into the
     // state, the knob sub-marks and the backend CC runtime.
     state.ccBindings = normalizeCcBindings(osc.cc_bindings || osc.ccBindings || []);
+    // The Rack document's audio-tap modulators (`Oscillation.tap_modulators`) ride
+    // straight into `rack_graph` requests / the play thread.
+    state.tapModulators = normalizeTapModulators(osc.tap_modulators || osc.tapModulators || []);
     ccUi.echo = {};
     syncCcMarks();
     renderCcBindings();

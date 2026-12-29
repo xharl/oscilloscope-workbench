@@ -52,6 +52,17 @@
 //! at, so the first frame whose centre reaches a cue start is the frame that shows the new
 //! cue; the cue line's "(cue starts at beat S)" names the grid boundary itself.
 //!
+//! # The audio tap (`--music`)
+//!
+//! When the run mixes a music bed, the same bed (before the mix) is the live music input for
+//! the audio tap: each frame's slice `k·n .. k·n+n` goes through `owb_react::TapPump` on the
+//! run's one clock, so a tap frame lands on every video frame. Every completed tap frame is
+//! latched into the session's parameter store (`Layer::Track`) — the project's
+//! `tap_modulators` drive registry parameters, and therefore the picture — and its eight
+//! `AudioEvent`s go to the project's `audio` trigger rows at the run's `--quantise`. The tap
+//! never reads the post-mix frame: a tap on the output would include the generated shape and
+//! modulate itself. A run with no `--music` has no live music input, so the tap is idle.
+//!
 //! # While the transport is stopped
 //!
 //! `frame_now` is `None` until the clock is running (a MIDI clock that has not locked, or a
@@ -82,6 +93,7 @@ use owb_control::midi_live::MidirSource;
 use owb_core::frame::Frame;
 use owb_graph::Registry;
 use owb_project::{parse_project, prepare_project, ClockSource, Quantise, Session};
+use owb_react::TapPump;
 
 use super::args::{
     option_value, parse_bpm, parse_finite, parse_frames_between, parse_seconds, Fail,
@@ -496,6 +508,10 @@ struct Outcome {
     dry: bool,
     /// Device the frames went to, when a device was opened.
     device: Option<String>,
+    /// Tap frames the music bed delivered (0 without `--music`).
+    tap: u64,
+    /// `audio` trigger rows the tap stream fired (the control log's audio entries).
+    tap_fires: u64,
 }
 
 impl Outcome {
@@ -521,8 +537,27 @@ impl Outcome {
         if let Some(device) = &self.device {
             line.push_str(&format!(" on {device}"));
         }
+        if self.tap > 0 {
+            line.push_str(&format!(
+                ", tap {} frame{}, {} audio fire{}",
+                self.tap,
+                plural(self.tap),
+                self.tap_fires,
+                plural(self.tap_fires)
+            ));
+        }
         line
     }
+}
+
+/// How many `audio` trigger rows the run's tap stream fired (the control log's audio
+/// entries; `0` without `--music`).
+fn audio_fires(session: &Session) -> u64 {
+    session
+        .control_log()
+        .iter()
+        .filter(|event| event.source == "audio")
+        .count() as u64
 }
 
 /// `""` for one, `"s"` for everything else.
@@ -911,6 +946,8 @@ impl RunInfo {
             seconds: 0.0,
             dry,
             device: None,
+            tap: 0,
+            tap_fires: 0,
         }
     }
 }
@@ -1003,9 +1040,18 @@ fn dry_run(
     // The bed loads before the header: an unreadable `--music` prints no header.
     let music = load_music(args, DEFAULT_FS)?;
     let gains = mix_gains(args);
+    // The live music input for the tap: the bed itself, pre-mix, one tap frame per video
+    // frame (`TapPump::for_frames`).
+    let mut tap = music
+        .as_ref()
+        .map(|_| TapPump::for_frames(DEFAULT_FS, info.n));
     let _ = writeln!(out, "{}", info.header(args, "dry run (no device)"));
     if let Some(bed) = &music {
         let _ = writeln!(out, "{}", music_line(args, bed, gains));
+        let _ = writeln!(
+            out,
+            "owb project play: audio tap on the music bed (one tap frame per video frame)"
+        );
     }
 
     let mut reporter = Reporter::new(info.bar_beats, &info.cue_names, &info.cue_starts);
@@ -1016,6 +1062,14 @@ fn dry_run(
     // one whole step per frame; the internal transport ignores the `now_secs` argument.
     session.advance_internal(dt * 0.5);
     for k in 0..frames {
+        // The music slice for frame k is the tap's input too (pre-mix), pushed before the
+        // frame renders so a latched modulator drives this frame's picture.
+        if let (Some(pump), Some(bed)) = (tap.as_mut(), music.as_ref()) {
+            let frames = pump
+                .push(session, bed.frame(k, info.n), 2, args.quantise.quantise())
+                .map_err(|err| Fail::failed(format!("cannot tap the music bed: {err}")))?;
+            outcome.tap += frames.len() as u64;
+        }
         // Produce frame k at the centre of its span; the transport is stepped by the session
         // (`advance_internal` below), so the wall-clock argument is not read.
         match session.frame_now(0.0) {
@@ -1038,6 +1092,7 @@ fn dry_run(
     outcome.seconds = frames as f64 * dt;
     outcome.bars = reporter.bars;
     outcome.cue_changes = reporter.cue_changes;
+    outcome.tap_fires = audio_fires(session);
     let _ = writeln!(out, "{}", outcome.line());
     Ok(outcome)
 }
@@ -1077,6 +1132,7 @@ fn live_run(
     // before any device is opened or a header is printed.
     let music = load_music(args, fs)?;
     let gains = mix_gains(args);
+    let mut tap = music.as_ref().map(|_| TapPump::for_frames(fs, n));
 
     // Inputs first (no output yet): a dead MIDI port never opens the device, and a dead
     // device never leaves a header behind.
@@ -1116,6 +1172,10 @@ fn live_run(
     );
     if let Some(bed) = &music {
         let _ = writeln!(out, "{}", music_line(args, bed, gains));
+        let _ = writeln!(
+            out,
+            "owb project play: audio tap on the music bed (one tap frame per video frame)"
+        );
     }
 
     let mut reporter = Reporter::new(info.bar_beats, &info.cue_names, &info.cue_starts);
@@ -1156,6 +1216,14 @@ fn live_run(
             last = tick;
         }
         let now = start.elapsed().as_secs_f64();
+        // The tap's input is frame k's bed slice (pre-mix), pushed before the turn renders so
+        // a latched modulator lands on this frame. It never reads the post-mix frame.
+        if let (Some(pump), Some(bed)) = (tap.as_mut(), music.as_ref()) {
+            let frames = pump
+                .push(session, bed.frame(k, n), 2, args.quantise.quantise())
+                .map_err(|err| Fail::failed(format!("cannot tap the music bed: {err}")))?;
+            outcome.tap += frames.len() as u64;
+        }
         let frame = match turn_frame(session, midi.as_mut(), now, args.quantise.quantise()) {
             Ok(frame) => frame,
             Err(err) => {
@@ -1219,6 +1287,7 @@ fn live_run(
     outcome.seconds = k as f64 * dt;
     outcome.bars = reporter.bars;
     outcome.cue_changes = reporter.cue_changes;
+    outcome.tap_fires = audio_fires(session);
     let _ = writeln!(
         out,
         "owb project play: device {device_label}: {played} samples played in {callbacks} \
@@ -1292,7 +1361,10 @@ pub fn run(args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
     use owb_graph::{Graph, Node};
-    use owb_project::{to_project_json, Cue, Oscillation, Project, Transition};
+    use owb_project::{
+        to_project_json, AudioBand, AudioKind, AudioTrigger, Cue, Oscillation, Project, TapFeature,
+        TapModulator, Transition, Trigger, TriggerAction, TriggerOn,
+    };
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// The fixture's frame budget: 1600 samples per frame at 96 kHz is 60 fps.
@@ -2157,6 +2229,82 @@ mod tests {
             w.write_sample((s * scale).round() as i32).unwrap();
         }
         w.finalize().expect("finalise the bed");
+    }
+
+    /// A 96 kHz stereo 24-bit bed with one 2 kHz click burst at `pairs[0]`: the click is
+    /// 1440 samples at 96 kHz (15 ms) with a 4 ms decay, shorter than one 1600-sample video
+    /// frame at 60 fps, so it onsets on its own frame.
+    fn write_click_bed(path: &Path, pairs: usize) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 96_000,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(path, spec).expect("create the bed");
+        let scale = 8_388_608.0f64;
+        let at = 4_000usize;
+        for i in 0..pairs {
+            let mut s = 0.0f64;
+            if i >= at && i < at + 1_440 {
+                let t = (i - at) as f64 / 96_000.0;
+                s = 0.9 * (-t / 0.004).exp() * (2.0 * std::f64::consts::PI * 2_000.0 * t).sin();
+            }
+            let sample = (s * scale).round() as i32;
+            w.write_sample(sample).unwrap();
+            w.write_sample(sample).unwrap();
+        }
+        w.finalize().expect("finalise the bed");
+    }
+
+    #[test]
+    fn live_dry_music_bed_drives_the_tap_modulators_and_audio_rows() {
+        let mut scratch = Scratch::new("livetap");
+        let mut p = project("tapbed");
+        // `fit.margin` (0..=0.5) follows the high-band RMS; a band-scoped high onset row
+        // jumps to the next cue. Both are driven by the music bed, pre-mix.
+        p.tap_modulators = vec![TapModulator {
+            target: "fit.margin".into(),
+            feature: TapFeature::High,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        p.triggers = vec![Trigger::new(
+            TriggerOn::Audio(AudioTrigger {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::High),
+                threshold: 0.05,
+            }),
+            TriggerAction::Next,
+        )];
+        let input = write_project(&mut scratch, &p);
+        let i = input.to_str().unwrap().to_string();
+        let bed = scratch.file("music.wav", "");
+        write_click_bed(&bed, 40 * 1_600);
+        let m = bed.to_str().unwrap().to_string();
+
+        let (text, outcome) = run_ok(&args(&[&i, "--dry", "--frames", "40", "--music", &m]));
+
+        assert_eq!(outcome.tap, 40, "one tap frame per video frame");
+        assert_eq!(
+            outcome.tap_fires, 1,
+            "the band-scoped high onset row fired from the tap stream: {text}"
+        );
+        assert!(
+            text.contains("owb project play: audio tap on the music bed"),
+            "the run reports the tap input: {text}"
+        );
+        assert!(
+            text.contains(", tap 40 frames, 1 audio fire"),
+            "the summary reports the tap stream: {text}"
+        );
+
+        // The same run without --music has no live music input: the tap is idle and the row
+        // never fires.
+        let (text, outcome) = run_ok(&args(&[&i, "--dry", "--frames", "40"]));
+        assert_eq!(outcome.tap, 0);
+        assert_eq!(outcome.tap_fires, 0);
+        assert!(!text.contains("audio tap"), "{text}");
     }
 
     #[test]

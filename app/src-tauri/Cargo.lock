@@ -3066,6 +3066,7 @@ dependencies = [
  "owb-graph",
  "owb-params",
  "owb-project",
+ "owb-react",
  "owb-sim",
  "png 0.17.16",
  "serde",

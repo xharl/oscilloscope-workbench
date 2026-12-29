@@ -95,11 +95,15 @@ use owb_control::clock::{MidiClockFollower, MAX_BPM, MIN_BPM};
 use owb_control::midi::MidiMsg;
 use owb_control::osc::{to_session, OscArg, OscMessage, SessionRoute, SessionRouteError};
 use owb_control::transport::LocalTransport;
+use std::collections::BTreeMap;
+
 use owb_core::frame::Frame;
+use owb_params::Layer;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::ProjectEngine;
 use crate::project::{ParamAction, Project, TriggerAction};
+use crate::tap_mod::{self, TapModulator};
 use crate::trigger::{AudioEvent, ControlEvent, Fire, SceneHook, TriggerEngine};
 
 /// Beats closer than this count as *on* a grid line. Quantising rounds, so a beat that is
@@ -223,6 +227,10 @@ pub struct Session {
     held: Option<f64>,
     /// The action waiting for its quantisation point.
     pending: Option<Pending>,
+    /// Audio-tap modulators installed from the document (`Project::tap_modulators`) or by a
+    /// host through [`Session::set_tap_modulators`]; latched once per tap frame by
+    /// [`Session::latch_tap`] into the parameter store's [`Layer::Track`] row.
+    tap_modulators: Vec<TapModulator>,
 }
 
 impl Session {
@@ -232,6 +240,12 @@ impl Session {
     /// here, so a project that cannot render never produces a session).
     pub fn new(project: Project, clock: ClockSource) -> Result<Self, String> {
         let transport = LocalTransport::new(project.bpm);
+        // The document's tap modulators travel with the project (`Project::tap_modulators`,
+        // `docs/live.md` §tap) and are installed here so every live run (CLI `owb project
+        // play`, the GUI live session, `owb show`, `owb scope`) drives the same mapping.
+        let tap_modulators = project.tap_modulators.clone();
+        tap_mod::validate_tap_modulators(&owb_params::table::registry(), &tap_modulators)
+            .map_err(|err| format!("session: {err}"))?;
         let engine = ProjectEngine::new(&project)?;
         let triggers = TriggerEngine::new(&project);
         Ok(Self {
@@ -244,6 +258,7 @@ impl Session {
             override_cue: None,
             held: None,
             pending: None,
+            tap_modulators,
         })
     }
 
@@ -319,6 +334,79 @@ impl Session {
     /// next lower layer resolves for each id again.
     pub fn clear_track_params(&mut self) {
         self.triggers.clear_track_params();
+    }
+
+    // ---- tap modulators ----------------------------------------------------------------
+
+    /// Install the tap modulators [`Session::latch_tap`] drives.
+    ///
+    /// The list is validated against the registry (`tap_mod::validate_tap_modulators`): an
+    /// unknown or blank target and a non-finite `amount` / `offset` are rejected and the
+    /// previously installed list is left untouched. An empty list is allowed. A session
+    /// built from a document starts with that document's `tap_modulators`.
+    pub fn set_tap_modulators(&mut self, modulators: Vec<TapModulator>) -> Result<(), String> {
+        tap_mod::validate_tap_modulators(self.triggers.params().registry(), &modulators)?;
+        self.tap_modulators = modulators;
+        Ok(())
+    }
+
+    /// The installed tap modulators, in latch order.
+    pub fn tap_modulators(&self) -> &[TapModulator] {
+        &self.tap_modulators
+    }
+
+    /// Latch one audio-tap frame into the parameter store's modulator slot
+    /// ([`Layer::Track`]).
+    ///
+    /// The tap frame cadence is the lock: the caller calls `latch_tap` once per tap frame
+    /// (the live runs feed it from the music input, the replay from the WAV); modulated
+    /// parameters change only when a new frame is latched, never mid-frame, and the next
+    /// [`Session::frame_now`] renders with the new values. No wall clock and no allocation
+    /// once the modulator list is set (the borrowed slice is iterated; its target ids are
+    /// borrowed, never cloned). A non-finite or out-of-range feature is sanitised
+    /// (`!finite -> 0.0`, then clamped to `0..=1`); each modulator resolves its target
+    /// `ParamSpec` from the registry and writes
+    /// `tap_mod::modulated_value(spec.min, spec.max, offset, amount, feature)` through
+    /// [`Session::set_track_param`]. Returns how many values were written; with no
+    /// modulators it is a no-op returning `Ok(0)`.
+    ///
+    /// # Errors
+    ///
+    /// `Err` when a target is no longer in the registry (cannot happen through
+    /// [`Session::set_tap_modulators`]) or a write is refused.
+    pub fn latch_tap(
+        &mut self,
+        level: f64,
+        low: f64,
+        mid: f64,
+        high: f64,
+        flux: f64,
+    ) -> Result<usize, String> {
+        if self.tap_modulators.is_empty() {
+            return Ok(0);
+        }
+        let mut written = 0usize;
+        for modulator in &self.tap_modulators {
+            let Some(spec) = self.triggers.params().registry().get(&modulator.target) else {
+                return Err(format!(
+                    "session: tap modulator target {:?} is not in the registry",
+                    modulator.target
+                ));
+            };
+            let feature = modulator.feature_of(level, low, mid, high, flux);
+            let value = tap_mod::modulated_value(
+                spec.min,
+                spec.max,
+                modulator.offset,
+                modulator.amount,
+                feature,
+            );
+            // Disjoint field borrows: `self.triggers` (the store) while the modulator
+            // list is read, so a latch stays allocation-free.
+            self.triggers.set_track_param(&modulator.target, value)?;
+            written += 1;
+        }
+        Ok(written)
     }
 
     /// `true` while the transport is running.
@@ -592,11 +680,60 @@ impl Session {
     }
 
     /// The frame for the current beat, or `None` when the transport has none.
+    ///
+    /// The parameter store's live layers are folded into the engine before the frame is
+    /// rendered ([`Session::apply_param_store`]), so a trigger `param` row or a latched tap
+    /// modulator (`Layer::Track`) drives the picture — the scanned X/Y signal — not just the
+    /// store's readouts.
     pub fn frame_now(&mut self, now_secs: f64) -> Result<Option<Frame>, String> {
         match self.beat_now(now_secs) {
-            Some(beat) => self.engine.frame_at(beat).map(Some),
+            Some(beat) => {
+                self.apply_param_store()?;
+                self.engine.frame_at(beat).map(Some)
+            }
             None => Ok(None),
         }
+    }
+
+    /// Fold every parameter the store holds above its base layer into the engine.
+    ///
+    /// The store's precedence (`Base < Track < Automation < Trigger < Manual`) is resolved
+    /// per id by [`owb_params::ParamStore::resolved`]; the resulting map is handed to
+    /// [`ProjectEngine::apply_param_overrides`], which writes each id into the node slot its
+    /// registry target names and restores the authored value when an id is released. Ids
+    /// with no graph slot (`motion.*`, `look.*`) are ignored by the engine. With nothing
+    /// written above the base layer the call is a no-op (no map, no allocation).
+    ///
+    /// # Errors
+    ///
+    /// `Err` when a plan refuses a write ([`ProjectEngine::apply_param_overrides`]).
+    pub fn apply_param_store(&mut self) -> Result<(), String> {
+        let overrides = self.live_param_overrides();
+        if overrides.is_empty() && self.engine.param_override_ids() == 0 {
+            return Ok(());
+        }
+        self.engine.apply_param_overrides(&overrides)
+    }
+
+    /// Every parameter the store holds above its base layer, resolved through the layer
+    /// precedence (`Base < Track < Automation < Trigger < Manual`), keyed by registry id.
+    ///
+    /// This is the one map a consumer folds into an engine
+    /// ([`ProjectEngine::apply_param_overrides`]): [`Session::apply_param_store`] uses it for
+    /// the session's own engine and a show's scene engines read it for theirs. Ids with no
+    /// non-base write are absent (the graph's authored value is not overridden).
+    pub fn live_param_overrides(&self) -> BTreeMap<String, f64> {
+        let params = self.triggers.params();
+        let mut overrides: BTreeMap<String, f64> = BTreeMap::new();
+        for spec in params.registry().specs() {
+            if Layer::ALL
+                .iter()
+                .any(|layer| *layer != Layer::Base && params.is_present(*layer, spec.id))
+            {
+                overrides.insert(spec.id.to_string(), params.resolved(spec.id));
+            }
+        }
+        overrides
     }
 
     /// Beat, cue, position in the cue, project length and tempo — the status line's data.
@@ -1000,6 +1137,7 @@ mod tests {
         AudioBand, AudioKind, AudioTrigger, Cue, CueRef, ParamAction, ParamCurve, Scene,
         Transition, Trigger, TriggerOn,
     };
+    use crate::tap_mod::TapFeature;
     use owb_control::osc::{decode, encode};
     use owb_graph::{Graph, Node};
     use std::sync::{Arc, Mutex};
@@ -2543,6 +2681,136 @@ mod tests {
             session.override_cue(),
             before,
             "a refused fire changes nothing"
+        );
+    }
+
+    /// A one-oscillation project whose graph has a `fit` node: `fit.margin` (0..=0.5) has a
+    /// graph slot, so a tap modulator or a `param` row on it changes the scanned frame.
+    fn margin_project() -> Project {
+        let mut p = Project::new("margin-test");
+        p.bpm = 120.0;
+        p.meter = [4, 4];
+        p.oscillations = vec![Oscillation::new("a", graph("A"))];
+        p.cues = vec![cue("a", 4.0)];
+        p
+    }
+
+    #[test]
+    fn session_installs_the_documents_tap_modulators_and_latches_them() {
+        let mut p = margin_project();
+        p.tap_modulators = vec![TapModulator {
+            target: "fit.margin".into(),
+            feature: TapFeature::Low,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let mut session = Session::new(p, ClockSource::Internal).expect("the project loads");
+        assert_eq!(
+            session.tap_modulators().len(),
+            1,
+            "Session::new installs Project::tap_modulators"
+        );
+
+        // feature 1.0 -> the spec maximum, 0.0 -> the minimum (the modulated_value rule).
+        assert_eq!(
+            session.latch_tap(0.0, 1.0, 0.0, 0.0, 0.0).expect("latch"),
+            1
+        );
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.5)
+        );
+        assert_eq!(
+            session.latch_tap(0.0, 0.0, 0.0, 0.0, 0.0).expect("latch"),
+            1
+        );
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.0)
+        );
+
+        // The list can be replaced (validated) and emptied; an empty list latches nothing.
+        session
+            .set_tap_modulators(Vec::new())
+            .expect("an empty list is valid");
+        assert_eq!(
+            session.latch_tap(0.0, 1.0, 0.0, 0.0, 0.0).expect("no-op"),
+            0
+        );
+        assert!(session
+            .set_tap_modulators(vec![TapModulator {
+                target: "nope.id".into(),
+                feature: TapFeature::High,
+                amount: 1.0,
+                offset: 0.0,
+            }])
+            .is_err());
+    }
+
+    #[test]
+    fn a_latched_tap_modulator_drives_the_rendered_frame_and_hands_it_back() {
+        let mut p = margin_project();
+        p.tap_modulators = vec![TapModulator {
+            target: "fit.margin".into(),
+            feature: TapFeature::Low,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let mut session = Session::new(p, ClockSource::Internal).expect("the project loads");
+        session.transport_start(0.0);
+
+        // The document's own margin (0.08) is the frame before any tap frame is latched.
+        let base = session
+            .frame_now(0.0)
+            .expect("the frame renders")
+            .expect("the transport is playing");
+        session.latch_tap(0.0, 1.0, 0.0, 0.0, 0.0).expect("latch");
+        let driven = session
+            .frame_now(0.0)
+            .expect("the frame renders")
+            .expect("the transport is playing");
+        assert_ne!(
+            base.xy, driven.xy,
+            "a latched tap modulator changes the scanned picture"
+        );
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.5)
+        );
+
+        // Releasing the track layer hands the authored value back: the frame is the base
+        // frame again, sample for sample.
+        session.clear_track_params();
+        let released = session
+            .frame_now(0.0)
+            .expect("the frame renders")
+            .expect("the transport is playing");
+        assert_eq!(
+            base.xy, released.xy,
+            "clearing the Track layer restores the graph's own parameter"
+        );
+    }
+
+    #[test]
+    fn a_param_trigger_row_drives_the_rendered_frame() {
+        let mut p = margin_project();
+        let mut action = ParamAction::new("fit.margin");
+        action.value = Some(0.4);
+        p.triggers = vec![trigger(TriggerOn::Note(70), TriggerAction::Param(action))];
+        let mut session = Session::new(p, ClockSource::Internal).expect("the project loads");
+        session.transport_start(0.0);
+        let base = session.frame_now(0.0).expect("renders").expect("playing");
+
+        // Now: the row lands on the next beat query and the frame follows it.
+        session.on_midi(&note_on(70), 0.0, Quantise::Now);
+        let driven = session.frame_now(0.0).expect("renders").expect("playing");
+        assert_ne!(
+            base.xy, driven.xy,
+            "a param row changes the scanned picture"
+        );
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.4)
         );
     }
 }

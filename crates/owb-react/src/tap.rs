@@ -47,13 +47,19 @@
 //! high   = clamp(sqrt((1/N) Σ high[n]^2),   0, 1)
 //! ```
 //!
-//! **Flux** — positive band-energy flux over the three emitted band RMS values `e_b`
-//! (`b` in `low`, `mid`, `high`), with `e_prev` the previous frame's value and `0` before the
-//! first frame:
+//! **Flux** — positive band-energy flux per band: for each band `b` in `low`, `mid`, `high`
+//! (`e_b` the emitted band RMS, `e_prev_b` the previous frame's value, `0` before the first
+//! frame):
 //!
 //! ```text
-//! flux = Σ_b max(0, e_b - e_prev_b)                    in 0..3, same units as the RMS values
+//! low_flux  = max(0, low  - prev_low)                  in 0..1, same units as the RMS values
+//! mid_flux  = max(0, mid  - prev_mid)                  in 0..1
+//! high_flux = max(0, high - prev_high)                 in 0..1
+//! flux      = low_flux + mid_flux + high_flux          in 0..3 (the full-band sum)
 //! ```
+//!
+//! The per-band values are what the audio bridge turns into band-scoped onset events
+//! (`owb_react::bridge`); `flux` is their sum, kept as the full-band onset reading.
 //!
 //! **Running mean** — the mean of the last `K = min(window_frames, frames seen)` flux
 //! values, *including the current frame's flux*:
@@ -240,8 +246,15 @@ pub struct TapFrame {
     pub mid: f64,
     /// High band RMS (mono mix minus the low-pass at `band_edges_hz[2]`), clamped `0..1`.
     pub high: f64,
-    /// Positive band-RMS flux: `Σ max(0, band - band_prev)` over the three bands, `0..3`.
+    /// Positive band-RMS flux: `Σ max(0, band - band_prev)` over the three bands, `0..3`
+    /// (`low_flux + mid_flux + high_flux`).
     pub flux: f64,
+    /// Low-band positive flux `max(0, low - prev_low)`, `0..1`.
+    pub low_flux: f64,
+    /// Mid-band positive flux `max(0, mid - prev_mid)`, `0..1`.
+    pub mid_flux: f64,
+    /// High-band positive flux `max(0, high - prev_high)`, `0..1`.
+    pub high_flux: f64,
     /// True when the flux beat the adaptive threshold (`flux > onset_ratio × mean` and
     /// `flux > ONSET_FLOOR`) outside the 2-frame refractory. Quantised to the frame grid:
     /// the event lands on the frame containing the attack's flux peak, i.e. within ±1 frame
@@ -486,10 +499,12 @@ impl Tap {
         self.acc_peak = 0.0;
         self.acc_count = 0;
 
-        // Positive band-RMS flux against the previous frame (0 before the first frame).
-        let flux = (low - self.prev_low).max(0.0)
-            + (mid - self.prev_mid).max(0.0)
-            + (high - self.prev_high).max(0.0);
+        // Positive band-RMS flux per band against the previous frame (0 before the first
+        // frame); the full-band flux is their sum.
+        let low_flux = (low - self.prev_low).max(0.0);
+        let mid_flux = (mid - self.prev_mid).max(0.0);
+        let high_flux = (high - self.prev_high).max(0.0);
+        let flux = low_flux + mid_flux + high_flux;
         self.prev_low = low;
         self.prev_mid = mid;
         self.prev_high = high;
@@ -548,6 +563,9 @@ impl Tap {
             mid,
             high,
             flux,
+            low_flux,
+            mid_flux,
+            high_flux,
             onset,
             tempo_bpm: self.tempo_bpm,
             phase_01: phase,

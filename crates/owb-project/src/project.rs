@@ -865,6 +865,15 @@ pub struct Project {
     /// existed. See [`Project::automation_at`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automation: Vec<AutoMove>,
+    /// Audio-tap modulators of the live show (`docs/live.md` §tap, [`crate::tap_mod`]):
+    /// registry parameters driven by the live music tap, one `{ target, feature, amount,
+    /// offset }` row each. They live in the `.owb` document so a designed mapping survives
+    /// save/load, and the live runs (CLI `owb project play`, the GUI live session,
+    /// `owb show`) install them on the session and latch them once per tap frame onto the
+    /// registry's `Layer::Track`. An absent or empty list writes no key, so existing
+    /// projects round-trip byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_modulators: Vec<crate::tap_mod::TapModulator>,
 }
 
 impl Project {
@@ -882,6 +891,7 @@ impl Project {
             cues: Vec::new(),
             triggers: Vec::new(),
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         }
     }
 
@@ -1015,6 +1025,11 @@ impl Project {
         if self.clock.trim().is_empty() {
             return Err("clock must name a source (e.g. \"internal\")".to_string());
         }
+        crate::tap_mod::validate_tap_modulators(
+            &owb_params::table::registry(),
+            &self.tap_modulators,
+        )
+        .map_err(|err| format!("project {:?}: {err}", self.name))?;
 
         for (i, osc) in self.oscillations.iter().enumerate() {
             osc.validate()?;
@@ -1723,6 +1738,60 @@ mod tests {
         let back = parse_project(&json).expect("to_project_json's own output parses");
         assert_eq!(back, project);
         assert_eq!(to_project_json(&back).unwrap(), json);
+    }
+
+    #[test]
+    fn project_tap_modulators_round_trip_and_validate() {
+        use crate::tap_mod::{TapFeature, TapModulator};
+
+        let mut p = demo();
+        p.tap_modulators = vec![
+            TapModulator {
+                target: "fit.margin".into(),
+                feature: TapFeature::Low,
+                amount: 0.5,
+                offset: 0.25,
+            },
+            TapModulator {
+                target: "xform.sx".into(),
+                feature: TapFeature::Flux,
+                amount: 1.0,
+                offset: 0.0,
+            },
+        ];
+        let json = to_project_json(&p).expect("the project serialises");
+        assert!(json.contains("\"tap_modulators\""), "{json}");
+        assert!(json.contains("\"feature\": \"low\""), "{json}");
+        assert!(json.contains("\"feature\": \"flux\""), "{json}");
+        let back = parse_project(&json).expect("the document parses back");
+        assert_eq!(back, p, "the modulator list survives save/load");
+        assert_eq!(to_project_json(&back).unwrap(), json);
+
+        // An empty list writes no key: existing projects round-trip byte-identically.
+        let json = to_project_json(&demo()).unwrap();
+        assert!(!json.contains("tap_modulators"), "{json}");
+
+        // An unknown target is a document error naming the project and the row.
+        let mut bad = demo();
+        bad.tap_modulators = vec![TapModulator {
+            target: "nope.id".into(),
+            feature: TapFeature::High,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let err = bad.validate().expect_err("an unknown target is refused");
+        assert!(err.contains("unknown parameter id \"nope.id\""), "{err}");
+        assert!(err.contains("project \"set-1\""), "{err}");
+
+        // A non-finite amount is refused too.
+        let mut bad = demo();
+        bad.tap_modulators = vec![TapModulator {
+            target: "fit.margin".into(),
+            feature: TapFeature::Low,
+            amount: f64::NAN,
+            offset: 0.0,
+        }];
+        assert!(bad.validate().is_err());
     }
 
     #[test]
