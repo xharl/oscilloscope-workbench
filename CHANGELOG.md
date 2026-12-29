@@ -23,6 +23,16 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **SEQ's nameplate LCD and `RACK │ SEQ` rocker sat a keycap off the Rack's, and the live
+  config drop-downs clipped their option text** — the Rack header key cluster is
+  `rocker · OPEN · SAVE · RENDER · STAGE · RESET · DEV` (7 slots) while SEQ had 6 (no
+  `RESET`), and the LCD slot is centred in the space left between the brand and that cluster:
+  one keycap narrower moved the LCD ~30 px and the rocker one keycap left on SEQ. SEQ now
+  carries an invisible `RESET` slot (`#seqResetSlot`, `visibility: hidden`, not focusable) so
+  both clusters are the same width and the LCD and rocker line up across surfaces. On the live
+  config selects (`#wbClock`, `#wbMidiPort`, `#wbQuantise`, `#wbDevice`) the `9.5px/1` type
+  made the open list's rows 9.5 px tall and clipped the glyphs' lower half; the controls get a
+  `1.35` line box and the option rows `11.5px/1.6` (`app/web/show.css`).
 - **Rack preview froze while modulating a 3D-transform (or any signal-class) knob during
   playback** — `fastSeek` was suppressed while the transport ran (`fastSeek: !playing && …` in
   `buildPreviewSnapshot`, `app/web/app.js`), so every drag tick rebuilt the Rack graph and the
