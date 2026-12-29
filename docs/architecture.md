@@ -1,7 +1,12 @@
 # Oscilloscope Animation Workbench — Architectural Design
 
 Status: **design reference — the code has since been built** (see `README.md` for the current
-state). Date: 2026-12-24.
+state). Date: 2026-12-24; revised 2026-12-29.
+
+The 2026-12-29 pass brought this document in line with the open design issues (#35–#51):
+where this text and an issue disagree, the issue is authoritative (error budget #1, the GPU
+live path, budget allocation, ordering, morph plan keying, the OSC namespace, latency,
+recording). The CLAP plugin route is retired — external control is protocol-level (§16).
 Grounding: the `oscilloscope-imaging` research notes (01–05, 47 sources) and the companion
 `oscilloscope-math` dataset's `numbers.json` (all numbers quoted below come from there).
 
@@ -14,8 +19,8 @@ warps and morphing between geometries**. Modular graph of generators/ops; real-t
 interactive editing; offline render to WAV that is bit-identical in structure to the live
 stream.
 
-Non-goals v1: DAW, plugin hosting, raster video, hidden-line removal, audio-reactive
-modulation.
+Non-goals v1: DAW, plugin hosting (no CLAP/VST plugin — external control is protocol-level,
+§16), raster video, hidden-line removal, audio-reactive modulation.
 
 ## 2. Constraints that drive every decision
 
@@ -25,7 +30,7 @@ modulation.
 | Bandwidth budget B/fps harmonics; corner rounding r_min = L·fps/(2πB) | 333 harmonics @20k/60; ≈0.48 mm on a 10 cm screen (L=10 screens) | Geometry simplification and sample-rate choice are the levers for sharpness. |
 | Brightness = energy per unit length | constant speed = constant brightness; dwell = grey | Scanner must **arc-length resample**; speed profile is a style parameter, not an optimisation. |
 | Raster is not viable at audio rates | 48k/60 → M ≤ 20 px/side (Nyquist) | Vector-first tool; raster only as a special effect. |
-| Error budget #1: L/R skew/phase | 1 sample @48k = 7.5° @1 kHz → 0.877 minor/major | **Sample-synchronous stereo path is mandatory.** No OS mixer resampling; exclusive/ASIO/JACK; never resample channels independently. |
+| Error budget #1: L/R skew/phase | 1 sample @48k = 7.5° @1 kHz → 0.877 minor/major | **Sample-synchronous stereo path is the target.** Never resample channels independently. Shared-mode OS mixing resamples; an exclusive-mode sink is requested where the device allows it (#41) and the mode in use is reported. |
 | Error budget #2: AC coupling | 15.9 Hz corner → 15° @60 Hz, droop, no sub-audio motion | DC-coupled output assumed; device profile carries the coupling flag; preview simulates it. |
 | ZOH droop @20 kHz | −2.64 dB @48k; −0.63 dB @96k | **Default fs = 96 kHz.** |
 | Z blanking | Keysight: EXT TRIG = Z (>1.4 V blanks); analog scopes: front Z input | Blanking strategy is **per device**: Z channel / fast retrace / route along ink. |
@@ -46,12 +51,16 @@ BUILD PLANE    (frame builder / worker pool)               soft real-time, 16.7 
 SINK PLANE     two interchangeable consumers of the same Frame stream
    ├─ VirtualScope (default — no hardware owned yet)
    │     analog model → beam/phosphor → image
-   │     headless CPU (golden tests) or GPU (live view, may drop frames)
+   │     CPU composite (the oracle and the live view; a GPU fast path is a later optimisation, #45)
    └─ AudioDevice (later): audio callback → crossfade → gain/limiter → DAC → real scope
 ```
 
 Rule: **the audio callback is a jukebox, not a synth.** All DSP state lives in the builder;
 the callback copies, ramps, limits, writes.
+
+One builder, one frame stream: the preview and the audio sink are two consumers of the same
+frames. (The live Rack currently renders the graph twice, one producer per consumer, with two
+tubes that can disagree — a defect against this contract, #36.)
 
 ## 4. Core data model
 
@@ -63,6 +72,9 @@ the callback copies, ramps, limits, writes.
   **timeline is beat position** from a `TimeSource` — internal tempo map by default, where
   beat is a function of frame index, external sync in §16. Animation parameters are
   functions of timeline position, never wall-clock.
+- Rate: the output device's rate is negotiated **before** the frame is built (`N = fs_device /
+  fps`, pre-filter at the real rate); a producer-side resampler is kept only for a device
+  that refuses the rate, and the fallback is reported (#39).
 - Asset: `.oscvec` — immutable vector asset (strokes + metadata), keyed by
   `hash(source bytes, importer version, params)`.
 - Project: JSON — graph, params, keyframes, device profile, asset refs.
@@ -93,16 +105,15 @@ Evaluation: topological, memoised on `(input version, param version)`. Static su
 cost 0 per frame. Ordering is solved on shape-version change and cached; animated geometry
 keeps the previous stroke order (stable ids) to avoid per-frame stroke swaps.
 
-Plugin path (later, optional): WASM modules over the same typed-port contract.
-v1: built-in Rust modules + registry.
+WASM user modules (later, optional) over the same typed-port contract; v1: built-in Rust
+modules + registry.
 
 ## 6. Scheduling and the real-time contract
 
 - `FrameClock`: fs (default 96 000), fps (default 60) → N = 1600. Timeline advances exactly
   N samples per frame.
-- `TimeSource` (§16): internal by default; external = MIDI clock, MTC, Ableton Link, host
-  transport (plugin). Frames stay N samples; a transport snapshot (beat, tempo, playing) is
-  read per frame.
+- `TimeSource` (§16): internal by default; external = MIDI clock, MTC, Ableton Link. Frames
+  stay N samples; a transport snapshot (beat, tempo, playing) is read per frame.
 - Builder is deadline-driven, fills the ring to depth (8–16 frames ≈ 130–270 ms lookahead).
   A frame must be committed ≥ 2 frames before it is played.
 - Starvation: repeat the last valid frame, bump an underrun counter, surface it in the UI.
@@ -119,15 +130,24 @@ v1: built-in Rust modules + registry.
 
 Input: Shape (all strokes merged), N, style. Steps:
 
-1. **Order** strokes (NN + 2-opt over endpoints; cached; stable ids).
+1. **Order** strokes — a cyclic tour: nearest-neighbour + 2-opt priced on the closed tour (the
+   closing edge counts), stroke reversal allowed, Or-opt/3-opt at plan time as the target
+   (#38); cached; stable ids. G-code keeps `order = preserve`.
 2. **Close the loop** — a frame is a cycle; the closing move is a budgeted retrace.
-3. **Allocate**: g blank samples per transition; N′ = N − Σg distributed over strokes
-   ∝ length × weight; deterministic rounding (no drift).
-4. **Arc-length resample**: s_k = k·Lᵢ/nᵢ, linear within segments, optional Catmull-Rom.
+3. **Allocate**: g blank samples per transition, sized by jump distance rather than a
+   constant (`ceil(d·fs/v_max)` with a minimum, #38); N′ = N − Σg distributed over strokes
+   **by geometric error** — vertices and high curvature get more, straight runs fewer (#44);
+   the `length` and `time-weight` (∝ length × weight) modes remain selectable; deterministic
+   rounding (no drift). When strokes cannot each get a usable share, the frame **reports the
+   depleted budget** instead of silently starving them (#47).
+4. **Arc-length resample**: s_k = k·Lᵢ/nᵢ, linear within segments, optional Catmull-Rom. A
+   closed stroke closes: its last sample sits one step from its start and the loop's final
+   arc is drawn (#43).
 5. **Speed profile**: constant by default; per-stroke easing gives dwell = brightness.
 6. **Transitions**: Z blank (k samples, Z=0) or fast jump.
 7. **Pre-filter / slew limit**: LP ≈ 0.4 fs or bounded curvature; zero-phase offline,
-   causal + delay-compensated live; one extra sample at kinks.
+   causal + delay-compensated live; **circular over a closed stroke** and never a whole-frame
+   rescale (#43); one extra sample at kinks.
 8. Emit `Frame`.
 
 Seam rule: because every frame is closed, sample N−1 → 0 is a real path segment, not a
@@ -138,8 +158,11 @@ source).
 
 - Sample-rate modules run in the builder and keep state across frames (delay, filters).
 - Output chain (replayed offline): per-channel trim, optional DC-block (default OFF when
-  the device is DC-coupled), limiter, channel map, polarity flip, optional skew
-  compensation.
+  the device is DC-coupled), stereo-linked limiter (one gain for X and Y — independent
+  clipping shears the path, #40), channel map, polarity flip, optional skew compensation.
+- The channel map routes Z (and optionally an ILDA-style RGB set) to channels beyond the
+  stereo pair where the device offers them (#48); the sink reports how many channels it
+  opened.
 - Z: generated from the blanking mask; ignored when the device has no Z (scanner falls
   back to fast retrace).
 - Device profile fields: backend (ASIO / WASAPI-excl / CoreAudio / ALSA / JACK), fs,
@@ -154,11 +177,13 @@ source).
 
 - 2D is `z = 0`; there is no separate 2D type. The scanner reads XY only; unprojected 3D
   (z present without a Project node) is flagged in the UI and drawn as the XY projection.
-- `weight` is a **time weight**: the scan budget allocates ∝ length × weight. Default 1
-  (constant speed). A G-code feed sets `weight = 1/feed`, so the scope replays the real
-  machine timing — rapids become fast dim jumps, cuts draw at cutting speed.
-  The scanner gains an `allocation` parameter: `length` (default) | `time-weight` | `uniform`,
-  and an `order` parameter: `solve` (TSP) | `preserve` (as imported).
+- `weight` is a **time weight**: the scan budget allocates ∝ length × weight in the
+  `time-weight` allocation mode. Default 1 (constant speed). A G-code feed sets
+  `weight = 1/feed`, so the scope replays the real machine timing — rapids become fast dim
+  jumps, cuts draw at cutting speed. The scanner's `allocation` parameter is `geometric`
+  (default — allocate by geometric error: vertices and high curvature over straight runs,
+  #44) | `length` | `time-weight` | `uniform`, and its `order` parameter is `solve` (TSP) |
+  `preserve` (as imported).
 - `group` = layer / tool / shell identity (DXF layer, SVG group, G-code tool, STL shell).
   `SelectByGroup` filters; `Style` can assign weights per group.
 - Assets immutable, content-hash cached (`.oscgeo`), importer version + parameters stored.
@@ -194,9 +219,10 @@ All parameterisable by modulators (functions of frame index):
 - **Morph** — two Geo inputs + `t` → interpolated Geo. Correspondence plan built once and
   cached: stroke matching → equal point count by arc-length resampling → start-point and
   direction alignment → optional Procrustes (scale/rotate/translate) → unmatched strokes
-  collapse to a point. Modes: `pair` (same topology), `auto` (nearest-centroid matching,
-  default), `single` (concatenate each side into one stroke first). Plan tied to both input
-  versions; 3D morph is the same in R³.
+  collapse to a point. Modes: `pair` (same topology), `auto` (exact assignment on a
+  composite cost, default, #42), `single` (concatenate each side into one stroke first). The
+  plan is keyed on the topology of both inputs (it survives a rigid transform of an input,
+  #42); 3D morph is the same in R³.
 - **Fit / Align** — bbox fit to frame, centre, equal aspect.
 - **Extrude / Revolve** (later) — 2D → 3D wireframe.
 - **SelectByGroup / Style** — filter layers, assign weights (e.g. brighten a tool).
@@ -221,7 +247,9 @@ device would; nothing above the sink changes when a real scope is added later.
 ### 10.1 Two sinks, one frame contract
 
 - `VirtualScope` (default): frames → analog model → beam/phosphor → image.
-- `AudioDevice` (cpal, later): frames → sample-synchronous stereo (ASIO/WASAPI-exclusive).
+- `AudioDevice`: frames → the output sink; sample-synchronous stereo where the backend
+  allows it (an exclusive-mode sink or ASIO behind a device option; shared mode is a
+  reported fallback, #41) at the negotiated device rate (§4).
 - Clock: real-time throttled (live view) or free-running (offline render); builder is
   oblivious. The simulator can also read a **WAV file** (any stereo audio → image) to
   validate the renderer independently of the generator stack.
@@ -278,9 +306,19 @@ Numeric probe: peak, slew, DC offset, seam jump, travel length, budget.
 
 ### 10.7 Determinism and cost
 
-- Headless CPU path: float64, fixed summation order → golden PNG regression; CLI
-  `render <asset> --profile <p> --fs 96000 --fps 60 --out frame.png`.
-- Live path: GPU (ping-pong FBO, same math spec), decoupled, may drop frames.
+- Headless CPU path: float64, fixed summation order → golden PNG regression, gated by the
+  look version carried in the golden manifest (#53); CLI `render <asset> --profile <p> --fs
+  96000 --fps 60 --out frame.png`. Cross-platform byte equality is not guaranteed while the
+  tone-map and sRGB tables are built from libm `exp`/`pow` — the tables must be pinned or
+  frozen for that (#46).
+- Live path: the same CPU composite (the oracle *is* the preview) at the preview raster; a
+  GPU fast path is a later optimisation of the composition passes only — beam deposit stays
+  on the CPU in f64 — validated against the CPU oracle within 1–2 LSB (#45).
+- The phosphor is a leaky integrator: for a signal whose frame repeats every `dt` the
+  steady state has a closed form per phosphor component (`a∞ = E/(1 − λ)`), so a looping
+  preview is a pure function of the current frame plus one scalar per component — no replay
+  from frame 0. Replay stays the fallback for aperiodic timelines, and the tube can be
+  checkpointed and restored (#37).
 - 1600–3200 segment splats + one decay pass over a 1 Mpx float buffer ≈ ms; never blocks
   the builder or the audio sink.
 
@@ -297,11 +335,11 @@ arrives, run the note-05 §2 protocol, re-fit the profile, and diff.
 | SVG/text import | on asset change | ms | import pool, cached |
 | Raster trace | once | 10–500 ms | import pool |
 | Shape ops / merge (1–10k pts) | per frame if animated | µs | pure |
-| Stroke ordering (~100 strokes) | on geometry change | <1 ms | cached, frozen while morphing |
+| Stroke ordering | plan time (geometry change) | budgeted per fixture (500 / 1 000 / 5 000 strokes) against naive travel — #38 | cached, frozen while morphing |
 | Arc-length resample + scan (1600–3200 pts) | per frame | <100 µs | branch-light, SIMD-able |
 | DSP chain (biquads) | per frame | µs | stateful in builder |
 | Audio callback | per device block | memcpy + ramp + clip | no alloc, no lock |
-| Preview sim | per display frame | GPU | decoupled |
+| Preview sim | per display frame | CPU composite; GPU fast path later (#45) | decoupled |
 
 Instrumentation: per-node ms/frame (avg, max), headroom bar against 16.7 ms, underrun
 counter. Target: typical graph < 20 % of budget at 96k/60.
@@ -310,16 +348,16 @@ counter. Target: typical graph < 20 % of budget at 96k/60.
 
 **Rust core + Tauri v2 UI (web front end, WebGL preview).**
 
-- Rust: RT-safety by construction (no GC, no hidden allocations), `cpal` for
-  ASIO/WASAPI-exclusive/CoreAudio/ALSA/JACK, SIMD; importers via `usvg`/`resvg`,
-  `ttf-parser` + `rustybuzz`, `image` + marching squares, `obj`/`gltf`, `hound`; `nih-plug`
-  later for a VST3/CLAP wrapper of the same core.
+- Rust: RT-safety by construction (no GC, no hidden allocations), `cpal` for CoreAudio /
+  ALSA / WASAPI shared mode, SIMD; importers via `usvg`/`resvg`, `ttf-parser` +
+  `rustybuzz`, `image` + marching squares, `obj`/`gltf`, `hound`. `cpal` has no exclusive
+  WASAPI mode: an exclusive / ASIO sink sits behind the same sink trait as a separate
+  backend (#41).
 - Tauri: node canvas and preview in web tech iterate faster; IPC payload is tiny
   (1600 pts × 8 B = 12.8 KB/frame → 768 KB/s at 60 fps).
 - Rejected: Python (GIL/GC unsafe for RT; fine for offline experiments only);
   browser-only (no ASIO/JACK, OS resampling breaks error-budget #1); C++/JUCE (viable,
   heavier — only wins if a VST is the primary form factor).
-- Plugin route (later): `nih-plug` wrapper; same builder + ring model.
 
 ## 13. Repo layout (proposed; not created)
 
@@ -335,10 +373,12 @@ oscilloscope-workbench/
   tests/           golden frames, seam, determinism
 ```
 
-As built (2026-12-25): twelve crates — `owb-core`, `owb-sim`, `owb-scan`, `owb-import`,
-`owb-geom`, `owb-dsp`, `owb-graph`, `owb-control`, `owb-audio`, `owb-project`, `owb-plug`,
-`owb-cli` — plus `app/` (Tauri v2). The README's *Layout* table is authoritative; the project
-layer (`owb-project`, `.osc`/`.owb`) came after this note — see `docs/project.md`.
+As built (2026-12-29): the core crates (`owb-core`, `owb-params`, `owb-sim`, `owb-scan`,
+`owb-import`, `owb-geom`, `owb-dsp`, `owb-graph`, `owb-control`, `owb-audio`, `owb-project`,
+`owb-react`, `owb-cli`) plus `app/` (Tauri v2) — and the four CLAP plugin crates
+(`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) being retired (#18). The
+README's *Layout* table is authoritative; the project layer (`owb-project`, `.osc`/`.owb`)
+came after this note — see `docs/project.md`.
 
 ## 14. Phases
 
@@ -357,12 +397,14 @@ layer (`owb-project`, `.osc`/`.owb`) came after this note — see `docs/project.
   polylines, MIDI/OSC control + scenes + control-track recording, `dso-xy` profile,
   WAV-input simulator, video/MP4 export.
 - **P5 — hardware path + deeper sync (when a scope exists)**: cpal device out, real
-  calibration run, profile re-fit, Ableton Link, plugin wrapper (host transport).
+  calibration run, profile re-fit, Ableton Link. (The plugin wrapper is dropped — no plugin
+  ships; DAW sync is protocol-level.)
 
 ## 15. Risks
 
 - AC-coupled interface → static/slow images impossible (drift, tilt). Hardware check first.
-- Windows shared-mode audio resamples and skews channels → ASIO / WASAPI-exclusive only.
+- Windows shared-mode audio resamples and skews channels → prefer an exclusive-mode sink
+  (device option, mode reported; #41) or ASIO; shared mode is a visible fallback.
 - Scope X/Y bandwidth mismatch (e.g. Tek 2205: X 2 MHz vs Y 20 MHz, ±3° to 50 kHz) — not
   limiting at audio rates but part of the profile.
 - Ordering instability during animation → stable ids, frozen order.
@@ -382,7 +424,6 @@ events for animation transforms and scene switches. Everything remains reproduci
 | **MIDI 1.0 (USB)** | MIDI Clock 24 PPQN + Start/Stop/Continue; **MTC** | note on/off, CC, pitch bend, program change | `midir`; hot-plug; per-device |
 | **OSC (UDP)** | timestamped bundles | address routes → params, scenes, gates | `rosc`; bridge to TouchDesigner / Resolume / custom tools |
 | Ableton Link (later) | shared tempo + beat phase on LAN | — | best phase lock with DAWs; C++ lib over FFI |
-| Host transport (plugin, P5) | DAW transport and tempo | automation | CLAP/VST3 wrapper |
 | **MIDI file (SMF)** | tempo map | events | import as automation; export of a recorded performance |
 
 Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
@@ -404,18 +445,23 @@ Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
   Internal (default): beat = f(frame index, tempo map). MIDI clock: ticks → beats (24 per
   beat), tempo estimated and PLL-smoothed (coarse — 20.8 ms per tick at 120 BPM; jitter is
   real). MTC: absolute timecode (1/4-frame precision), not tempo. Link: µs-precision beat +
-  tempo. Plugin host: exact.
+  tempo.
 - The **timeline is beats** (tempo map); animation is a function of beat position, not frame
   index. With the internal clock at fixed tempo this is identical to the earlier model.
-- **Latency**: events land at the next frame boundary (≤ 16.7 ms); optional low-latency mode
-  cuts builder lookahead to 1 frame. A **latency-compensation offset** (ms) advances the
-  timeline to cancel our output latency against the DAW's playback.
+- **Latency**: an event lands at the next frame boundary (≤ 16.7 ms) of the frames the
+  producer renders; the output path must not sit ahead of the DAC — the live output ring is
+  sized to a few frames and paced to a target fill, and the estimated latency is reported
+  (#35, #49). Optional low-latency mode cuts builder lookahead to 1 frame. A
+  **latency-compensation offset** (ms) shifts the timeline to cancel output latency against a
+  DAW's playback.
 - Quantization: immediate, or snap to bar / beat / 1/8 / 1/16.
 
 ### 16.4 Recording and determinism
 
 - All incoming events + transport snapshots are written to a **control track** (sample-stamped
-  event list) — on by default in live mode.
+  event list). The recording policy is **open** (#24 leaves on-by-default, off, and explicit
+  arm/record/disarm on the table); once recording is on, the control track is what makes the
+  take reproducible.
 - Offline render replays the control track → the render equals the live take (`WAV == live`
   preserved). Export/import the control track as SMF.
 - Live input without recording is flagged non-reproducible in the UI.
@@ -424,7 +470,7 @@ Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
 
 - `ControlMap`: (device, channel, type, number) → target (param path | scene | cue | transport),
   min/max, curve, toggle mode, quantization.
-- OSC namespace: `/oscw/<param path>`, `/oscw/scene/<name>`, `/oscw/cue/<name>/trigger`.
+- OSC namespace: `/owb/param/<group>/<name>`, `/owb/session/{next,prev,hold,resume,goto,transport,tempo}`, `/owb/session/scene/<name>` — see `docs/project.md` §11. (The `/oscw/...` spelling is retired.)
 - Event monitor with timestamps; MIDI learn (click param → move knob).
 
 ### 16.6 Structural impact
@@ -450,14 +496,14 @@ Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
 | # | Decision | Default | Note |
 |---|---|---|---|
 | 1 | Target OS | **Windows** | ASIO path; Linux/macOS via cpal later |
-| 2 | Form factor | **standalone app**, plugin later | nih-plug wrapper if DAW sync needed |
+| 2 | Form factor | **standalone desktop app + CLI**, no plugin | DAW sync is protocol-level (§16) |
 | 3 | UI model | **rack (linear, n-ary joins) first**, node canvas later | same DAG underneath |
 | 4 | Blanking | **profile-driven**: Z if present, else fast retrace | |
 | 5 | Default clock | **96 kHz / 60 fps = 1600 samples** | 96k justified by ZOH droop |
 | 6 | Preview | **defect-model sim** (AC corner, skew, gain, bandwidth) | differentiator |
 | 7 | Hardware | **none owned** → simulator is the display device + oracle | sets device profile; P4 later |
 | 8 | Names/branding | open | |
-| 9 | Simulator role | **output sink + acceptance oracle** (headless CPU + GPU view) | not a preview add-on |
+| 9 | Simulator role | **output sink + acceptance oracle** (headless CPU oracle; GPU fast path later) | not a preview add-on |
 | 10 | Default profile | **`ideal-dc`**, with `ac-soundcard-15.9Hz`, `tektronix-2205-like` selectable | |
 | 11 | Default phosphor | **P31-like long glow** | flicker-safe at 60 fps |
 | 12 | Sim resolution | **1024×1024** | |
@@ -466,10 +512,10 @@ Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
 | 15 | 3D formats v1 | **STL + OBJ + GLB** | 3MF/PLY cheap; STEP later via tessellation |
 | 16 | 3D edge mode | **feature edges, 30° dihedral** | all-edges toggle; no hidden-line in v1 |
 | 17 | G-code | **generic ISO subset; feed → time weight ON; order preserved** | dialect? (see question) |
-| 18 | Morph default | **auto stroke matching + arc-length resample + start alignment** | `pair` / `single` modes |
+| 18 | Morph default | **auto stroke matching (exact assignment on a composite cost; plan keyed on topology) + arc-length resample + start alignment** | `pair` / `single` modes (#42) |
 | 19 | 2D→3D ops | extrude/revolve **later** | |
-| 20 | Sync v1 | **MIDI (notes/CC/clock/MTC) + OSC** | Ableton Link P5; plugin host transport P5 |
+| 20 | Sync v1 | **MIDI (notes/CC/clock/MTC) + OSC** | Ableton Link P5 |
 | 21 | Timeline | **beats + tempo map**; frame index = sample clock | internal tempo default 120 BPM |
 | 22 | Trigger latency | **next frame boundary (≤16.7 ms)**; optional 1-frame low-latency mode | |
-| 23 | Control recording | **on by default in live mode** (control track; SMF import/export) | keeps render == live |
+| 23 | Control recording | **open (#24)** — on by default in live mode, off, or explicit arm/record/disarm | a control track + SMF import/export keep render == live once recording is on |
 | 24 | Scene switch | **generation switch + 1-frame crossfade** (length configurable) | reuses the ring mechanism |

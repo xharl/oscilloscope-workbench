@@ -84,15 +84,11 @@ moved into `plate.css`. There are no legacy top-bar/status-bar elements in the D
 
 ### Standalone preview — `owb scope` (D9)
 
-The instrument's in-plugin editor window is deferred (D9: the standalone scope window comes
-first). The host-free editor preview core lives in `crates/owb-instrument/src/preview.rs`
-(`PreviewSettings`, `ScopePreview`) and persists its raster edge and preview fps in
-`StateOptions.preview`; it is documented in [`docs/instrument.md`](instrument.md) §Crate layout
-and §Standalone preview. The preview surface available today is the CLI: `owb scope <file.owb>`
-steps the show runtime on the internal clock at `--fps` and serves the frames over HTTP MJPEG
-(`/`, `/stream.mjpg`, `/frame.jpg`) for `--res`, `--port`, `--bind`, `--look` and `--seconds` —
-the same browser-window pattern `owb view` uses. The GUI's own Stage surface is Surface C
-below.
+There is no plugin editor (the CLAP plugins are retired, #18). The standalone preview is the
+CLI: `owb scope <file.owb>` steps the show runtime on the internal clock at `--fps` and serves
+the frames over HTTP MJPEG (`/`, `/stream.mjpg`, `/frame.jpg`) for `--res`, `--port`, `--bind`,
+`--look` and `--seconds` — the same browser-window pattern `owb view` uses. The GUI's own Stage
+surface is Surface C below.
 
 ### Screenshots
 
@@ -769,7 +765,7 @@ look, 60 fps target, 4 s window; budgets are the plate's UI contracts (16.7 ms f
 | Frame period p50 / p95 | 16.7 ms / ≤ 20.8 ms | **16.7 ms / 17.1 ms** (max 19.3 ms) | yes |
 | Achieved fps | 60 fps | **59.90 sent, 60.15 drawn** | yes |
 | Backend mean | ≤ 9 ms | 8.4 ms (mock backend) | mock |
-| Transport/IPC mean / median / p95 | ≤ 5 ms at 256² RGBA (262 KB) | **0.088 / 0.088 / 0.2 ms** | yes |
+| Channel transport mean / median / p95 | ≤ 5 ms at 256² RGBA (262 KB) | **0.088 / 0.088 / 0.2 ms** | yes |
 | Draw mean / median / p95 | ≤ 2 ms | **0.097 / 0.10 / 0.2 ms** | yes |
 | Bytes per frame | 262 144 (256² RGBA) | **262 144** | yes |
 | Layouts / style recalcs | 0 / 0 per second | **0.0 / 0.0** | yes |
@@ -788,7 +784,10 @@ window now applies only while the knob is dragged and a commit flushes the queue
 edits take the fast-seek path and stay inside 40 ms (28 ms here; 14.0–22.0 ms per drag in the
 24-sample run). The real backend, cpal output, MIDI input and a 512²-preview cadence are
 hardware checks on the laptop run; the per-frame budgets above are the front-end measurements
-the UI controls.
+the UI controls. The transport row is the channel send-to-header-parse time (`sendMs`); the
+app's `ipcMs` readout is JS handling after the channel callback entered, not transport (#50),
+and the whole table was measured against the mock bridge, so it does not exercise the real
+ack round trip.
 
 ### Earlier profiling (2026-12-25, pre-plate desktop, for the record)
 
@@ -857,8 +856,8 @@ parity table (63 rows: Rack controls, Render/Export, SEQ, Stage, frozen commands
 **63/63 rows are present**: every earlier control, the five profiles, Settings, the `D` drawer,
 Export PNG, open/save, live, triggers and the keyboard map are in the new plate. Render and
 Settings are restyled, not reduced (all eight Render sections / 36 ids and all five Settings
-sections / 36 ids are present). The one hardware-deferred row (B11: real ffmpeg WAV+MP4 on the
-laptop) is verified in the harness mock flow and is the laptop-test checklist item; it is not a
+sections / 36 ids are present). The row that needs a laptop (B11: real ffmpeg WAV+MP4) is
+exercised in the harness mock flow; the real-ffmpeg run is a laptop-test checklist item and not a
 missing UI path. Old view code (top bar, status bar, `styles.css`, `#btnProjectView`,
 `#devToggle`, `#footVersion`, `#footMsg`, `#btnSettings` header gear, `budget-marker`) was
 deleted only after every row had a new anchor.
@@ -885,6 +884,16 @@ deleted only after every row had a new anchor.
   median, p95 19.9 ms, headless mock; a sample can still touch 20 ms when the mock's
   frame-emission timer aligns with a frame boundary). Fast-seek signal edits stay comfortably
   inside 40 ms.
+- **Live output latency is not right yet.** The Rack play thread fills an output ring sized to
+  the device rate rounded up to a power of two (131 072 f32 slots = 65 536 stereo frames ≈ 0.68 s
+  at 96 kHz) before it waits for room, so a control change is adopted up to a ring's worth ahead
+  of the DAC: knob → audible ≈ 0.68 s while the preview answers in tens of ms (#35). Nothing
+  reports the end-to-end latency — `rack_play_status.bufferedMs` is the only figure, and
+  underruns are one counter covering startup, drain and xruns (#49). On Windows the sink is
+  WASAPI shared-mode only (#41).
+- **Preview transport allows one frame in flight** and pays an ack round trip per frame, so play
+  mode cannot beat `1/(render + transport + ack)` (#50). The profiling table above was measured
+  against the mock bridge and does not exercise that path.
 - **Render hardware.** MP4 output needs `ffmpeg` on `PATH`; without it the sheet says so and
   offers audio only (same requirement as `owb project render --video`). The mock harness proves
   the job flow; the real ffmpeg WAV+MP4 at 1024²/2048²/4096² and 30/60/120 fps is the laptop
@@ -910,10 +919,12 @@ deleted only after every row had a new anchor.
   read-only in the drawer.
 - **SEQ/Stage preview look** is the photoreal CRT composite; the grayscale oracle raster stays
   an editor-only look (no `look` switch on the project preview).
-- **Stage** is the window surface only: NDI/Spout and recording are later work; there are no
-  in-plugin editor windows (the plugins ship the host-free preview core + `owb scope`).
-- **No installers.** The GUI binary is unsigned; CI builds the Windows GUI exe on manual
-  dispatch and both exes on tags (`release.yml`), not on every push.
+- **Stage** is the window surface only: NDI/Spout and recording are later work. There is no
+  plugin (the CLAP crates are retired, #18); `owb scope` is the standalone preview.
+- **Unsigned binaries.** Installers are published since v0.3.0-beta.1 (NSIS setup `.exe`, `.deb`,
+  `.AppImage`; no MSI, no macOS artifacts) and the binaries are unsigned — Windows SmartScreen
+  needs *More info → Run anyway*. CI builds the Windows GUI exe on manual dispatch and both exes
+  on tags (`release.yml`), not on every push.
 - Native file dialogs and Wayland GPU compositing were not exercised in this headless session;
   they use the standard Tauri dialog plugin and WebKitGTK stack. The GUI cannot run in a
   headless Linux build environment without GTK/WebKit, so graphical verification relies on the
