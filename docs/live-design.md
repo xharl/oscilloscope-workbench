@@ -371,7 +371,7 @@ exposes `tick(now) → { frames, audio?, stage snapshot }`; deterministic in dry
 
 ### 6.3 Triggers & sources
 - **MIDI**: notes (`note`, velocity), CC thresholds (`cc`, value) `[exists in ControlMap]`.
-- **OSC**: `/owb/session/*` verbs `[exists]`; `/owb/scene/<name>`, `/owb/param/<id> <v>` `[new]`.
+- **OSC**: `/owb/session/*` verbs `[exists]`; `/owb/scene/<name>`, `/owb/param/<id> <v>` `[exists]`.
 - **Audio tap** (from the music) — see §7.
 - **Timeline**: cues advance by length; `looping`, `hold`, `resume` `[exists]`.
 
@@ -407,8 +407,9 @@ Listens to the music and turns it into triggers/modulations:
 ## 8. DAW control — protocol, not a plugin
 
 The desktop app is the primary live surface. DAW control goes through protocol: MIDI CC
-bindings in the app (`midi_learn` on signal-class registry ids), OSC (`/owb/session/*`, and
-`/owb/param/<id>` once wired), MIDI clock (`clock: "midi"`) and cpal audio capture/output.
+bindings in the app (`midi_learn` on signal-class registry ids), OSC (`/owb/session/*` and
+`/owb/param/<id>` writes, applied on the live session and the Rack preview), MIDI clock
+(`clock: "midi"`) and cpal audio capture/output.
 The CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) and the
 unified-plugin draft are retired; plugin packaging is off the roadmap. Loopback capture is
 monitor-grade (~40 ms ring, own device clock); sample-locked DAW integration would have

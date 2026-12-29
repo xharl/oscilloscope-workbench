@@ -81,7 +81,7 @@ use owb_dsp::mix::{MixGains, RampedGains};
 use owb_graph::{FrameCtx, Plan, Registry};
 use owb_project::osc::MixSource;
 use owb_project::rack::{frame_samples, mix_gains, rack_graph, RackRequest};
-use owb_project::{apply_cc_overrides, modulated_value, validate_tap_modulators, TapModulator};
+use owb_project::{modulated_value, validate_tap_modulators, TapModulator};
 use owb_react::{Tap, TapFrame, TapSettings};
 
 use crate::CcRuntime;
@@ -654,20 +654,21 @@ impl RackRunner {
         self.adopt(request)
     }
 
-    /// Sample the shared CC tap at the top of the frame: clone the snapshot's registry
-    /// values and let `apply_cc_overrides` write the bound CCs' resolved values into
-    /// them (no lock held across the render; the tap itself is lock-free).
+    /// Sample the shared controller runtime at the top of the frame: clone the snapshot's
+    /// registry values and merge the runtime's overrides onto them — the bound CCs' resolved
+    /// values and the live OSC parameter writes (issue #33), the same map the preview graph
+    /// rebuild reads (`CcRuntime::overrides`; no lock held across the render, the tap itself
+    /// is lock-free).
     fn sample_cc(&mut self) {
         let mut values = self.request.values.clone();
         // Tap modulators sit in the Track slot: above the request's registry values, below
-        // the CC automation layer applied on top (`Base < Track < Automation`).
+        // the CC / OSC automation layer applied on top (`Base < Track < Automation`).
         for (id, value) in &self.tap_values {
             values.insert(id.clone(), *value);
         }
         if let Some(cc) = &self.cc {
-            let bindings = cc.bindings();
-            if !bindings.is_empty() {
-                apply_cc_overrides(&mut values, bindings.as_slice(), cc.tap());
+            for (id, value) in cc.overrides() {
+                values.insert(id, value);
             }
         }
         self.values_eff = values;

@@ -6,6 +6,21 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **OSC `/owb/param/<group>/<name>` writes in the live session and the Rack preview (issue #33)**
+  — `owb-control::osc` already parsed the registry route into a `Param` event; now it is
+  consumed. `Session::on_osc` (and `ShowRuntime`/the GUI live session) routes a write onto the
+  new `Session::set_automation_param` (`TriggerEngine::set_automation_param`), which writes the
+  parameter store's `Layer::Automation` row — clamped through the registry spec by `to_param`
+  and folded into the engine by the next `frame_now`. The GUI's OSC drain counts applied writes
+  in the new `LiveStatus.oscParams` (also in `oscMessages`/`lastMessage`) and ignored ones
+  (unknown id, non-numeric/wrong-arity argument, query form — never fatal) in
+  `LiveStatus.oscIgnored`, and mirrors each clamped value into the app's controller runtime
+  (`CcRuntime::set_live_param`) — the same override map a MIDI CC binding fills — so the Rack
+  preview graph rebuild, the Rack play thread and the preview header `cc` echo follow it (and
+  the knob arc moves without a CC binding). The live override is live control only: cleared
+  when the run stops, never written to the `.owb`. `docs/gui.md` (OSC bullet, `live_status`
+  row, echo paragraph), `docs/project.md` §11 and `docs/live-design.md` updated.
+
 - **Custom motion tracks: the Motion Tracks sheet (issue #26)** — `custom` animation is now
   editable in the GUI. Rack panel C gains a `Tracks…` key (`#rackMotionTracks`) that opens the
   Motion Tracks sheet (`#motionDialog`): a track list, a per-track editor (target, KEYFRAMES /

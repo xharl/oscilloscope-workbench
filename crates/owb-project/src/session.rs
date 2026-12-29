@@ -93,7 +93,9 @@
 
 use owb_control::clock::{MidiClockFollower, MAX_BPM, MIN_BPM};
 use owb_control::midi::MidiMsg;
-use owb_control::osc::{to_session, OscArg, OscMessage, SessionRoute, SessionRouteError};
+use owb_control::osc::{
+    to_param, to_session, OscArg, OscMessage, ParamRoute, SessionRoute, SessionRouteError,
+};
 use owb_control::transport::LocalTransport;
 use std::collections::BTreeMap;
 
@@ -336,6 +338,36 @@ impl Session {
         self.triggers.clear_track_params();
     }
 
+    /// Write `value` into the shared parameter store's host-automation slot
+    /// ([`Layer::Automation`]) for the registry id `id` — the CC / OSC live stream lane.
+    ///
+    /// Thin wrapper over [`TriggerEngine::set_automation_param`], which refuses an id that
+    /// is not in the registry. The raw value is stored unclamped; the resolver clamps and
+    /// filters at read time (a non-finite value resolves to the spec default), so an
+    /// out-of-range write lands on the nearest bound and never corrupts a lower layer.
+    ///
+    /// Precedence `Base < Track < Automation < Trigger < Manual`: an OSC write outranks a
+    /// latched modulator and is shadowed by a trigger row or a manual edit. The next
+    /// [`Session::frame_now`] folds the store into the engine ([`Session::apply_param_store`]),
+    /// so the write reaches the rendered frame.
+    ///
+    /// [`Layer::Automation`]: owb_params::Layer::Automation
+    ///
+    /// # Errors
+    ///
+    /// `Err` when `id` is not in the registry.
+    pub fn set_automation_param(&mut self, id: &str, value: f64) -> Result<(), String> {
+        self.triggers.set_automation_param(id, value)
+    }
+
+    /// Release every [`Layer::Automation`] write at once (the CC / OSC live lane; a live
+    /// run ended): the next lower layer resolves for each id again.
+    ///
+    /// [`Layer::Automation`]: owb_params::Layer::Automation
+    pub fn clear_automation_params(&mut self) {
+        self.triggers.clear_automation_params();
+    }
+
     // ---- tap modulators ----------------------------------------------------------------
 
     /// Install the tap modulators [`Session::latch_tap`] drives.
@@ -534,6 +566,7 @@ impl Session {
     ///
     /// | address | arg | effect |
     /// |---|---|---|
+    /// | `/owb/param/<group>/<name>` | value (`f` / `i` / `d`) | [`Session::set_automation_param`]`(id, value)` — the registry route of [`owb_control::osc::to_param`] (slashes in the path are dots in the id, `/owb/param/xform/rz` → `xform.rz`), clamped through the spec; the query form and a malformed route (`ParamError`) are ignored, returning `false` |
     /// | `/owb/session/scene/<name>` | – | [`Session::scene`]`(name, quantise)`: the `scene` trigger action; an unknown scene is rejected with [`SessionRouteError::UnknownScene`] |
     /// | `/owb/session/next` | – | [`Session::next`]`(quantise)` |
     /// | `/owb/session/prev` | – | [`Session::prev`]`(quantise)` |
@@ -603,6 +636,20 @@ impl Session {
         if let Some(fire) = self.triggers.on_osc(&msg.address, value, quantise) {
             self.dispatch(Some(fire));
             return Ok(true);
+        }
+        // The registry route `/owb/param/<group>/<name>` writes one parameter into the
+        // automation lane (the CC / OSC stream layer): `to_param` clamps through the spec
+        // (`ParamSpec::resolve`), and the next `frame_now` folds the store into the engine
+        // (`apply_param_store`). The query form has no reply path (parity with the session
+        // verbs) and a malformed/unknown route is one of the `ParamError` cases: both are
+        // ignored — `Ok(false)`, nothing written, never fatal.
+        if let Some(route) = to_param(msg) {
+            return match route {
+                Ok(ParamRoute::Set(param)) => Ok(self
+                    .set_automation_param(param.param.id, param.value)
+                    .is_ok()),
+                Ok(ParamRoute::Query(_)) | Err(_) => Ok(false),
+            };
         }
         if let Some(route) = to_session(msg) {
             match route? {
@@ -2811,6 +2858,87 @@ mod tests {
         assert_eq!(
             session.trigger_engine().param_value("fit.margin"),
             Some(0.4)
+        );
+    }
+
+    /// Issue #33: `/owb/param/<group>/<name>` writes the registry id through the
+    /// automation lane — clamped by the spec and applied on the next frame; the query form,
+    /// an unknown id, a non-numeric argument and a wrong arity are ignored (`false`) and
+    /// never fatal.
+    #[test]
+    fn osc_param_route_writes_the_automation_lane_and_drives_the_frame() {
+        let p = margin_project();
+        let mut session = Session::new(p, ClockSource::Internal).expect("the project loads");
+        session.transport_start(0.0);
+        let base = session.frame_now(0.0).expect("renders").expect("playing");
+
+        // `/owb/param/fit/margin 0.25` -> `fit.margin` 0.25, applied on this frame.
+        let msg = osc("/owb/param/fit/margin", vec![OscArg::F32(0.25)]);
+        assert!(session.on_osc(&msg, 0.0, Quantise::Now));
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.25),
+            "fit.margin is in the registry and takes the write"
+        );
+        let driven = session.frame_now(0.0).expect("renders").expect("playing");
+        assert_ne!(
+            base.xy, driven.xy,
+            "an OSC param write changes the scanned picture"
+        );
+
+        // Out of range clamps through the spec (fit.margin 0.0..=0.5).
+        let high = osc("/owb/param/fit/margin", vec![OscArg::F32(99.0)]);
+        assert!(session.on_osc(&high, 0.0, Quantise::Now));
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.5)
+        );
+        let low = osc("/owb/param/fit/margin", vec![OscArg::F32(-3.0)]);
+        assert!(session.on_osc(&low, 0.0, Quantise::Now));
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.0)
+        );
+
+        // The dotted path of the same entry routes the same way, and the issue's
+        // `/owb/param/xform/rz 0.25` write lands in the store as 0.25 (this minimal project
+        // has no transform node, so the store is the assertion).
+        let dotted = osc("/owb/param/fit.margin", vec![OscArg::F32(0.25)]);
+        assert!(session.on_osc(&dotted, 0.0, Quantise::Now));
+        assert_eq!(
+            session.trigger_engine().param_value("fit.margin"),
+            Some(0.25)
+        );
+        let rz = osc("/owb/param/xform/rz", vec![OscArg::F32(0.25)]);
+        assert!(session.on_osc(&rz, 0.0, Quantise::Now));
+        assert_eq!(session.trigger_engine().param_value("xform.rz"), Some(0.25));
+
+        // Unknown id, non-numeric argument, wrong arity and the query form: ignored,
+        // false, no panic, no state written.
+        let before = session.live_param_overrides();
+        let unknown = osc("/owb/param/xform/nope", vec![OscArg::F32(1.0)]);
+        assert!(!session.on_osc(&unknown, 0.0, Quantise::Now));
+        let text = osc("/owb/param/xform/tx", vec![OscArg::Str("hi".to_string())]);
+        assert!(!session.on_osc(&text, 0.0, Quantise::Now));
+        let two = osc(
+            "/owb/param/xform/tx",
+            vec![OscArg::F32(1.0), OscArg::F32(2.0)],
+        );
+        assert!(!session.on_osc(&two, 0.0, Quantise::Now));
+        let query = osc_plain("/owb/param/xform/tx");
+        assert!(!session.on_osc(&query, 0.0, Quantise::Now));
+        assert_eq!(
+            session.live_param_overrides(),
+            before,
+            "refusals change nothing"
+        );
+
+        // Release: the authored margin is back in the frame, sample for sample.
+        session.clear_automation_params();
+        let released = session.frame_now(0.0).expect("renders").expect("playing");
+        assert_eq!(
+            base.xy, released.xy,
+            "clearing the Automation lane restores the document"
         );
     }
 }

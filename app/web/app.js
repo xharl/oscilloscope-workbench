@@ -5033,11 +5033,12 @@
     }
   }
 
-  // A preview frame header's `cc` echo: `[{ id, value }]` for bound ids whose resolved
-  // CC value changed. The knob follows the value (arc + value slot) and the registry is
-  // NOT written back — the backend owns the override at the tick. A signal-class id
-  // enters the H2 moving edit state: fast-seek while the CCs keep arriving, one exact
-  // replay after 300 ms of quiet.
+  // A preview frame header's `cc` echo: `[{ id, value }]` for overridden ids whose resolved
+  // value changed — a bound CC whose controller moved, or a live OSC `/owb/param` write
+  // (the backend only echoes ids a controller holds, so no binding is needed here). The
+  // knob follows the value (arc + value slot) and the registry is NOT written back — the
+  // backend owns the override at the tick. A signal-class id enters the H2 moving edit
+  // state: fast-seek while the controller keeps moving, one exact replay after 300 ms of quiet.
   function applyCcEcho(entries) {
     let changed = false;
     for (const entry of entries) {
@@ -5045,7 +5046,6 @@
       const id = String(entry.id || '');
       const value = Number(entry.value);
       if (!id || !Number.isFinite(value)) continue;
-      if (!ccBindingForParam(id)) continue;
       if (ccUi.echo[id] === value) continue;
       ccUi.echo[id] = value;
       changed = true;
@@ -5075,6 +5075,23 @@
       }, 300);
     }
     if (changed) renderCcBindings();
+  }
+
+  // A live run released its OSC parameter writes on stop: drop the echo display for the
+  // ids that are not MIDI-CC bound (a bound id keeps its CC echo) and re-show the
+  // document value on those controls — the backend cleared the overrides in the same stop.
+  function releaseLiveEcho() {
+    let released = false;
+    for (const id of Object.keys(ccUi.echo)) {
+      if (ccBindingForParam(id)) continue;
+      delete ccUi.echo[id];
+      released = true;
+      const spec = paramSpecs.get(id);
+      if (!spec) continue;
+      const value = Number(state.paramValues ? state.paramValues[id] : NaN);
+      if (Number.isFinite(value)) setParamUiValue(spec, value);
+    }
+    if (released) renderCcBindings();
   }
 
   // The document's binding validation messages (mirrors `owb_project::cc`): only a
@@ -8228,6 +8245,7 @@
       bits.push(`B${Number(status.beat || 0).toFixed(2)}`);
       bits.push(`${Number(status.frames) || 0} frames`);
       if (status.oscMessages) bits.push(`${status.oscMessages} osc`);
+      if (status.oscParams) bits.push(`${status.oscParams} param`);
       if (status.lastMessage) bits.push(String(status.lastMessage));
       if (status.device) bits.push(String(status.device));
       if (status.recording) bits.push(`rec ${Number(status.takeMoves) || 0} moves`);
@@ -8522,6 +8540,10 @@
       wbShowError(errText(err));
     }
     if (gen !== wbp().liveGen) return;
+    // A live run's OSC parameter writes were live control: the backend released them on
+    // stop, so drop the echo display for the ids that are not MIDI-CC bound and re-show
+    // the document values on the Rack.
+    releaseLiveEcho();
     updateWbLiveUi();
     if (wbp().statusFlashTimer) {
       clearTimeout(wbp().statusFlashTimer);
