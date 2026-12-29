@@ -437,6 +437,15 @@
   function noteParamCommit(id) {
     editState.knobDrag.delete(id);
     if (editState.fastSeekWanted) scheduleExactReplay(300);
+    // The edit is committed: flush its queued write now instead of waiting for the next
+    // animation frame, and never leave a look edit behind the drag's coalescing window.
+    const pending = paramWriteQueue.get(id);
+    if (pending) {
+      paramWriteQueue.delete(id);
+      writeParam(pending.spec, pending.raw, pending.opts);
+    } else if (renderTimer && TUBE_LOOK_IDS.has(id)) {
+      scheduleRender(0);
+    }
   }
 
   // Frame stepping / scrubbing is never a fast-seek edit: one exact frame.
@@ -4231,7 +4240,14 @@
         return clamped;
       }
       if (TUBE_LOOK_IDS.has(spec.id)) {
-        if (rackSurfaceVisible()) scheduleRender(30);
+        if (rackSurfaceVisible()) {
+          // Coalesce only while the knob is still under the pointer: a committed edit
+          // (pointer up, LCD entry, keyboard step) asks for the exact frame at once
+          // (issue #8). The check is live — `opts.moving` is captured when the write is
+          // queued and the pointer is usually up by the time set_param replies.
+          const dragging = opts.source === 'knob' && editState.knobDrag.has(spec.id);
+          scheduleRender(dragging ? 30 : 0);
+        }
         return clamped;
       }
       // Everything else reaches the renderer through the backend-built Rack graph.

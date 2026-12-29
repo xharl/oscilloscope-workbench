@@ -59,6 +59,16 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   idle converge to an exact replay is deferred while the transport runs (an exact replay from
   frame 0 mid-playback would stall the loop); Space-stop and Export PNG still send the exact
   `fastSeek: false` frame. `docs/gui.md` (*Edit classes and fast seek*) updated.
+- **Paused look edits took ~48 ms against a 20 ms budget** — `writeParam` put every `look.*`
+  edit (exposure, bloom, halation, persistence) behind a 30 ms coalescing window and a
+  `requestAnimationFrame` flush, so an edit that was already committed (pointer release, LCD
+  entry, keyboard step) waited out the drag window before the exact frame was requested. The
+  30 ms window now applies only while the knob is under the pointer (`editState.knobDrag`), a
+  committed edit schedules the exact frame immediately, and `noteParamCommit` flushes the
+  queued `set_param` instead of waiting for the next animation frame (#8). Headless harness:
+  paused exposure edit → frame 37.7 ms median before → 15.1 ms median after (n=48, p95
+  19.9 ms); steady-state DOM cost unchanged (0 layouts / 0 recalcs per second). `docs/gui.md`,
+  `perf/RESULTS.md` (2026-12-29 section) and `docs/laptop-test.md` updated.
 
 ## [v0.3.0-beta.1] - 2026-12-28
 
