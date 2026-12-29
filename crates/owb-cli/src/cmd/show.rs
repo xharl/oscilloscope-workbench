@@ -1044,6 +1044,7 @@ mod tests {
                 TriggerOn::Note(36),
                 TriggerAction::Scene("intro".into()),
             )],
+            automation: Vec::new(),
         };
         p.validate().expect("the show fixture must be valid");
         p
@@ -1087,6 +1088,7 @@ mod tests {
                 }),
                 TriggerAction::Scene("verse".into()),
             )],
+            automation: Vec::new(),
         };
         p.validate().expect("the tap show fixture must be valid");
         p

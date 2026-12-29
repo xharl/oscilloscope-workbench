@@ -41,10 +41,10 @@ pub use osc::{
     OscLook, OscMix, OscMotion, Oscillation, OSC_FORMAT,
 };
 pub use project::{
-    oscillation_samples_per_frame, parse_project, to_project_json, AudioBand, AudioKind,
-    AudioTrigger, Cue, CuePos, CueRef, Ease, ParamAction, ParamCurve, Project, ProjectFile,
-    ProjectSettings, Scene, Transition, TransitionKind, Trigger, TriggerAction, TriggerOn,
-    PROJECT_FORMAT,
+    automation_sample, oscillation_samples_per_frame, parse_project, to_project_json, AudioBand,
+    AudioKind, AudioTrigger, AutoMove, Cue, CuePos, CueRef, Ease, ParamAction, ParamCurve, Project,
+    ProjectFile, ProjectSettings, Scene, Transition, TransitionKind, Trigger, TriggerAction,
+    TriggerOn, AUTOMATION_FS, PROJECT_FORMAT,
 };
 pub use scene::{SceneRuntime, SceneState, SceneSwitch};
 pub use session::{ClockSource, PositionInfo, Quantise, Session};

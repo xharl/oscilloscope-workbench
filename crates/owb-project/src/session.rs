@@ -662,6 +662,35 @@ impl Session {
         self.queue(Action::Resume, quantise);
     }
 
+    /// Fire trigger row `row` as if its source had fired by hand — the workbench's jack-bay
+    /// button, and the same rail a live note/CC/OSC row takes.
+    ///
+    /// The row's action lands on `quantise` (the run's own, as `next`/`prev` do); the row's
+    /// own `quantise` override is not consulted, because a hand fire is a live gesture, not
+    /// a mapped one. A `param` row with a momentary mode and no held source writes nothing,
+    /// exactly as a released press does — the action is still consumed.
+    ///
+    /// # Errors
+    ///
+    /// `Err` when `row` names no row of the project's trigger table; nothing is queued.
+    pub fn fire_row(&mut self, row: usize, quantise: Quantise) -> Result<(), String> {
+        let count = self.engine.project().triggers.len();
+        let Some(trigger) = self.engine.project().triggers.get(row) else {
+            return Err(format!(
+                "trigger row {row} does not exist ({count} row{})",
+                if count == 1 { "" } else { "s" }
+            ));
+        };
+        let fire = Fire {
+            row,
+            action: trigger.action.clone(),
+            quantise,
+            source: None,
+        };
+        self.dispatch(Some(fire));
+        Ok(())
+    }
+
     // ---- internals ---------------------------------------------------------------------
 
     /// The clock's own beat, before the playhead offset.
@@ -2460,5 +2489,60 @@ mod tests {
         }
         // Clearing an already-empty Track layer is a no-op, not an error.
         session.clear_track_params();
+    }
+    // ---- hand-fired trigger rows (issue #24) -------------------------------------------
+
+    #[test]
+    fn fire_row_lands_a_jump_on_the_callers_quantise() {
+        let mut p = long_setlist();
+        p.scenes = vec![Scene::new("none")];
+        // Row 6's own quantise is next bar; a hand fire ignores it and uses the caller's.
+        p.triggers.push(
+            Trigger::new(TriggerOn::Note(70), TriggerAction::Scene("none".into()))
+                .with_quantise(Quantise::NextBar),
+        );
+        let mut session = Session::new(p, ClockSource::Internal).expect("the setlist loads");
+
+        // Row 2 is `goto cue 1`. Fired by hand on `Now`, it lands on the next beat query and
+        // re-anchors the playhead on cue 1's start (16 beats in `long_setlist`).
+        session.fire_row(2, Quantise::Now).expect("row 2 exists");
+        assert_eq!(
+            session.override_cue(),
+            None,
+            "nothing lands before a beat is asked for"
+        );
+        assert_eq!(
+            session.beat_now(0.0),
+            Some(16.0),
+            "the jump re-anchored the playhead"
+        );
+        assert_eq!(
+            session.override_cue(),
+            Some(1),
+            "the hand fire jumped to cue 1"
+        );
+
+        // The row's own `next bar` quantise is not consulted by a hand fire: on `Now` the
+        // scene request is recorded on the very next beat query, not at the bar line.
+        session.fire_row(6, Quantise::Now).expect("row 6 exists");
+        session.advance_internal(0.5);
+        let _ = session.beat_now(0.5);
+        assert_eq!(
+            session.requested_scene(),
+            Some("none"),
+            "the scene request is recorded for the hook"
+        );
+
+        // A row past the end names nothing and queues nothing.
+        let before = session.override_cue();
+        let err = session
+            .fire_row(99, Quantise::Now)
+            .expect_err("row 99 does not exist");
+        assert!(err.contains("trigger row 99"), "{err}");
+        assert_eq!(
+            session.override_cue(),
+            before,
+            "a refused fire changes nothing"
+        );
     }
 }

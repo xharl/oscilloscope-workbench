@@ -780,6 +780,59 @@ impl CuePos {
     }
 }
 
+/// Sample rate of the document's automation grid (`Project::automation`).
+///
+/// Recorded moves are stamped with a **sample**, not a beat, so a take keeps the timing it
+/// was performed at even if the document's tempo is changed later. The grid is the live
+/// transport's frame rate (96 kHz — `LIVE_FS` in the workbench, the `owb project play`
+/// stream), and [`automation_sample`] maps a beat position onto it, so the frame a live
+/// take recorded lands on the same sample an offline render evaluates.
+pub const AUTOMATION_FS: f64 = 96_000.0;
+
+/// The automation sample a beat position falls on: `round(beat · 60/bpm · AUTOMATION_FS)`.
+///
+/// A non-finite or negative beat, and a non-positive tempo, resolve to sample 0 (the top of
+/// the track) instead of panicking or wrapping a float.
+pub fn automation_sample(beat: f64, bpm: f64) -> u64 {
+    if !(beat.is_finite() && bpm.is_finite()) || bpm <= 0.0 || beat <= 0.0 {
+        return 0;
+    }
+    let raw = (beat * 60.0 / bpm * AUTOMATION_FS).round();
+    if !raw.is_finite() || raw <= 0.0 {
+        0
+    } else if raw >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        raw as u64
+    }
+}
+
+/// One recorded control move: a registry parameter written at a sample of the show grid.
+///
+/// A move is *sample-and-hold* — it stays in force until the next move of the same id — so
+/// a recorded CC sweep is the sequence of values it passed through, and
+/// [`Project::automation_at`] resolves the whole set in force at one sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoMove {
+    /// Position on the [`AUTOMATION_FS`] grid.
+    pub sample: u64,
+    /// Registry id the move writes (`warp.amount`, …).
+    pub id: String,
+    /// The written value; clamped through the registry spec when it reaches a frame.
+    pub value: f64,
+}
+
+impl AutoMove {
+    /// A move of `id` to `value` at `sample`.
+    pub fn new(sample: u64, id: impl Into<String>, value: f64) -> Self {
+        Self {
+            sample,
+            id: id.into(),
+            value,
+        }
+    }
+}
+
 /// One project: a self-contained setlist.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -806,6 +859,12 @@ pub struct Project {
     pub cues: Vec<Cue>,
     #[serde(default)]
     pub triggers: Vec<Trigger>,
+    /// Recorded control moves — the take a live performance wrote into the document, in
+    /// sample order on the [`AUTOMATION_FS`] grid. Absent (and never serialised) when empty,
+    /// so a document without a take is byte-identical to one written before automation
+    /// existed. See [`Project::automation_at`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automation: Vec<AutoMove>,
 }
 
 impl Project {
@@ -822,6 +881,7 @@ impl Project {
             scenes: Vec::new(),
             cues: Vec::new(),
             triggers: Vec::new(),
+            automation: Vec::new(),
         }
     }
 
@@ -1202,6 +1262,78 @@ impl Project {
                 | TriggerAction::Prev
                 | TriggerAction::Hold
                 | TriggerAction::Resume => {}
+            }
+        }
+        // A recorded take is part of the document, so it is validated like one: ids that
+        // name nothing, values the frame cannot use and an out-of-order track are errors the
+        // writer names, never a silently dropped move.
+        self.validate_automation()?;
+        Ok(())
+    }
+
+    /// Every recorded move in force at `sample`: the last move of each id at or before it.
+    ///
+    /// Sample-and-hold, so a take's value is the one the performer last wrote — the same
+    /// rule a CC drives. The walk runs from the end of the track down, so the first move it
+    /// meets for an id is that id's latest one; a move past `sample` is skipped, which makes
+    /// the read cost the tail rather than the whole take on a growing recording.
+    pub fn automation_at(&self, sample: u64) -> BTreeMap<String, f64> {
+        let mut values: BTreeMap<String, f64> = BTreeMap::new();
+        for mv in self.automation.iter().rev() {
+            if mv.sample > sample {
+                continue;
+            }
+            values.entry(mv.id.clone()).or_insert(mv.value);
+        }
+        values
+    }
+
+    /// Replace the recorded track with `moves`, sorted into sample order (stable: equal
+    /// samples keep the order they were handed over in) and validated like the document
+    /// itself — an unknown id, a non-finite value or a verb id is refused and leaves the
+    /// track untouched.
+    pub fn replace_automation(&mut self, mut moves: Vec<AutoMove>) -> Result<(), String> {
+        moves.sort_by_key(|mv| mv.sample);
+        let previous = std::mem::replace(&mut self.automation, moves);
+        match self.validate_automation() {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.automation = previous;
+                Err(err)
+            }
+        }
+    }
+
+    /// The rules a recorded track must satisfy (`validate_rules` runs this too).
+    fn validate_automation(&self) -> Result<(), String> {
+        let registry = owb_params::table::registry();
+        for (i, mv) in self.automation.iter().enumerate() {
+            let Some(spec) = registry.get(&mv.id) else {
+                return Err(format!(
+                    "automation move {i}: unknown parameter id {:?}",
+                    mv.id
+                ));
+            };
+            if spec.class == owb_params::ParamClass::Verb {
+                return Err(format!(
+                    "automation move {i}: parameter {:?} is a host verb, not a value parameter",
+                    mv.id
+                ));
+            }
+            if !mv.value.is_finite() {
+                return Err(format!(
+                    "automation move {i} ({:?}): value must be finite, got {}",
+                    mv.id, mv.value
+                ));
+            }
+            if let Some(previous) = self.automation[..i].last() {
+                if mv.sample < previous.sample {
+                    return Err(format!(
+                        "automation move {i} ({:?}): sample {} is before the previous move's \
+                         {} — a recorded track is written in sample order",
+                        mv.id, mv.sample, previous.sample
+                    ));
+                }
             }
         }
         Ok(())
@@ -2763,5 +2895,123 @@ mod tests {
         );
         assert!(err.contains("reserved"), "{err}");
         assert!(err.contains("mixer"), "{err}");
+    }
+    // ---- recorded control track (issue #24) -------------------------------------------
+
+    #[test]
+    fn automation_sample_maps_a_beat_onto_the_show_grid() {
+        // The grid is the live transport's 96 kHz stream: at 120 bpm one beat is 0.5 s, so
+        // 48 000 samples, and a 128-sample frame of the engine tests is 0.4 ms.
+        assert_eq!(automation_sample(1.0, 120.0), 48_000);
+        assert_eq!(automation_sample(1.0, 60.0), 96_000);
+        assert_eq!(automation_sample(0.5, 120.0), 24_000);
+        // A degenerate position resolves to the top of the track instead of panicking.
+        assert_eq!(automation_sample(0.0, 120.0), 0);
+        assert_eq!(automation_sample(-1.0, 120.0), 0);
+        assert_eq!(automation_sample(f64::NAN, 120.0), 0);
+        assert_eq!(automation_sample(f64::INFINITY, 120.0), 0);
+        assert_eq!(automation_sample(1.0, 0.0), 0);
+        assert_eq!(automation_sample(1.0, f64::NAN), 0);
+    }
+
+    #[test]
+    fn a_recorded_take_is_sample_and_hold_per_id() {
+        let mut p = demo();
+        p.automation = vec![
+            AutoMove::new(0, "warp.amount", 0.0),
+            AutoMove::new(4_800, "warp.amount", 0.5),
+            AutoMove::new(4_800, "xform.tx", 0.25),
+            AutoMove::new(9_600, "warp.amount", 1.0),
+        ];
+        p.validate().expect("a sorted take is valid");
+
+        let at = |sample| p.automation_at(sample);
+        assert!(at(0).is_empty() || at(0).get("warp.amount") == Some(&0.0));
+        // The walk is inclusive and last-wins: at its own sample a move is already in force.
+        assert_eq!(
+            at(0).get("warp.amount").copied(),
+            Some(0.0),
+            "a move at sample 0 is in force at 0"
+        );
+        assert_eq!(at(4_799).get("warp.amount").copied(), Some(0.0), "held");
+        assert_eq!(at(4_800).get("warp.amount").copied(), Some(0.5));
+        assert_eq!(at(4_800).get("xform.tx").copied(), Some(0.25));
+        assert_eq!(at(9_600).get("warp.amount").copied(), Some(1.0));
+        assert_eq!(at(u64::MAX).get("xform.tx").copied(), Some(0.25), "held");
+        assert_eq!(at(200).len(), 1, "only ids the take has touched");
+    }
+
+    #[test]
+    fn a_take_round_trips_and_an_empty_one_writes_no_key() {
+        let project = demo();
+        let json = to_project_json(&project).expect("serialises");
+        assert!(
+            !json.contains("automation"),
+            "a project with no take is byte-identical to one written before the field: {json}"
+        );
+
+        let mut with_take = project.clone();
+        with_take.automation = vec![
+            AutoMove::new(0, "warp.amount", 0.25),
+            AutoMove::new(48_000, "xform.tx", -0.4),
+        ];
+        let json = to_project_json(&with_take).expect("serialises");
+        assert!(json.contains("\"automation\""), "{json}");
+        let back = parse_project(&json).expect("its own output parses");
+        assert_eq!(back.automation, with_take.automation);
+        assert_eq!(back, with_take);
+        assert_eq!(
+            to_project_json(&back).unwrap(),
+            json,
+            "the round trip is stable"
+        );
+
+        // An older document (no key at all) still parses, with an empty track.
+        let legacy = json.replace("\"automation\"", "\"automation_retired\"");
+        let back = parse_project(&legacy).expect("an older document still parses");
+        assert!(back.automation.is_empty());
+    }
+
+    #[test]
+    fn replace_automation_sorts_the_take_and_refuses_a_bad_move() {
+        let mut p = demo();
+        p.replace_automation(vec![
+            AutoMove::new(96, "warp.amount", 1.0),
+            AutoMove::new(48, "warp.amount", 0.5),
+        ])
+        .expect("an out-of-order take is sorted, not refused");
+        let samples: Vec<u64> = p.automation.iter().map(|mv| mv.sample).collect();
+        assert_eq!(samples, vec![48, 96], "the write path sorts by sample");
+
+        let err = p
+            .replace_automation(vec![AutoMove::new(0, "nope.nope", 1.0)])
+            .expect_err("an unknown id is a document error");
+        assert!(err.contains("unknown parameter id"), "{err}");
+        assert_eq!(
+            p.automation.len(),
+            2,
+            "a refused take leaves the track untouched"
+        );
+
+        let err = p
+            .replace_automation(vec![AutoMove::new(0, "warp.amount", f64::NAN)])
+            .expect_err("a non-finite value is a document error");
+        assert!(err.contains("must be finite"), "{err}");
+
+        let err = p
+            .replace_automation(vec![AutoMove::new(0, "show.next", 1.0)])
+            .expect_err("a host verb is not a value a take can hold");
+        assert!(err.contains("host verb"), "{err}");
+
+        // The document rules reach the track too: a hand-built unsorted vector is refused.
+        let mut bad = demo();
+        bad.automation = vec![
+            AutoMove::new(96, "warp.amount", 1.0),
+            AutoMove::new(48, "warp.amount", 0.5),
+        ];
+        let err = bad
+            .validate()
+            .expect_err("an unsorted take fails validation");
+        assert!(err.contains("sample order"), "{err}");
     }
 }

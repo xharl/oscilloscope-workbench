@@ -74,7 +74,7 @@ use owb_sim::ScopeProfile;
 
 use crate::motion::{self, MotionSpec};
 use crate::osc::{MixSource, OscCamera, OscMorph, OscMorphTarget, Oscillation};
-use crate::project::{Project, TransitionKind};
+use crate::project::{automation_sample, Project, TransitionKind};
 use crate::scene::SceneState;
 
 /// The animated transform node of a graph, plus the parameters the graph was built with.
@@ -201,10 +201,34 @@ fn apply_motion_to_plan(
     who: &str,
 ) -> Result<(), String> {
     let writes = motion::parameter_writes(spec, &xform.base, local_beat);
+    let mut values: BTreeMap<String, f64> = BTreeMap::new();
+    for (id, value, _mode) in writes {
+        values.insert(id, value);
+    }
+    write_param_values(graph, plan, Some(xform), &values, who, "motion")
+}
+
+/// Write `values` (registry id → raw value) into `plan`, batched per node and resolved
+/// through [`crate::targets::target_for`] against `graph`.
+///
+/// The one write path for per-frame parameter changes — a [`MotionSpec`]'s animated ids
+/// ([`apply_motion_to_plan`]) and the document's recorded automation
+/// ([`CompiledOsc::apply_automation`]) — so both clamp, pad and skip a node the same way. An
+/// id whose target is a node the graph does not carry is ignored (`ParamTarget::Motion` and
+/// a missing node alike), and a node whose vector would not change is not written at all.
+fn write_param_values(
+    graph: &Graph,
+    plan: &mut Plan,
+    xform: Option<&Transform>,
+    values: &BTreeMap<String, f64>,
+    who: &str,
+    what: &str,
+) -> Result<(), String> {
     let registry = owb_params::table::registry();
     let mut pending: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    for (id, value, _mode) in writes {
-        let Some(target) = crate::targets::target_for(graph, &id) else {
+    for (id, value) in values {
+        let value = *value;
+        let Some(target) = crate::targets::target_for(graph, id) else {
             continue;
         };
         match target {
@@ -214,12 +238,9 @@ fn apply_motion_to_plan(
                     Entry::Vacant(entry) => {
                         let current = plan
                             .params(&node)
-                            .or_else(|| {
-                                if node == xform.id {
-                                    Some(xform.base.as_slice())
-                                } else {
-                                    None
-                                }
+                            .or_else(|| match xform {
+                                Some(xform) if node == xform.id => Some(xform.base.as_slice()),
+                                _ => None,
                             })
                             .map(<[f64]>::to_vec)
                             .unwrap_or_default();
@@ -242,7 +263,7 @@ fn apply_motion_to_plan(
                     params.resize(index + 1, 0.0);
                 }
                 let resolved = registry
-                    .get(&id)
+                    .get(id)
                     .map_or(value, |spec| owb_params::resolve(spec, value));
                 params[index] = resolved;
             }
@@ -259,7 +280,7 @@ fn apply_motion_to_plan(
             .is_some_and(|current| current == params.as_slice());
         if !same {
             plan.set_params(&node, &params).map_err(|err| {
-                format!("oscillation {who:?}: cannot set motion on {node:?}: {err}")
+                format!("oscillation {who:?}: cannot set {what} on {node:?}: {err}")
             })?;
         }
     }
@@ -752,6 +773,38 @@ impl CompiledOsc {
         };
         apply_motion_to_plan(graph, plan, motion, xform, local_beat, name.as_str())
     }
+
+    /// Write the document's recorded moves in force this frame (`values`, registry id → raw
+    /// value) into this plan, through the same [`write_param_values`] path a motion write
+    /// uses.
+    ///
+    /// Applied **after** [`CompiledOsc::set_motion`], so a recorded move wins over the
+    /// motion track that would write the same id (`docs/live-design.md` §4: automation sits
+    /// above the animation track). A transform is not required: an id whose node the graph
+    /// carries is written, whether or not this oscillation has an `xform` node.
+    fn apply_automation(&mut self, values: Option<&BTreeMap<String, f64>>) -> Result<(), String> {
+        let Some(values) = values else {
+            return Ok(());
+        };
+        if values.is_empty() {
+            return Ok(());
+        }
+        let CompiledOsc {
+            graph,
+            plan,
+            xform,
+            name,
+            ..
+        } = self;
+        write_param_values(
+            graph,
+            plan,
+            xform.as_ref(),
+            values,
+            name.as_str(),
+            "automation",
+        )
+    }
 }
 
 /// The scan module's parameter mapping, shared with the compiled [`ScanParams`].
@@ -917,6 +970,11 @@ pub struct ProjectEngine {
     /// oscillation has no mix block (or a mute/idle one). The editor echoes it in the
     /// frame header so the HUD shows what the document mixer actually applied.
     last_mix: [f32; 4],
+    /// The recorded moves in force at the beat being rendered, set at the top of
+    /// [`ProjectEngine::frame_at`] from `Project::automation`. `None` (no take) leaves the
+    /// frame path exactly as it was — a project without automation renders bit-identically
+    /// to one written before the feature existed.
+    automation_now: Option<BTreeMap<String, f64>>,
 }
 
 impl ProjectEngine {
@@ -1009,6 +1067,7 @@ impl ProjectEngine {
             mix_bed: None,
             mix_notes,
             last_mix: SHAPE_ONLY_GAINS,
+            automation_now: None,
         })
     }
 
@@ -1072,6 +1131,17 @@ impl ProjectEngine {
         if self.project.cues.is_empty() {
             return Err(format!("project {:?} has no cues", self.project.name));
         }
+        // The take: the recorded moves in force at this beat's sample on the show grid, read
+        // before anything is evaluated and applied to each side after its motion write. A
+        // project with no track leaves this `None`, so the frame path is unchanged.
+        self.automation_now = if self.project.automation.is_empty() {
+            None
+        } else {
+            Some(
+                self.project
+                    .automation_at(automation_sample(beat, self.project.bpm)),
+            )
+        };
         let pos = self.project.locate(beat);
         let transition = self.project.cues[pos.cue_index].transition;
         let incoming = self.cue_osc[pos.cue_index];
@@ -1176,10 +1246,14 @@ impl ProjectEngine {
             let params = self.oscs[osc].scan.clone();
             scan_frame(&geo, &params, frame_index, 0)
         } else {
-            // No local morph: the existing whole-plan path, untouched.
+            // No local morph: the existing whole-plan path, untouched — plus the recorded
+            // automation in force for this frame, written after the motion track so a take
+            // wins over it.
             let ctx = FrameCtx::new(frame_index, self.n, self.oscs[osc].profile.fs);
+            let auto = self.automation_now.as_ref();
             let compiled = &mut self.oscs[osc];
             compiled.set_motion(local_beat)?;
+            compiled.apply_automation(auto)?;
             compiled.plan.eval_frame(&ctx).map_err(|err| {
                 format!(
                     "oscillation {:?}: cannot evaluate scan node {:?} at local beat \
@@ -1289,8 +1363,10 @@ impl ProjectEngine {
     fn read_pre_cam_geo(&mut self, osc: usize, local_beat: f64) -> Result<Geo, String> {
         let frame_index = self.frame_index(osc, local_beat);
         let ctx = FrameCtx::new(frame_index, self.n, self.oscs[osc].profile.fs);
+        let auto = self.automation_now.as_ref();
         let compiled = &mut self.oscs[osc];
         compiled.set_motion(local_beat)?;
+        compiled.apply_automation(auto)?;
         let name = compiled.name.clone();
         let geo_id = compiled.pre_cam_id.clone();
         let value = compiled
@@ -1666,6 +1742,7 @@ mod tests {
             scenes: Vec::new(),
             cues,
             triggers: Vec::new(),
+            automation: Vec::new(),
         }
     }
 
@@ -4190,5 +4267,93 @@ mod tests {
             "a refused override changes nothing"
         );
         assert!(!engine.project.looping);
+    }
+    // ---- recorded control track (issue #24) -------------------------------------------
+
+    /// `project(cues, looping)` with `a`'s transform at `tx` and a one-project take.
+    fn automated(moves: Vec<crate::project::AutoMove>) -> Project {
+        let mut p = project(vec![cue("a", 8.0, cut())], false);
+        p.automation = moves;
+        p.validate().expect("a recorded take is valid");
+        p
+    }
+
+    #[test]
+    fn a_recorded_move_reaches_the_frame_like_a_graph_value() {
+        // `xform.tx` recorded as 0.4 at the top of the show == the same graph compiled with
+        // tx 0.4, bit for bit — the automation rides the node the registry maps it to.
+        let plain = project(vec![cue("a", 8.0, cut())], false);
+        let mut moved = plain.clone();
+        moved.oscillations[0] = osc("a", "A", 0.4);
+        let mut moved_engine = ProjectEngine::new(&moved).expect("compiles");
+
+        let mut auto_engine = ProjectEngine::new(&automated(vec![crate::project::AutoMove::new(
+            0, "xform.tx", 0.4,
+        )]))
+        .expect("compiles");
+
+        for beat in [0.0, 0.25, 1.0, 3.5] {
+            let want = moved_engine.frame_at(beat).expect("moved frame");
+            let got = auto_engine.frame_at(beat).expect("automated frame");
+            assert_frames_bit_identical(
+                &got,
+                &want,
+                &format!("xform.tx automation at beat {beat}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_recorded_move_lands_on_its_sample_and_holds_until_the_next() {
+        // 96 kHz grid, 120 bpm: beat 1.0 is sample 48 000.
+        let mut engine = ProjectEngine::new(&automated(vec![
+            crate::project::AutoMove::new(0, "xform.tx", 0.4),
+            crate::project::AutoMove::new(48_000, "xform.tx", -0.4),
+        ]))
+        .expect("compiles");
+        let mut first = ProjectEngine::new(&{
+            let mut p = automated(Vec::new());
+            p.oscillations[0] = osc("a", "A", 0.4);
+            p
+        })
+        .expect("compiles");
+        let mut second = ProjectEngine::new(&{
+            let mut p = automated(Vec::new());
+            p.oscillations[0] = osc("a", "A", -0.4);
+            p
+        })
+        .expect("compiles");
+
+        // Before the second move the take holds the first value...
+        for beat in [0.0, 0.5, 0.9] {
+            let got = engine.frame_at(beat).expect("frame");
+            let want = first.frame_at(beat).expect("frame");
+            assert_frames_bit_identical(&got, &want, &format!("hold at beat {beat}"));
+        }
+        // ...and from its own sample on, the second one.
+        for beat in [1.0, 1.5, 3.0] {
+            let got = engine.frame_at(beat).expect("frame");
+            let want = second.frame_at(beat).expect("frame");
+            assert_frames_bit_identical(&got, &want, &format!("second move at beat {beat}"));
+        }
+    }
+
+    #[test]
+    fn a_move_the_graph_has_no_node_for_touches_no_frame() {
+        // `look.exposure` is a registry id with no graph slot: a take may hold it, and the
+        // frame is still exactly the plain one.
+        let mut plain_engine =
+            ProjectEngine::new(&project(vec![cue("a", 8.0, cut())], false)).expect("compiles");
+        let mut auto_engine = ProjectEngine::new(&automated(vec![crate::project::AutoMove::new(
+            0,
+            "look.exposure",
+            3.0,
+        )]))
+        .expect("compiles");
+        for beat in [0.0, 1.25, 4.0] {
+            let want = plain_engine.frame_at(beat).expect("plain frame");
+            let got = auto_engine.frame_at(beat).expect("automated frame");
+            assert_frames_bit_identical(&got, &want, &format!("inert id at beat {beat}"));
+        }
     }
 }

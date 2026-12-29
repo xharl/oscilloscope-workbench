@@ -45,10 +45,11 @@ use owb_graph::modules::{clamp_scan_samples, ImportModule, GUI_MAX_SAMPLES};
 use owb_graph::{FrameCtx, Graph, Module, ParamSpec, Plan, PortSpec, PortType, Registry, Value};
 use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
-    apply_cc_overrides, check_imports, parse_project, prepare_project, resolve_import_paths,
-    resolve_mix_paths, to_project_json, validate_cc_bindings, CcBinding, ClockSource, Cue, Ease,
-    MixLaw, MixSource, MotionMode, OscLook, OscMix, OscMotion, Project, ProjectEngine, Quantise,
-    Session, Transition, TransitionKind, Trigger, TriggerAction,
+    apply_cc_overrides, automation_sample, check_imports, parse_project, prepare_project,
+    resolve_import_paths, resolve_mix_paths, to_project_json, validate_cc_bindings, AutoMove,
+    CcBinding, Cue, Ease, MixLaw, MixSource, MotionMode, OscLook, OscMix, OscMotion, Project,
+    ProjectEngine, Quantise, ShowClock, ShowRuntime, Transition, TransitionKind, Trigger,
+    TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -801,6 +802,9 @@ pub struct ProjectDoc {
     /// frontend edits exactly the JSON the file holds and `project_save` parses it
     /// back through `owb_project`'s validation, so no second trigger dialect exists.
     pub triggers: Vec<Trigger>,
+    /// The recorded control track (issue #24): sample-stamped moves on the 96 kHz show
+    /// grid, as the document holds them. Empty when the show was never recorded.
+    pub automation: Vec<AutoMove>,
 }
 
 /// An edit of the open document (`project_save`). Absent fields are left alone.
@@ -908,6 +912,16 @@ pub enum ProjectEdit {
         name: String,
         #[serde(default)]
         motion: Option<MotionEdit>,
+    },
+    /// Replace the document's recorded control track (the live take, issue #24).
+    ///
+    /// The moves are sorted into sample order by `Project::replace_automation` and then
+    /// validated like any other document content (a registry id that names nothing, a verb
+    /// id and a non-finite value are all refused, and the file is not written). An empty
+    /// list clears the track.
+    AutomationSet {
+        #[serde(default)]
+        moves: Vec<AutoMove>,
     },
 }
 
@@ -1154,6 +1168,12 @@ fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), S
                 project.set_scene_motion(name, Some(next))?;
             }
         },
+        ProjectEdit::AutomationSet { moves } => {
+            // The take is document content: sorted into sample order, then validated — a move
+            // that names no registry id, a verb id or a non-finite value is refused and the
+            // track it would replace is left as it was.
+            project.replace_automation(moves.clone())?;
+        }
     }
     Ok(())
 }
@@ -1627,6 +1647,7 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
         oscillations,
         scenes,
         triggers: project.triggers.clone(),
+        automation: project.automation.clone(),
     })
 }
 
@@ -3822,6 +3843,19 @@ pub struct LiveStatus {
     pub last_message: Option<String>,
     /// Device underruns since the run started (0 in dry mode).
     pub underruns: u64,
+    /// The jack bay is armed: a row fired from it lands on the run's quantise (`live_arm`).
+    pub armed: bool,
+    /// The take recorder is armed (`live_record`).
+    pub recording: bool,
+    /// Moves in the take so far. `live_take` returns them; `live_record` publishes the final
+    /// take when it disarms.
+    pub take_moves: usize,
+    /// What the last hand-fired row did (`fired row 2 · scene "intro"`, or why nothing
+    /// happened). The status echo for the jack bay.
+    pub last_fire: Option<String>,
+    /// The scene the run has launched (`None` until a `scene` trigger row or
+    /// `/owb/session/scene/<name>` lands).
+    pub scene: Option<String>,
     /// A run that ended by itself leaves its error here; `None` while healthy.
     pub error: Option<String>,
 }
@@ -3853,8 +3887,26 @@ impl Default for LiveStatus {
             osc_messages: 0,
             last_message: None,
             underruns: 0,
+            armed: false,
+            recording: false,
+            take_moves: 0,
+            last_fire: None,
+            scene: None,
             error: None,
         }
+    }
+}
+
+/// How the status names a trigger row's action (`fired row 2 · scene "intro"`).
+fn describe_trigger_action(action: &TriggerAction) -> String {
+    match action {
+        TriggerAction::Next => "next".to_string(),
+        TriggerAction::Prev => "prev".to_string(),
+        TriggerAction::Hold => "hold".to_string(),
+        TriggerAction::Resume => "resume".to_string(),
+        TriggerAction::Goto(target) => format!("goto {target:?}"),
+        TriggerAction::Scene(name) => format!("scene {name:?}"),
+        TriggerAction::Param(param) => format!("param {:?}", param.id),
     }
 }
 
@@ -3884,11 +3936,12 @@ impl ClockKind {
         }
     }
 
-    /// The session's own clock source.
-    fn source(self) -> ClockSource {
+    /// The live transport's clock: the run is a `ShowRuntime`, so the two names map onto
+    /// [`ShowClock`]'s internal/MIDI pair (the host clock belongs to the CLI's show).
+    fn show_clock(self) -> ShowClock {
         match self {
-            Self::Internal => ClockSource::Internal,
-            Self::Midi => ClockSource::Midi,
+            Self::Internal => ShowClock::Internal,
+            Self::Midi => ShowClock::Midi,
         }
     }
 }
@@ -3936,8 +3989,36 @@ impl MidiPump for ByteSource {
 /// One live run's transport — project session, clock, inputs and counters — with
 /// no device and no thread. `turn` is one frame's worth of work; the live thread
 /// and the tests both drive it, so the tested path is the path that plays.
+/// A control the workbench posts into a running transport (issue #24).
+///
+/// The run owns its thread, so the desk's buttons — the jack-bay fire, the take recorder and
+/// the jack-bay arm — reach it as messages, drained once per frame. Nothing here carries
+/// audio or MIDI: the commands are the same gestures a controller could make, applied on the
+/// run's own quantise, so the two surfaces cannot drift apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LiveCommand {
+    /// Arm (`true`) or disarm the jack bay: only an armed bay fires a row (`live_arm`).
+    Arm(bool),
+    /// Arm (`true`) or disarm the take recorder (`live_record`). Disarming publishes the
+    /// take for `live_take`; the run keeps playing.
+    Record(bool),
+    /// Fire trigger row `row` by hand, on the run's quantise (`live_fire`).
+    Fire(usize),
+}
+
+/// The finished take, shared between the transport thread and the handle that serves
+/// `live_take`: the moves of the last recorded pass, sample-stamped on the show grid.
+#[derive(Default)]
+struct TakeSlot {
+    moves: Vec<AutoMove>,
+    /// How many takes have been published, so the UI can tell a new take from the last one.
+    takes: u64,
+}
+
 struct LiveRunner {
-    session: Session,
+    /// The live transport: `Session` plus the scene runtime, so a `scene` trigger row (from
+    /// a controller or the jack bay) actually switches the picture, with its crossfade.
+    show: ShowRuntime,
     clock: ClockKind,
     quantise: Quantise,
     dry: bool,
@@ -3967,6 +4048,23 @@ struct LiveRunner {
     music_path: Option<String>,
     /// The mixer gains (`mixShape` / `mixMusic`, default 1,1 each).
     mix_gains: owb_dsp::mix::MixGains,
+    /// Commands posted by the workbench, drained at the top of every turn.
+    commands: Option<mpsc::Receiver<LiveCommand>>,
+    /// The jack bay is armed: a row only fires from the bay while this is true.
+    armed: bool,
+    /// The take recorder is armed (explicit arm/record/disarm, `docs/architecture.md` §16.4).
+    recording: bool,
+    /// The take so far: one move per changed value, stamped on the show grid.
+    take: Vec<AutoMove>,
+    /// The last value recorded per id, so a held value writes one move, not one per frame.
+    take_last: BTreeMap<String, f64>,
+    /// The registry ids a take can hold: the ids this document's `param` trigger rows write.
+    /// A live run's control surface is its trigger table, so this is the whole of it.
+    take_ids: Vec<String>,
+    /// The last row fired by hand, as the status echoes it.
+    last_fire: Option<String>,
+    /// Where a take is published for `live_take` (shared with the handle).
+    take_out: Option<Arc<Mutex<TakeSlot>>>,
 }
 
 impl LiveRunner {
@@ -4066,15 +4164,25 @@ impl LiveRunner {
             .collect();
         let total_beats = project.total_beats();
         let project_bpm = project.bpm;
-        let session = Session::new(project, clock.source())
+        // The ids a take can hold: every parameter a `param` trigger row of this document
+        // writes. Read before the project moves into the runtime.
+        let mut take_ids: Vec<String> = Vec::new();
+        for trigger in &project.triggers {
+            if let TriggerAction::Param(param) = &trigger.action {
+                if !take_ids.iter().any(|id| id == &param.id) {
+                    take_ids.push(param.id.clone());
+                }
+            }
+        }
+        let show = ShowRuntime::new(project, clock.show_clock())
             .map_err(|err| format!("live: cannot play {path}: {err}"))?;
-        let n = session
+        let n = show
             .project()
             .samples_per_frame(&Registry::default())
             .map_err(|err| format!("live: cannot play {path}: {err}"))?;
 
         Ok(Self {
-            session,
+            show,
             clock,
             quantise,
             dry: options.dry,
@@ -4096,6 +4204,14 @@ impl LiveRunner {
             music,
             music_path,
             mix_gains,
+            commands: None,
+            armed: false,
+            recording: false,
+            take: Vec::new(),
+            take_last: BTreeMap::new(),
+            take_ids,
+            last_fire: None,
+            take_out: None,
         })
     }
 
@@ -4181,31 +4297,148 @@ impl LiveRunner {
 
     /// `Start`: beat 0, playing (the CLI's `transport_start(0.0)`).
     fn start_transport(&mut self) {
-        self.session.transport_start(0.0);
+        self.show.transport_start(0.0);
     }
 
     /// Advance the internal clock (a no-op under a MIDI clock).
     fn advance(&mut self, step: f64) {
-        self.session.advance_internal(step);
+        self.show.advance_internal(step);
     }
 
-    /// One turn: drain the OSC surface and the MIDI input, then ask the session for
-    /// the frame at `now_secs`. `Ok(None)` means the transport has no beat, and the
-    /// caller writes a silence frame instead of skipping the turn.
+    /// Attach the command channel the workbench posts the desk's buttons to.
+    fn set_commands(&mut self, commands: mpsc::Receiver<LiveCommand>) {
+        self.commands = Some(commands);
+    }
+
+    /// Publish a finished take for `live_take` (bumping the take counter).
+    fn publish_take(&mut self) {
+        let Some(slot) = self.take_out.as_ref() else {
+            return;
+        };
+        if let Ok(mut slot) = slot.lock() {
+            slot.moves = self.take.clone();
+            slot.takes += 1;
+        }
+    }
+
+    /// Drain the desk's commands. Bounded per turn like the OSC surface: a flood must not
+    /// starve the frame clock.
+    ///
+    /// `Fire` is refused (counted nowhere, the status says so) while the bay is disarmed —
+    /// the arm is the safety a live desk needs, and an unarmed click must do nothing rather
+    /// than jump the show.
+    fn drain_commands(&mut self, now_secs: f64) {
+        let Some(commands) = self.commands.take() else {
+            return;
+        };
+        for _ in 0..64 {
+            match commands.try_recv() {
+                Ok(LiveCommand::Arm(armed)) => self.armed = armed,
+                Ok(LiveCommand::Record(armed)) => {
+                    self.recording = armed;
+                    if !armed {
+                        // Disarm publishes the take (the explicit record/disarm pair of
+                        // §16.4): the UI then decides whether to write it into the show.
+                        self.publish_take();
+                    }
+                }
+                Ok(LiveCommand::Fire(row)) => self.fire_row(row, now_secs),
+                Err(mpsc::TryRecvError::Empty) => break,
+                // The handle dropped the sender: the run keeps playing, unarmed/no desk.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.commands = None;
+                    return;
+                }
+            }
+        }
+        self.commands = Some(commands);
+    }
+
+    /// Land one hand-fired row on the run's quantise (`Session::fire_row`), echoing what
+    /// happened in the status. A disarmed bay, a row past the end and a row whose action the
+    /// session refuses all leave the show where it was.
+    fn fire_row(&mut self, row: usize, _now_secs: f64) {
+        if !self.armed {
+            self.last_fire = Some(format!("row {row}: bay is disarmed"));
+            return;
+        }
+        match self.show.fire_row(row, self.quantise) {
+            Ok(()) => {
+                let action = self
+                    .show
+                    .project()
+                    .triggers
+                    .get(row)
+                    .map(|trigger| describe_trigger_action(&trigger.action))
+                    .unwrap_or_else(|| "row".to_string());
+                self.last_fire = Some(format!("fired row {row} · {action}"));
+            }
+            Err(err) => self.last_fire = Some(format!("row {row}: {err}")),
+        }
+    }
+
+    /// Record every trigger-written parameter that changed since the last frame, stamped on
+    /// the show grid from `beat` (so the take replays where it was performed even if the
+    /// tempo is edited later).
+    ///
+    /// Only ids the desk has actually written are recorded: the trigger engine's own layer
+    /// must hold a value for the id, so an untouched parameter never lands in the take as
+    /// its registry default (which would overwrite the document's own graph value on replay).
+    fn record_take(&mut self, beat: f64) {
+        if !self.recording {
+            return;
+        }
+        let sample = automation_sample(beat, self.show.project().bpm);
+        let mut changed: Vec<(String, f64)> = Vec::new();
+        for id in &self.take_ids {
+            if self
+                .show
+                .trigger_engine()
+                .params()
+                .stored(owb_params::Layer::Trigger, id)
+                .is_none()
+            {
+                continue;
+            }
+            let Some(value) = self.show.param_value(id) else {
+                continue;
+            };
+            if self.take_last.get(id).copied() == Some(value) {
+                continue;
+            }
+            changed.push((id.clone(), value));
+        }
+        for (id, value) in changed {
+            self.take_last.insert(id.clone(), value);
+            self.take.push(AutoMove::new(sample, id, value));
+        }
+    }
+
+    /// One turn: drain the desk's commands, the OSC surface and the MIDI input, then ask the
+    /// session for the frame at `now_secs`. `Ok(None)` means the transport has no beat, and
+    /// the caller writes a silence frame instead of skipping the turn.
     fn turn(&mut self, now_secs: f64) -> Result<Option<Frame>, String> {
+        self.drain_commands(now_secs);
         self.drain_osc(now_secs);
         if let Some((source, _)) = self.midi.as_mut() {
             for msg in source.drain_messages() {
-                self.session.on_midi(&msg, now_secs, self.quantise);
+                self.show.on_midi(&msg, now_secs, self.quantise);
             }
         }
-        let mut frame = self.session.frame_now(now_secs)?;
+        let mut frame = self.show.frame_now(now_secs)?;
         // The mixer: frame k (the count before this one) takes bed samples k·n .. k·n+n and
         // sums them into the shape (shape·gs + music·gm) — the offline `--music` rule. A
         // stopped transport still plays the music (the shape is the silence frame).
         if let Some(bed) = &self.music {
             let target = frame.get_or_insert_with(|| Frame::new(0, self.n));
             owb_dsp::mix::mix_into(&mut target.xy, bed.frame(self.frames, self.n), self.mix_gains);
+        }
+        // The take records after the frame it belongs to: the beat the desk heard is the one
+        // the move is stamped with (absolute time, so asking twice changes nothing).
+        if self.recording {
+            if let Ok(Some(beat)) = self.show.beat_now(now_secs) {
+                self.record_take(beat);
+            }
         }
         self.frames += 1;
         if frame.is_none() {
@@ -4234,7 +4467,7 @@ impl LiveRunner {
                 continue;
             };
             let address = msg.address.clone();
-            if self.session.on_osc(&msg, now_secs, self.quantise) {
+            if self.show.on_osc(&msg, now_secs, self.quantise) {
                 self.osc_messages += 1;
                 self.last_message = Some(address);
             }
@@ -4245,10 +4478,18 @@ impl LiveRunner {
     /// `Session::position`, the inputs, and the run's counters. `running` is
     /// false for the final snapshot.
     fn snapshot(&mut self, now_secs: f64, running: bool, error: Option<String>) -> LiveStatus {
-        let playing = self.session.is_playing(now_secs);
-        let held = self.session.is_held();
+        // A run that ends (STOP, or a refusal after it started) publishes whatever take it
+        // was holding, so a stop mid-recording does not lose the moves already recorded.
+        if !running && !self.take.is_empty() {
+            self.publish_take();
+        }
+        let playing = self.show.is_playing(now_secs);
+        let held = self.show.is_held();
         let (beat, cue_index, beat_in_cue, bpm, total_beats);
-        match self.session.position(now_secs) {
+        // `position` reports a refused scene launch as an error; the playhead itself is still
+        // valid, so a failed launch falls back to the last reported position instead of
+        // blanking the panel.
+        match self.show.position(now_secs).unwrap_or(None) {
             Some(pos) => {
                 beat = pos.beat;
                 cue_index = pos.cue_index;
@@ -4264,7 +4505,7 @@ impl LiveRunner {
                 beat = self.last_beat;
                 bpm = self.last_bpm;
                 total_beats = self.total_beats;
-                let pos = self.session.project().locate(beat);
+                let pos = self.show.project().locate(beat);
                 cue_index = pos.cue_index;
                 beat_in_cue = pos.beat_in_cue;
             }
@@ -4303,6 +4544,11 @@ impl LiveRunner {
             osc_messages: self.osc_messages,
             last_message: self.last_message.clone(),
             underruns: self.underruns,
+            armed: self.armed,
+            recording: self.recording,
+            take_moves: self.take.len(),
+            last_fire: self.last_fire.clone(),
+            scene: self.show.current_scene().map(str::to_string),
             error,
         }
     }
@@ -4346,10 +4592,50 @@ fn push_live_frame(sink: &mut CpalSink, frame: &Frame, stop: &AtomicBool) -> Res
         .map_err(|err| PushError::Failed(format!("live: cannot write to the device: {err}")))
 }
 
-/// The live thread's shared state: the stop flag and the snapshot the UI polls.
+/// The live thread's shared state: the stop flag, the snapshot the UI polls, the channel the
+/// desk's buttons post to and the take the recorder publishes.
 struct LiveShared {
     stop: AtomicBool,
     status: Mutex<LiveStatus>,
+    /// The running transport's command channel; `None` before the thread has opened (and
+    /// after the handle dropped it).
+    commands: Mutex<Option<mpsc::Sender<LiveCommand>>>,
+    /// The last finished take, read by `live_take`.
+    take: Arc<Mutex<TakeSlot>>,
+}
+
+impl LiveShared {
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(LiveStatus::default()),
+            commands: Mutex::new(None),
+            take: Arc::new(Mutex::new(TakeSlot::default())),
+        }
+    }
+
+    /// Post one command into the run. `Err` when no transport thread is listening.
+    fn post(&self, command: LiveCommand) -> Result<(), String> {
+        let sender = self
+            .commands
+            .lock()
+            .map_err(|_| "live: the command channel is unavailable".to_string())?
+            .clone();
+        match sender {
+            Some(sender) => sender
+                .send(command)
+                .map_err(|_| "live: the transport thread has ended".to_string()),
+            None => Err("live: no run is listening for commands (start the transport)".to_string()),
+        }
+    }
+
+    /// The last finished take.
+    fn take(&self) -> Vec<AutoMove> {
+        self.take
+            .lock()
+            .map(|slot| slot.moves.clone())
+            .unwrap_or_default()
+    }
 }
 
 fn publish_live_status(shared: &LiveShared, status: LiveStatus) {
@@ -4433,6 +4719,19 @@ fn live_thread(
         runner.device = Some(format!("{:?} ({})", sink.device_name(), sink.device_id()));
         Some(sink)
     };
+
+    // The desk's buttons: the channel is created here, its sender published to the handle,
+    // and the take slot shared so `live_take` reads what the recorder publishes.
+    let (command_tx, command_rx) = mpsc::channel();
+    runner.set_commands(command_rx);
+    runner.take_out = Some(Arc::clone(&shared.take));
+    if let Ok(mut slot) = shared.commands.lock() {
+        *slot = Some(command_tx);
+    }
+    // A take from a previous run is not this run's: the slot starts empty.
+    if let Ok(mut slot) = shared.take.lock() {
+        slot.moves.clear();
+    }
 
     runner.start_transport();
     let startup = runner.snapshot(0.0, true, None);
@@ -4590,10 +4889,7 @@ impl LiveHandle {
     /// back as this call's error instead of a run that silently plays nothing.
     fn start(&self, path: String, options: LiveOptions) -> Result<LiveStatus, String> {
         self.stop();
-        let shared = Arc::new(LiveShared {
-            stop: AtomicBool::new(false),
-            status: Mutex::new(LiveStatus::default()),
-        });
+        let shared = Arc::new(LiveShared::new());
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
         let thread_cc = self.cc.clone();
@@ -4641,6 +4937,30 @@ impl LiveHandle {
             force_live_stopped(shared);
         }
         self.status()
+    }
+
+    /// Post one command into the running transport (`live_arm` / `live_record` /
+    /// `live_fire`). The run adopts it on its next frame; the snapshot returned is the one at
+    /// the time of the call, so the UI's poll is what shows the effect.
+    fn command(&self, command: LiveCommand) -> Result<LiveStatus, String> {
+        let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
+        match shared {
+            Some(shared) => {
+                shared.post(command)?;
+                Ok(shared
+                    .status
+                    .lock()
+                    .map(|status| status.clone())
+                    .unwrap_or_default())
+            }
+            None => Err("live: no run is listening for commands (start the transport)".to_string()),
+        }
+    }
+
+    /// The last finished take (empty when nothing has been recorded this run).
+    fn take(&self) -> Vec<AutoMove> {
+        let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
+        shared.map(|shared| shared.take()).unwrap_or_default()
     }
 
     /// The last snapshot; `running: false` once the thread has ended.
@@ -5249,6 +5569,40 @@ async fn live_stop(handle: State<'_, LiveHandle>) -> Result<LiveStatus, String> 
 #[tauri::command]
 fn live_status(handle: State<'_, LiveHandle>) -> LiveStatus {
     handle.status()
+}
+
+/// Arm (`true`) or disarm the jack bay: while armed, `live_fire` lands a trigger row on the
+/// running transport's quantise; disarmed, a click does nothing and the status says so.
+///
+/// The arm is a live-desk safety, not document data: a controller's mapped note/CC still
+/// fires its row whether the bay is armed or not — the arm only gates the UI's own button
+/// (issue #24's "a live CC binding stays live control").
+#[tauri::command]
+async fn live_arm(handle: State<'_, LiveHandle>, armed: bool) -> Result<LiveStatus, String> {
+    handle.command(LiveCommand::Arm(armed))
+}
+
+/// Arm (`true`) or disarm the take recorder. Disarming publishes the take, which `live_take`
+/// returns; writing it into the `.owb` is the document's own edit (`project_save` with an
+/// `automationSet` op), so a recording never rewrites the show behind the user's back.
+#[tauri::command]
+async fn live_record(handle: State<'_, LiveHandle>, armed: bool) -> Result<LiveStatus, String> {
+    handle.command(LiveCommand::Record(armed))
+}
+
+/// Fire trigger row `row` from the jack bay, on the running transport's quantise. A refused
+/// row (no such row, or a disarmed bay) is reported in the reply's `lastFire`, not as an
+/// error: a live desk must not lose the run over a mis-click.
+#[tauri::command]
+async fn live_fire(handle: State<'_, LiveHandle>, row: usize) -> Result<LiveStatus, String> {
+    handle.command(LiveCommand::Fire(row))
+}
+
+/// The last finished take: the recorded control moves (sample-stamped on the 96 kHz show
+/// grid), ready to be written into the `.owb` with an `automationSet` edit.
+#[tauri::command]
+fn live_take(handle: State<'_, LiveHandle>) -> Vec<AutoMove> {
+    handle.take()
 }
 
 /// The host's MIDI input ports (for the MIDI-clock selector). `Err` when the MIDI
@@ -6254,6 +6608,10 @@ pub fn run() {
             live_start,
             live_stop,
             live_status,
+            live_arm,
+            live_record,
+            live_fire,
+            live_take,
             live_ports,
             live_devices,
             audio_inputs,
@@ -10168,10 +10526,7 @@ mod tests {
     /// so `live_status` never reports a dead run as running.
     #[test]
     fn live_ready_failure_publishes_a_stopped_status() {
-        let shared = Arc::new(LiveShared {
-            stop: AtomicBool::new(false),
-            status: Mutex::new(LiveStatus::default()),
-        });
+        let shared = Arc::new(LiveShared::new());
         let (ready_tx, ready_rx) = mpsc::channel();
         drop(ready_rx); // the command that asked for the run is gone
         let thread_shared = Arc::clone(&shared);
@@ -10197,10 +10552,7 @@ mod tests {
     #[test]
     fn live_stop_forces_a_stopped_status() {
         let handle = LiveHandle::new();
-        let shared = Arc::new(LiveShared {
-            stop: AtomicBool::new(false),
-            status: Mutex::new(LiveStatus::default()),
-        });
+        let shared = Arc::new(LiveShared::new());
         publish_live_status(
             &shared,
             LiveStatus {
@@ -11578,5 +11930,232 @@ mod tests {
             .err()
             .expect("a short xy is refused");
         assert!(err.contains("live frame"), "{err}");
+    }
+    // ---- control recording and the jack bay (issue #24) --------------------------------
+
+    /// A tiny recordable `.owb`: one oscillation, one 8-beat cue, one scene and two rows —
+    /// note 70 fires the scene, CC 24 sets `warp.amount`. Written into a scratch dir so the
+    /// live runner can open it like any document.
+    fn recordable_project(tag: &str) -> std::path::PathBuf {
+        let mut g = Graph::new();
+        let src = g.add_node(owb_graph::Node::new("src", "text").with_text("OWB"));
+        let fit = g.add_node(owb_graph::Node::new("fit", "fit").with_params(vec![0.08]));
+        let scan = g.add_node(owb_graph::Node::new("scan", "scan").with_params(vec![128.0]));
+        g.connect((src, 0), (fit, 0));
+        g.connect((fit, 0), (scan, 0));
+
+        let mut project = Project::new("record-test");
+        project.bpm = 120.0;
+        project.oscillations = vec![owb_project::osc::Oscillation::new("a", g)];
+        project.cues = vec![Cue::new("a", 8.0, Transition::cut())];
+        let mut scene = owb_project::Scene::new("intro");
+        scene.oscillation = Some("a".into());
+        scene.params.insert("fit.margin".into(), 0.3);
+        project.scenes = vec![scene];
+        project.triggers = vec![
+            Trigger::new(TriggerOn::Note(70), TriggerAction::Scene("intro".into())),
+            Trigger::new(
+                TriggerOn::Cc(24),
+                TriggerAction::Param(owb_project::ParamAction {
+                    id: "warp.amount".into(),
+                    value: Some(0.5),
+                    range: None,
+                    curve: owb_project::ParamCurve::Linear,
+                }),
+            ),
+        ];
+        let text = owb_project::to_project_json(&project).expect("the fixture is valid");
+        let dir = std::env::temp_dir().join(format!("owb-gui-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create the scratch dir");
+        let path = dir.join("record.owb");
+        fs::write(&path, text).expect("write the fixture");
+        path
+    }
+
+    /// A dry runner on the internal clock with its command channel and a take slot attached.
+    fn recordable_runner(
+        path: &std::path::Path,
+    ) -> (LiveRunner, mpsc::Sender<LiveCommand>, Arc<Mutex<TakeSlot>>) {
+        let text = path.to_str().expect("path is UTF-8").to_string();
+        let mut runner = LiveRunner::prepare(
+            &text,
+            &LiveOptions {
+                clock: Some("internal".to_string()),
+                dry: true,
+                ..LiveOptions::default()
+            },
+        )
+        .expect("the fixture plays");
+        let (tx, rx) = mpsc::channel();
+        runner.set_commands(rx);
+        let take = Arc::new(Mutex::new(TakeSlot::default()));
+        runner.take_out = Some(Arc::clone(&take));
+        runner.start_transport();
+        (runner, tx, take)
+    }
+
+    /// Step the dry transport `frames` times, one frame period each (the `live_thread` loop
+    /// without a device). At 128 samples per frame and 96 kHz a frame is 1.33 ms, so a beat at
+    /// 120 bpm (`FRAMES_PER_BEAT`) is 375 of them.
+    fn step_dry(runner: &mut LiveRunner, frames: u64) {
+        let dt = runner.dt;
+        for k in 0..frames {
+            let now = k as f64 * dt;
+            runner.turn(now).expect("frame");
+            runner.advance(dt);
+        }
+    }
+
+    /// Frames per beat for the `recordable_project` fixture: 0.5 s of 128-sample frames at
+    /// 96 kHz.
+    const FRAMES_PER_BEAT: u64 = 375;
+
+    /// #24: the jack bay only fires while it is armed, and an armed fire lands the row's
+    /// action on the run's quantise — the scene trigger now has a producer in the live run
+    /// (the runtime is a `ShowRuntime`, so the scene actually launches).
+    #[test]
+    fn issue_24_jack_bay_fires_a_scene_only_while_armed() {
+        let path = recordable_project("bay");
+        let (mut runner, tx, _take) = recordable_runner(&path);
+
+        // Disarmed: the click is refused and the status says why.
+        tx.send(LiveCommand::Fire(0)).expect("the run is listening");
+        step_dry(&mut runner, 2);
+        let status = runner.snapshot(0.0, true, None);
+        assert!(
+            status
+                .last_fire
+                .as_deref()
+                .unwrap_or("")
+                .contains("disarmed"),
+            "an unarmed bay must refuse the fire: {:?}",
+            status.last_fire
+        );
+        assert_eq!(status.scene, None, "nothing launched");
+
+        // Armed: the scene row lands on the next beat and the runtime launches it.
+        tx.send(LiveCommand::Arm(true)).expect("arm");
+        tx.send(LiveCommand::Fire(0)).expect("fire");
+        // The run's quantise is `beat`: the scene lands on the next grid line.
+        step_dry(&mut runner, FRAMES_PER_BEAT + 8);
+        let status = runner.snapshot(60.0 / 120.0, true, None);
+        assert!(status.armed, "the bay stays armed");
+        assert!(
+            status
+                .last_fire
+                .as_deref()
+                .unwrap_or("")
+                .contains("scene \"intro\""),
+            "the fire is echoed with its action: {:?}",
+            status.last_fire
+        );
+        assert_eq!(
+            status.scene.as_deref(),
+            Some("intro"),
+            "the scene actually launched on the run"
+        );
+
+        // A row past the end is refused into the status, not as an error: the run keeps going.
+        tx.send(LiveCommand::Fire(42)).expect("fire");
+        step_dry(&mut runner, 2);
+        let status = runner.snapshot(0.0, true, None);
+        assert!(
+            status.last_fire.as_deref().unwrap_or("").contains("42"),
+            "{:?}",
+            status.last_fire
+        );
+        assert!(status.running, "a mis-click never stops the run");
+        let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    }
+
+    /// #24: the take recorder is explicit — armed, it records the desk's parameter moves
+    /// (one move per change, sample-stamped on the 96 kHz show grid); disarming publishes
+    /// the take for `live_take`.
+    #[test]
+    fn issue_24_take_records_a_fired_param_row_and_publishes_on_disarm() {
+        let path = recordable_project("take");
+        let (mut runner, tx, take) = recordable_runner(&path);
+        tx.send(LiveCommand::Arm(true)).expect("arm");
+        tx.send(LiveCommand::Record(true)).expect("record");
+
+        // Nothing written yet: an untouched parameter never lands in the take (its registry
+        // default would overwrite the document's own graph value on replay).
+        step_dry(&mut runner, 2);
+        let status = runner.snapshot(0.0, true, None);
+        assert!(status.recording, "the recorder is armed");
+        assert_eq!(status.take_moves, 0, "no move without a control change");
+
+        // A `param` row set by hand is a live control move: it is recorded once, not once
+        // per frame.
+        tx.send(LiveCommand::Fire(1)).expect("fire");
+        step_dry(&mut runner, FRAMES_PER_BEAT + 8);
+        let status = runner.snapshot(0.0, true, None);
+        assert!(status.take_moves >= 1, "the moved parameter is recorded");
+        let moves = take.lock().expect("take slot").moves.clone();
+        assert!(
+            moves.is_empty(),
+            "the take is only published on disarm, not while recording"
+        );
+
+        tx.send(LiveCommand::Record(false)).expect("disarm");
+        step_dry(&mut runner, 2);
+        let moves = take.lock().expect("take slot").moves.clone();
+        assert_eq!(
+            moves.iter().filter(|mv| mv.id == "warp.amount").count(),
+            1,
+            "one move per change, not one per frame: {moves:?}"
+        );
+        assert_eq!(moves[0].id, "warp.amount");
+        assert!(
+            (moves[0].value - 0.5).abs() < 1e-9,
+            "the recorded value is the one the row wrote: {:?}",
+            moves[0]
+        );
+        assert!(
+            moves[0].sample > 0,
+            "the move is stamped where it was performed: {:?}",
+            moves[0]
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    }
+
+    /// #24: the take reaches the document through the ordinary write path —
+    /// `ProjectEdit::AutomationSet` sorts it, validates it and refuses a bad move without
+    /// touching the track that is already there.
+    #[test]
+    fn issue_24_automation_set_edit_writes_the_take_into_the_show() {
+        let path = recordable_project("edit");
+        let text = fs::read_to_string(&path).expect("the fixture reads");
+        let mut project = parse_project(&text).expect("the fixture parses");
+
+        let moves = vec![
+            AutoMove::new(96_000, "warp.amount", 0.75),
+            AutoMove::new(0, "warp.amount", 0.25),
+        ];
+        apply_project_edit(&mut project, &ProjectEdit::AutomationSet { moves })
+            .expect("a take is a valid edit");
+        let samples: Vec<u64> = project.automation.iter().map(|mv| mv.sample).collect();
+        assert_eq!(samples, vec![0, 96_000], "the write path sorts the take");
+        let json = owb_project::to_project_json(&project).expect("the document serialises");
+        assert!(json.contains("\"automation\""), "{json}");
+        let back = parse_project(&json).expect("its own output parses");
+        assert_eq!(back.automation, project.automation);
+
+        // A move that names no registry id is refused and the existing track survives.
+        let err = apply_project_edit(
+            &mut project,
+            &ProjectEdit::AutomationSet {
+                moves: vec![AutoMove::new(0, "nope.nope", 1.0)],
+            },
+        )
+        .expect_err("an unknown id is a document error");
+        assert!(err.contains("unknown parameter id"), "{err}");
+        assert_eq!(
+            project.automation.len(),
+            2,
+            "the refused edit changed nothing"
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
     }
 }
