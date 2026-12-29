@@ -156,6 +156,47 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   paused exposure edit → frame 37.7 ms median before → 15.1 ms median after (n=48, p95
   19.9 ms); steady-state DOM cost unchanged (0 layouts / 0 recalcs per second). `docs/gui.md`,
   `perf/RESULTS.md` (2026-12-29 section) and `docs/laptop-test.md` updated.
+- **The scan's post-processing no longer repairs the picture after the fact (issue #43)** —
+  three defects in `owb-scan`, all where a filter re-made the frame instead of preserving it:
+  - *Closed strokes lost their final arc.* `resample_stroke` sampled a closed stroke at
+    `s = j/count · L`, so the last sample sat one step short of the start and the following
+    transition jumped to the *next* stroke's start — the loop's last arc (`Lᵢ/nᵢ`) was never
+    emitted. A stroke's block now spans its whole length with both ends included
+    (`s = j/(count−1) · L`), so a closed stroke's last sample lands on its own start and the
+    loop closes inside the block. A closed stroke starved to two samples (the allocation
+    floor) splits the loop at `L/2` instead, since two points cannot both cover a loop and
+    return to the start. Pinned by `scan_closed_stroke_closes_the_loop` (401 samples on a unit
+    square: corners hit, last sample at the start, drawn length = the perimeter 4) and
+    `scan_closed_stroke_draws_its_final_arc_at_low_budget` (five samples cover the whole
+    perimeter; two samples do not collapse).
+  - *The prefilter was not circular.* `prefilter` ran a forward and a backward one-pole as if
+    the buffer were an open line, seeded on its first/last sample, although a frame is a
+    closed loop: sample 0 and the seam sat in the start-up transient while the interior was
+    at steady state. Both passes now start from the loop's **periodic steady state**, computed
+    in closed form (`s = a · Σ bⁿ⁻¹⁻ⁱ xᵢ / (1 − bⁿ)`, Horner + `expm1`), so the seam is
+    filtered like the interior and the result is invariant under rotating the frame. Pinned by
+    `prefilter_is_circular_and_exact_over_the_seam` (100 whole cycles: every sample, sample 0
+    and the wrap included, matches the analytic `|H|²` gain to 1e-9) and
+    `prefilter_treats_the_frame_as_a_cycle` (rotate-then-filter = filter-then-rotate).
+    DC stays at 1.0 to within 1e-12.
+  - *The slew limiter rescaled the whole frame at the seam.* `slew_limit_closed` ranked the
+    closing step as just another over-long step and, when the seam exceeded
+    `p.slew_limit`, scaled the entire frame about its sample centroid by `max_step / seam`. A
+    local seam violation — typically a closing transition the gap budget under-samples — was
+    therefore a global amplitude change that breathed as the closing jump changed (a 1.0-unit
+    closing jump at `max_step = 0.01` shrank the whole figure 100×). The limiter now closes
+    the seam **only out of the slack the two steps touching it already have** (each endpoint
+    moves by at most `max_step · (1 − 1e-4) − step`, so no adjacent step can be lengthened
+    past the bound) and is all-or-nothing: a loop that cannot afford the repair is returned
+    exactly as the open-path pass left it, never rescaled. A closing transition the gap
+    cannot pay for (`jump / (gap + 1) > max_step`) keeps its over-long seam, which
+    `probe::measure` / `seam::probe` report — sizing the gap by jump distance is #38. This
+    supersedes #15's "always bound the closing step": the frame's size is not spent on it.
+    Pinned by `slew_limit_closed_never_rescales_the_frame_for_the_seam` (bit-identical to the
+    open-path result), `slew_limit_closed_closes_the_seam_from_local_slack` (seam closed, no
+    new violation, only the two seam endpoints moved) and
+    `issue_43_slew_limit_keeps_the_figure_and_reports_the_seam`. `docs/architecture.md` §7
+    steps 4 and 7 updated.
 
 ## [v0.3.0-beta.1] - 2026-12-28
 

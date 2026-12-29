@@ -140,14 +140,18 @@ Input: Shape (all strokes merged), N, style. Steps:
    the `length` and `time-weight` (∝ length × weight) modes remain selectable; deterministic
    rounding (no drift). When strokes cannot each get a usable share, the frame **reports the
    depleted budget** instead of silently starving them (#47).
-4. **Arc-length resample**: s_k = k·Lᵢ/nᵢ, linear within segments, optional Catmull-Rom. A
-   closed stroke closes: its last sample sits one step from its start and the loop's final
-   arc is drawn (#43).
+4. **Arc-length resample**: s_k = k·Lᵢ/(nᵢ−1) — both ends included — linear within segments,
+   optional Catmull-Rom. A closed stroke closes: its last sample lands on its own start and
+   the loop's final arc is drawn inside the block (#43); a closed stroke starved to two
+   samples splits the loop rather than collapsing onto the start.
 5. **Speed profile**: constant by default; per-stroke easing gives dwell = brightness.
 6. **Transitions**: Z blank (k samples, Z=0) or fast jump.
 7. **Pre-filter / slew limit**: LP ≈ 0.4 fs or bounded curvature; zero-phase offline,
-   causal + delay-compensated live; **circular over a closed stroke** and never a whole-frame
-   rescale (#43); one extra sample at kinks.
+   causal + delay-compensated live; **circular over the closed frame** — the prefilter starts
+   from the loop's periodic steady state, so the seam is filtered like the interior — and the
+   slew limiter **never rescales the frame**: it closes the seam only out of the slack the two
+   steps touching it already have, and a seam the gap budget cannot pay for is left for the
+   probe to report and sized correctly by #38 (#43); one extra sample at kinks.
 8. Emit `Frame`.
 
 Seam rule: because every frame is closed, sample N−1 → 0 is a real path segment, not a

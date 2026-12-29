@@ -36,74 +36,116 @@ pub fn slew_limit(xy: &mut [f64], max_step: f64) {
     }
 }
 
-/// Headroom the closing contraction leaves under `max_step` (one part in `1e4`): the limiter
-/// works in `f64` but a `Frame` stores `f32`, so a closure landing exactly on the bound could
-/// round a few ulps above it.
-const CLOSURE_MARGIN: f64 = 1e-4;
+/// Headroom the seam repair leaves under `max_step` (one part in `1e4`): the limiter works in
+/// `f64` but a `Frame` stores `f32`, so a closure landing exactly on the bound could round a
+/// few ulps above it.
+const SEAM_MARGIN: f64 = 1e-4;
+
+/// Length of the step from sample `a` to sample `b` of an interleaved xy buffer.
+fn chord(xy: &[f64], a: usize, b: usize) -> f64 {
+    let dx = xy[2 * b] - xy[2 * a];
+    let dy = xy[2 * b + 1] - xy[2 * a + 1];
+    (dx * dx + dy * dy).sqrt()
+}
 
 /// Clamp every step of a **closed** frame — interior `i-1 -> i` *and* the closing `n-1 -> 0`
-/// seam — to `max_step`, in place (interleaved xy).
+/// seam — to `max_step`, in place (interleaved xy), **without ever changing the frame's size**.
 ///
 /// A frame is a closed loop: `n-1 -> 0` is a real path segment with the same per-sample bound
 /// as the interior steps, so [`slew_limit`]'s open-path pass alone is not enough when the seam
 /// is over the limit. This wrapper first runs that pass unchanged, then measures the seam:
 ///
 /// - **Seam already complies** (`<= max_step`): the buffer is returned exactly as
-/// [`slew_limit`] left it — bit for bit the open-path result.
-/// - **Seam over the limit**: the whole frame is scaled about its sample centroid by
-/// `(1 - CLOSURE_MARGIN) * max_step / seam`. A homothety scales every step by the same
-/// factor, so the seam lands just under the bound and the interior steps shrink with it; the
-/// frame keeps its shape, only its amplitude is lowered.
+///   [`slew_limit`] left it — bit for bit the open-path result.
+/// - **Seam over the limit**: the seam is closed *locally*, out of the headroom the two steps
+///   that touch it already have. The seam's two endpoints are pulled toward each other along
+///   the seam direction, each by at most the slack (`max_step * (1 - SEAM_MARGIN) - step`) of
+///   the interior step it sits on, so the move can never lengthen an adjacent step past the
+///   bound (the triangle
+///   inequality: moving one endpoint of a step by `d` changes that step's length by at most
+///   `d`) and **no other sample of the frame moves at all**. The repair is all-or-nothing: if
+///   the two steps cannot afford the whole excess the frame is returned untouched rather than
+///   half-repaired.
 ///
-/// Policy: the open-path pass anchors the frame at sample 0, which makes the limit deterministic
-/// and exact where it is already satisfiable. The closing correction is the *minimal uniform*
-/// contraction that meets the bound (the factor is fixed by the measured seam), centred on the
-/// centroid so the picture collapses onto its own centre rather than onto an arbitrary sample.
-/// A closed path whose length exceeds `n * max_step` cannot satisfy the bound at its requested
-/// size, and amplitude is the dimension a speed cap is allowed to spend — leaving the seam
-/// over-long would hand the transport a step the cap was set to forbid.
+/// Policy (issue #43): the previous implementation scaled the *whole frame* about its sample
+/// centroid by `max_step / seam` whenever the seam was over the bound. A local seam violation
+/// — typically a closing transition the gap budget under-samples — then became a global
+/// amplitude change that breathed as the closing jump changed (a 1.0-unit closing jump at
+/// `max_step = 0.01` shrank the entire figure 100×, to a nearly invisible dot). The figure's
+/// size is the one thing a slew cap must not spend: every sample of the drawn figure is left
+/// where the scan put it, and the limiter only repairs what the frame's own slack can pay for.
+///
+/// A loop whose closing transition cannot fit the bound in its gap samples
+/// (`jump / (gap + 1) > max_step`) therefore comes back with an over-long seam: that is a
+/// budget defect, reported by [`crate::probe::measure`] (`seam`, `max_step`) and
+/// [`crate::seam::probe`], and the fix for it is sizing the gap by jump distance (#38), not
+/// shrinking the picture.
 ///
 /// Degenerate input follows [`slew_limit`]: a short buffer or a non-positive/non-finite
-/// `max_step` is a no-op, and a frame whose seam or centroid is not finite is left as the
-/// open-path pass left it (no NaN is invented).
+/// `max_step` is a no-op, and a frame whose seam or an adjacent step is not finite is left as
+/// the open-path pass left it (no NaN is invented).
 pub(crate) fn slew_limit_closed(xy: &mut [f64], max_step: f64) {
     slew_limit(xy, max_step);
     let n = xy.len() / 2;
     if n < 2 || !max_step.is_finite() || max_step <= 0.0 {
         return;
     }
-    let dx = xy[0] - xy[2 * (n - 1)];
-    let dy = xy[1] - xy[2 * (n - 1) + 1];
-    let seam = (dx * dx + dy * dy).sqrt();
-    if !seam.is_finite() || seam <= max_step {
+    let seam = chord(xy, n - 1, 0);
+    // The repair aims just under the bound so the f32 frame cannot round back above it.
+    let target = max_step * (1.0 - SEAM_MARGIN);
+    if !seam.is_finite() || seam <= target {
         return;
     }
-    let mut cx = 0.0;
-    let mut cy = 0.0;
-    for i in 0..n {
-        cx += xy[2 * i];
-        cy += xy[2 * i + 1];
-    }
-    cx /= n as f64;
-    cy /= n as f64;
-    if !cx.is_finite() || !cy.is_finite() {
+    // Headroom of the two steps that share an endpoint with the seam: 0 -> 1 and n-2 -> n-1.
+    let slack_first = (target - chord(xy, 0, 1)).max(0.0);
+    let slack_last = (target - chord(xy, n - 2, n - 1)).max(0.0);
+    let excess = seam - target;
+    if !slack_first.is_finite() || !slack_last.is_finite() || slack_first + slack_last < excess {
         return;
     }
-    let scale = (1.0 - CLOSURE_MARGIN) * max_step / seam;
-    for i in 0..n {
-        xy[2 * i] = cx + (xy[2 * i] - cx) * scale;
-        xy[2 * i + 1] = cy + (xy[2 * i + 1] - cy) * scale;
+    // Split the excess between the two endpoints, each strictly within its own step's slack.
+    let mut d_first = (excess * 0.5).min(slack_first);
+    let mut d_last = excess - d_first;
+    if d_last > slack_last {
+        d_last = slack_last;
+        d_first = excess - d_last;
     }
+    let ux = (xy[2 * (n - 1)] - xy[0]) / seam;
+    let uy = (xy[2 * (n - 1) + 1] - xy[1]) / seam;
+    xy[0] += ux * d_first;
+    xy[1] += uy * d_first;
+    xy[2 * (n - 1)] -= ux * d_last;
+    xy[2 * (n - 1) + 1] -= uy * d_last;
 }
 
 /// One-pole low-pass over the frame, in place; two passes (forward + backward) so the
 /// net phase lag is zero. `cutoff_hz` is relative to `fs`.
 ///
-/// The one-pole is `y += a * (x - y)` with `a = 1 - exp(-2*pi*cutoff_hz/fs)`. Each pass is
-/// seeded with the sample it starts on, which is the steady state for a constant input: a DC
-/// buffer therefore comes out bit-identical, and the passband edge has no start-up transient
-/// beyond one time constant (`1/a` samples). The second pass runs over the first pass's output,
-/// i.e. the composite magnitude response is `|H|^2` and the phase is exactly zero.
+/// The one-pole is `y += a * (x - y)` with `a = 1 - exp(-2*pi*cutoff_hz/fs)`. **The frame is a
+/// closed loop, so both passes are circular over it** (issue #43): each pass starts from the
+/// loop's *periodic* steady state instead of a cold seed on its first sample, so the seam is
+/// filtered exactly like the interior — there is no start-up transient at the wrap, and the
+/// result is invariant under rotating the frame (a frame rotated by `k` samples filters to the
+/// same frame rotated by `k`).
+///
+/// The periodic state has a closed form. With `b = 1 - a`, a forward pass that starts at state
+/// `s` (the state `y[-1]` entering sample 0) ends at `b^n * s + a * sum_i b^(n-1-i) x[i]`; the
+/// fixed point `s = F(s)` is
+///
+/// ```text
+///     s = a * sum_i b^(n-1-i) x[i] / (1 - b^n)
+/// ```
+///
+/// which is computed in `O(n)` (Horner for the weighted sum, `-expm1(n * ln b)` for the
+/// denominator so a small `a` does not cancel). The backward pass is the mirror image: it is
+/// seeded with `a * sum_i b^i x[i] / (1 - b^n)` over the forward pass's output. No iteration
+/// and no warm-up: the filter is exact for the loop, not converged toward it.
+///
+/// The composite magnitude response is still `|H|^2` of the one-pole and the phase is exactly
+/// zero (a circular forward H followed by the same one-pole backwards is H·conj(H)). A DC
+/// buffer comes back unchanged to within floating-point rounding (the exact fixed point is
+/// `x` itself; the closed form lands within a few ulps of it and the pass contracts any
+/// residual by `b` per sample).
 pub fn prefilter(xy: &mut [f64], cutoff_hz: f64, fs: f64) {
     let n = xy.len() / 2;
     if n < 2 || !cutoff_hz.is_finite() || !fs.is_finite() || cutoff_hz <= 0.0 || fs <= 0.0 {
@@ -115,17 +157,31 @@ pub fn prefilter(xy: &mut [f64], cutoff_hz: f64, fs: f64) {
     if !a.is_finite() || a <= 0.0 || a >= 1.0 {
         return;
     }
+    let b = 1.0 - a;
+    // 1 - b^n without the cancellation of `1.0 - b.powi(n)` when `a` is small and `n` large.
+    let denom = -(n as f64 * b.ln()).exp_m1();
+    if !denom.is_finite() || denom <= 0.0 {
+        return;
+    }
     for ch in 0..2 {
-        // Forward pass: y[0] = x[0] (steady state of the DC term).
-        let mut y = xy[ch];
-        for i in 1..n {
+        // Forward pass over the loop, seeded with its periodic state.
+        let mut acc = 0.0;
+        for i in 0..n {
+            acc = acc * b + xy[2 * i + ch];
+        }
+        let mut y = a * acc / denom;
+        for i in 0..n {
             let x = xy[2 * i + ch];
             y += a * (x - y);
             xy[2 * i + ch] = y;
         }
-        // Backward pass: mirror image, cancels the forward phase lag.
-        y = xy[2 * (n - 1) + ch];
-        for i in (0..n - 1).rev() {
+        // Backward pass: the same circular pass in reverse, cancelling the forward phase lag.
+        let mut acc = 0.0;
+        for i in (0..n).rev() {
+            acc = acc * b + xy[2 * i + ch];
+        }
+        let mut y = a * acc / denom;
+        for i in (0..n).rev() {
             let x = xy[2 * i + ch];
             y += a * (x - y);
             xy[2 * i + ch] = y;
@@ -273,27 +329,67 @@ mod tests {
     }
 
     #[test]
-    fn slew_limit_closed_bounds_the_closing_seam() {
+    fn slew_limit_closed_never_rescales_the_frame_for_the_seam() {
         // 100 samples along a line with interior steps exactly at the limit: the open-path
-        // pass is a no-op, so the closing step stays at 0.099 = 99x the bound.
+        // pass is a no-op, the closing step is 0.099 = 99x the bound and the loop has no
+        // slack anywhere to pay for it. Issue #43: the whole frame must NOT be rescaled
+        // about its centroid to close the seam — the frame comes back exactly as the
+        // open-path pass left it, seam and all.
         let n = 100usize;
         let max_step = 0.001f64;
         let mut xy: Vec<f64> = (0..n).flat_map(|i| [0.001 * i as f64, 0.0]).collect();
+        let mut open_only = xy.clone();
+        slew_limit(&mut open_only, max_step);
         assert!((closure_seam(&xy) - 0.099).abs() < 1e-12);
 
         slew_limit_closed(&mut xy, max_step);
 
         assert_eq!(xy.len(), 2 * n, "length is preserved");
+        assert_eq!(
+            xy, open_only,
+            "a loop with no slack must be left alone, never rescaled"
+        );
+        // The residual is not hidden: the seam stays over the bound and the frame keeps
+        // its size (a straight line still spans the same extent as the open-path result).
+        let seam = closure_seam(&xy);
+        assert!(seam > max_step, "seam {seam} reported {max_step}");
+        let extent = |v: &[f64]| {
+            v.chunks(2)
+                .fold(f64::NEG_INFINITY, |m, p| m.max(p[0].abs()).max(p[1].abs()))
+        };
+        assert_eq!(extent(&xy), extent(&open_only));
+    }
+
+    #[test]
+    fn slew_limit_closed_closes_the_seam_from_local_slack() {
+        // Four samples: the interior pass clamps the last hop to the bound, which leaves the
+        // seam at ~0.0542 against a 0.05 bound, and the step 0 -> 1 still has room.
+        let max_step = 0.05f64;
+        let mut xy = vec![0.0f64, 0.0, 0.01, 0.0, 0.02, 0.0, 0.03, 0.5];
+        let mut open_only = xy.clone();
+        slew_limit(&mut open_only, max_step);
+        assert!(closure_seam(&open_only) > max_step);
+
+        slew_limit_closed(&mut xy, max_step);
+
+        assert_eq!(xy.len(), open_only.len());
+        // The seam is closed, and nothing else violated: the whole loop obeys the bound.
+        let seam = closure_seam(&xy);
+        assert!(seam <= max_step, "seam {seam} above {max_step}");
         let worst = cyclic_worst_step(&xy);
         assert!(
-            worst <= max_step,
-            "worst cyclic step {worst} above {max_step}"
+            worst <= max_step + 1e-12,
+            "repair created a step of {worst} against {max_step}"
         );
-        // The closure spends its allowance instead of over-shrinking, ...
-        let seam = closure_seam(&xy);
-        assert!(seam > 0.99 * max_step, "seam {seam} over-shrunk");
-        // ... and the shape survives: a straight line stays straight.
-        assert!(xy.iter().skip(1).step_by(2).all(|&v| v == 0.0));
+        // Only the two seam endpoints moved; the rest of the frame is untouched.
+        assert_eq!(
+            &xy[2..2 * 4 - 2],
+            &open_only[2..2 * 4 - 2],
+            "samples 1..n-1 must not move"
+        );
+        // The figure keeps its size: the extreme sample (3) is where it was.
+        assert!((xy[2 * 3 + 1] - open_only[2 * 3 + 1]).abs() < 1e-15);
+        assert!((xy[2 * 3] - open_only[2 * 3]).abs() < 1e-15);
     }
 
     #[test]
@@ -380,7 +476,71 @@ mod tests {
         let mut xy = vec![1.0f64; 2 * 1_600];
         prefilter(&mut xy, 20_000.0, 96_000.0);
         for (i, v) in xy.iter().enumerate() {
-            assert_eq!(*v, 1.0, "sample {i} drifted to {v}");
+            assert!(
+                (v - 1.0).abs() < 1e-12,
+                "sample {i} drifted to {v} (the circular fixed point is 1.0)"
+            );
+        }
+    }
+
+    #[test]
+    fn prefilter_is_circular_and_exact_over_the_seam() {
+        // 100 whole cycles in the buffer: the input is periodic, so the circular filter has
+        // to reproduce the analytic two-pass response at *every* sample — sample 0 and the
+        // closing seam included. A cold-seeded pass puts its start-up transient right there.
+        let (fs, freq, n) = (96_000.0f64, 1_000.0f64, 9_600usize);
+        let (amp_x, amp_y) = (1.0f64, 0.5f64);
+        let input = sine_buffer(fs, freq, n, amp_x, amp_y);
+        let mut xy = input.clone();
+        prefilter(&mut xy, 20_000.0, fs);
+
+        let a = 1.0 - (-2.0 * PI * 20_000.0 / fs).exp();
+        let w = 2.0 * PI * freq / fs;
+        let re = 1.0 - (1.0 - a) * w.cos();
+        let im = (1.0 - a) * w.sin();
+        let gain = (a / (re * re + im * im).sqrt()).powi(2);
+
+        for i in 0..n {
+            for ch in 0..2 {
+                let want = gain * input[2 * i + ch];
+                let got = xy[2 * i + ch];
+                assert!(
+                    (got - want).abs() < 1e-9,
+                    "sample {i} ch {ch}: {got} vs {want} (gain {gain})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn prefilter_treats_the_frame_as_a_cycle() {
+        // Rotating the frame must rotate the filtered frame: with a cold seed the samples
+        // downstream of the wrap sit in the start-up transient and the two differ.
+        let n = 97usize;
+        let mut rng = Lcg::new(0x0f43_c17c_1e5a_9b37);
+        let mut xy = Vec::with_capacity(2 * n);
+        for _ in 0..n {
+            xy.push(rng.next_unit());
+            xy.push(rng.next_unit());
+        }
+        let rotate = |v: &[f64], k: usize| -> Vec<f64> {
+            let mut out = v.to_vec();
+            out.rotate_left(2 * (k % n));
+            out
+        };
+
+        let mut base = xy.clone();
+        prefilter(&mut base, 5_000.0, 96_000.0);
+        let k = 40usize;
+        let mut rotated = rotate(&xy, k);
+        prefilter(&mut rotated, 5_000.0, 96_000.0);
+
+        let want = rotate(&base, k);
+        for (i, (got, want)) in rotated.iter().zip(want.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-12,
+                "sample {i}: rotated {got} vs rotated-filtered {want}"
+            );
         }
     }
 
