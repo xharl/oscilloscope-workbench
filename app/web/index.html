@@ -347,6 +347,7 @@
                 <header class="pl-ph">
                   <h2>Triggers</h2>
                   <span class="pl-dom pl-dom--sig">MIDI</span>
+                  <button type="button" class="pl-key pl-key--sm" id="seqTrigArm" aria-pressed="false" title="Arm the jack bay: an armed bay fires a scene jack into the live run on its quantise">ARM</button>
                   <button type="button" class="pl-key pl-key--sm" id="seqTrigEdit" title="Edit the trigger map">EDIT</button>
                 </header>
                 <div class="sd-jackbay" id="seqJackBay"></div>
@@ -386,8 +387,14 @@
                 <div class="sd-live-read-row">
                   <span class="sd-live-state" id="wbLiveState">off</span>
                   <span class="pl-muted sd-muted-badge" id="seqMutedBadge" hidden>MUTED</span>
+                  <button type="button" class="pl-key pl-key--sm" id="wbRecKey" aria-pressed="false" disabled title="Record the desk's control moves into a take: arm, play, disarm">REC</button>
                 </div>
                 <div class="sd-live-read" id="wbLiveRead">no live run</div>
+                <div class="sd-take-row" id="wbTakeRow" hidden>
+                  <span class="sd-take-read" id="wbTakeRead">take</span>
+                  <button type="button" class="pl-key pl-key--sm" id="wbTakeKeep" title="Write the take into the show as automation">KEEP</button>
+                  <button type="button" class="pl-key pl-key--sm" id="wbTakeDiscard" title="Discard the take">DISCARD</button>
+                </div>
               </section>
             </div>
           </section>

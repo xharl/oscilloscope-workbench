@@ -209,6 +209,10 @@
       liveGen: 0,       // bumps on every start/stop; replies from an older run are dropped
       livePorts: [],
       liveDevices: [],
+      // ── control recording + jack bay (#24): the bay's arm, the take the recorder
+      // published on disarm (empty until then) ──
+      trigArm: false,
+      take: [],
     },
   };
 
@@ -7357,9 +7361,35 @@
       if (status.oscMessages) bits.push(`${status.oscMessages} osc`);
       if (status.lastMessage) bits.push(String(status.lastMessage));
       if (status.device) bits.push(String(status.device));
+      if (status.recording) bits.push(`rec ${Number(status.takeMoves) || 0} moves`);
+      if (status.armed) bits.push('bay armed');
+      if (status.scene) bits.push(`scene ${status.scene}`);
+      if (status.lastFire) bits.push(String(status.lastFire));
       setText('#wbLiveRead', bits.join(' · '));
     } else {
       setText('#wbLiveRead', 'no live run');
+    }
+    const recKey = $('#wbRecKey');
+    if (recKey) {
+      const recording = Boolean(status && status.recording);
+      recKey.disabled = !running;
+      recKey.classList.toggle('is-on', recording);
+      recKey.setAttribute('aria-pressed', recording ? 'true' : 'false');
+    }
+    const armKey = $('#seqTrigArm');
+    if (armKey) {
+      armKey.classList.toggle('is-on', Boolean(wbp().trigArm));
+      armKey.setAttribute('aria-pressed', wbp().trigArm ? 'true' : 'false');
+    }
+    // The take row: up while a disarmed take waits to be kept or discarded.
+    const takeRow = $('#wbTakeRow');
+    if (takeRow) {
+      const moves = wbp().take || [];
+      const show = moves.length > 0 && !(status && status.recording);
+      takeRow.hidden = !show;
+      if (show) {
+        setText('#wbTakeRead', `take · ${moves.length} move${moves.length === 1 ? '' : 's'} · KEEP writes automation`);
+      }
     }
     liveControlsDisabled(running);
     updateSeqLiveSub();
@@ -7570,6 +7600,16 @@
       if (gen !== wbp().liveGen) return; // a stop won while the start was in flight
       wbp().live = status;
       wbp().liveFrames = -1;
+      if (wbp().trigArm) {
+        // The bay was armed before Go live: hand the arm to the new run, which starts
+        // disarmed, so the first scene-jack click lands (issue #24).
+        try {
+          const armed = await invoke('live_arm', { armed: true });
+          if (armed && gen === wbp().liveGen) wbp().live = armed;
+        } catch (err) {
+          logUi(`live_arm: ${errText(err)}`);
+        }
+      }
       hideError();
       updateWbLiveUi();
       wbMsg(
@@ -8579,7 +8619,7 @@
     bay.innerHTML = '';
     const rows = wbp().triggers || [];
     const maxCells = 6;
-    rows.slice(0, maxCells).forEach((row) => {
+    rows.slice(0, maxCells).forEach((row, index) => {
       const cell = seqEl('div', 'pl-trg');
       if (row.passThrough) cell.classList.add('is-readonly');
       const raw = row.raw || {};
@@ -8596,7 +8636,7 @@
           act = String(raw.action).toUpperCase();
           if (raw.action === 'goto' && raw.cue !== undefined) act += ` ${raw.cue}`;
           else if (raw.action === 'param' && raw.id !== undefined) act += ` ${raw.id}`;
-          else if (raw.action === 'scene' && raw.name !== undefined) act += ` ${raw.name}`;
+          else if (raw.action === 'scene' && raw.scene !== undefined) act += ` ${raw.scene}`;
         }
       } else {
         src = `${row.kind.toUpperCase()} ${row.value}`;
@@ -8606,6 +8646,28 @@
       const isOn = raw.on && raw.on.note !== undefined && String(raw.action || '') !== 'hold';
       if (isOn && !row.passThrough) cell.classList.add('is-on');
       cell.title = row.passThrough ? `read-only · ${row.summary || ''}` : (row.summary || '');
+      // A `scene` row is the bay's fire button (#24): a hand fire needs ARM and a live run,
+      // so the jack is marked only when both are there — the click never lies about what it
+      // can do (an unarmed/unlive click answers on the status strip instead).
+      const rawAction = raw && typeof raw === 'object' ? String(raw.action || '') : '';
+      const sceneName = raw && typeof raw === 'object' && typeof raw.scene === 'string' ? raw.scene : '';
+      if (rawAction === 'scene' && sceneName !== '') {
+        cell.classList.add('is-fire');
+        if (wbp().trigArm && liveActive()) {
+          cell.classList.add('is-armed');
+          cell.setAttribute('role', 'button');
+          cell.setAttribute('tabindex', '0');
+          cell.setAttribute('aria-label', `Fire trigger row ${index + 1}: scene ${sceneName}`);
+          cell.addEventListener('click', () => wbFireTrigger(index));
+          cell.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              wbFireTrigger(index);
+            }
+          });
+          cell.title = `fire scene ${sceneName} into the live run · ${row.summary || ''}`;
+        }
+      }
       cell.append(
         seqEl('i', 'pl-jack'),
         seqEl('span', 'pl-trg-src', src),
@@ -8624,6 +8686,109 @@
         more.textContent = '';
       }
     }
+  }
+
+  // ── jack bay: arm + fire (issue #24) ──────────────────────────────────────────────────
+  // The bay is a live-desk gesture, not document data: ARM gates the click and a fire posts
+  // the row into the running transport, which lands it on the run's quantise. A controller's
+  // mapped note/CC still fires its row while the bay is disarmed — only the UI's own button
+  // is gated ("a live CC binding stays live control").
+  function toggleSeqTrigArm() {
+    const arm = !wbp().trigArm;
+    wbp().trigArm = arm;
+    const btn = $('#seqTrigArm');
+    if (btn) {
+      btn.classList.toggle('is-on', arm);
+      btn.setAttribute('aria-pressed', arm ? 'true' : 'false');
+    }
+    renderSeqJackBay();
+    if (liveActive()) {
+      invoke('live_arm', { armed: arm })
+        .then((status) => {
+          if (status && liveActive()) wbp().live = status;
+        })
+        .catch((err) => wbShowError(errText(err)));
+    }
+    wbMsg(arm ? 'jack bay armed — click a scene jack to fire it into the live run' : 'jack bay disarmed');
+  }
+
+  async function wbFireTrigger(index) {
+    if (!liveActive()) {
+      wbMsg('go live before firing a trigger row');
+      return;
+    }
+    if (!wbp().trigArm) {
+      wbMsg('arm the jack bay first (ARM)');
+      return;
+    }
+    try {
+      const status = await invoke('live_fire', { row: index });
+      if (status) wbp().live = status;
+      updateWbLiveUi();
+      wbMsg(`fire row ${index + 1} sent to the live run`);
+    } catch (err) {
+      wbShowError(errText(err));
+    }
+  }
+
+  // ── take recorder: explicit arm / record / disarm (issue #24) ─────────────────────────
+  async function toggleWbRecord() {
+    if (!liveActive()) {
+      wbMsg('go live before recording a take');
+      return;
+    }
+    const recording = Boolean(wbp().live && wbp().live.recording);
+    try {
+      const status = await invoke('live_record', { armed: !recording });
+      if (status) wbp().live = status;
+      if (!recording) {
+        wbp().take = [];
+        updateWbLiveUi();
+        wbMsg('take armed — control moves are recorded until REC is released');
+      } else {
+        updateWbLiveUi();
+        await loadLiveTake();
+      }
+    } catch (err) {
+      wbShowError(errText(err));
+    }
+  }
+
+  async function loadLiveTake() {
+    try {
+      const moves = await invoke('live_take');
+      wbp().take = Array.isArray(moves) ? moves : [];
+    } catch (err) {
+      wbp().take = [];
+      wbShowError(errText(err));
+    }
+    updateWbLiveUi();
+    const moves = wbp().take || [];
+    if (moves.length) wbMsg(`take: ${moves.length} moves — KEEP writes them into the show`);
+    else wbMsg('take: no control moves were recorded');
+  }
+
+  // KEEP writes the take into the open `.owb` through the ordinary edit path
+  // (`automationSet`), so it validates and saves like any other SEQ edit. Only a saved take
+  // is cleared: a refused edit leaves the row up to retry.
+  async function keepTake() {
+    const moves = wbp().take || [];
+    if (!moves.length) return;
+    queueSeqEdit('take', () => [{ op: 'automationSet', moves }]);
+    await waitSeqEdits();
+    const doc = wbp().doc;
+    const saved = Boolean(doc && Array.isArray(doc.automation) && doc.automation.length >= moves.length);
+    if (saved) {
+      wbp().take = [];
+      wbMsg('take written into the show as automation');
+    }
+    updateWbLiveUi();
+  }
+
+  function discardTake() {
+    wbp().take = [];
+    updateWbLiveUi();
+    wbMsg('take discarded');
   }
 
   function trigSheetOpen() {
@@ -9630,6 +9795,10 @@
     $('#wbRefreshPorts').addEventListener('click', wbRefreshLiveInputs);
 
     // Trigger map sheet (the jack bay is the visual summary; the sheet edits rows).
+    $('#seqTrigArm').addEventListener('click', toggleSeqTrigArm);
+    $('#wbRecKey').addEventListener('click', toggleWbRecord);
+    $('#wbTakeKeep').addEventListener('click', keepTake);
+    $('#wbTakeDiscard').addEventListener('click', discardTake);
     $('#seqTrigEdit').addEventListener('click', () => setTrigSheet(true));
     $('#seqTrigClose').addEventListener('click', () => setTrigSheet(false));
     const sheet = $('#wbTriggers');

@@ -355,18 +355,34 @@ the same plate vocabulary.
   `.owb`); without one they are per-cue preview-only overrides on the preview request
   (`exposure`/`bloom`/`halo`/`persistence`), never saved and never in the audio.
 - **Triggers** (`#seqTrigPanel`): `#seqJackBay` summarises up to six rows (`#seqTrigMore` for
-  the rest); `EDIT` (`#seqTrigEdit`) opens the trigger-map sheet `#wbTriggers` (`#wbTrigTag`,
-  `#wbTrigTable` `On / Value / Action / Target`, `#wbAddTrigger`, `#wbSaveTrig`, `#seqTrigClose`).
-  Actions `next`/`prev`/`goto`/`hold`/`resume`; a row the table cannot represent is a disabled
-  read-only pass-through row (`wb-trig-raw` with the raw JSON title) and is saved verbatim.
-  Per-row Fire buttons in the drawer (`#wbDevFire`, `wbTrigFire-<i>`).
+  the rest); `ARM` (`#seqTrigArm`, `aria-pressed`) arms the bay and `EDIT` (`#seqTrigEdit`) opens
+  the trigger-map sheet `#wbTriggers` (`#wbTrigTag`, `#wbTrigTable` `On / Value / Action /
+  Target`, `#wbAddTrigger`, `#wbSaveTrig`, `#seqTrigClose`). Actions `next`/`prev`/`goto`/
+  `hold`/`resume`; a row the table cannot represent is a disabled read-only pass-through row
+  (`wb-trig-raw` with the raw JSON title) and is saved verbatim. Per-row Fire buttons in the
+  drawer (`#wbDevFire`, `wbTrigFire-<i>`).
+  **Jack bay (issue #24):** a `scene` row is the bay's fire button — with the bay armed and a
+  live run listening, its jack tile (`.pl-trg.is-fire.is-armed`, `role=button`, Enter/Space)
+  posts `live_fire { row }` and the row's action lands on the run's quantise (`Session::fire_row`).
+  Disarmed or not live, a click answers on the status strip and nothing moves; a mapped
+  controller note/CC still fires its row either way — the arm only gates the UI's own button.
+  The arm is live state (not document data) and is sent to the running transport with
+  `live_arm`, so the run refuses a disarmed fire on its own side too.
 - **Go live** (`#seqGoLive`): guarded `GO LIVE` (`#wbLiveStart`, `G`), lamp `#seqLiveLamp`,
   `STOP` (`#wbLiveStop`). **Live config** (`#seqLivePanel`): `#wbDry`, `#wbClock`
   (`internal` / `midi`), `#wbMidiPort` + `#wbRefreshPorts`, `#wbOscPort` (0 = off), `#wbQuantise`
   (`now` / `beat` / `bar`), `#wbDevice` (defaults to the saved output device), the
   `#wbShowAdvanced` music-bed disclosure (`#wbMusic`, `#wbMixShape`, `#wbMixMusic`), live state
-  `#wbLiveState` and detail `#wbLiveRead`. All live calls are the existing commands
-  (`live_start`, `live_stop`, `live_status`, `live_ports`, `live_devices`).
+  `#wbLiveState` and detail `#wbLiveRead`. Live calls are `live_start`, `live_stop`,
+  `live_status`, `live_ports`, `live_devices` plus the desk's three verbs and the take read
+  (issue #24): `live_arm`, `live_record`, `live_fire`, `live_take`.
+  **Take recorder (issue #24):** `REC` (`#wbRecKey`, only while a run is live) arms the
+  recorder for a take; releasing it disarms and publishes the take (`live_take`), and the take
+  row shows `#wbTakeRead` with `KEEP` (`#wbTakeKeep`) and `DISCARD` (`#wbTakeDiscard`). KEEP
+  writes the take into the open `.owb` through the ordinary edit path (`project_save` with one
+  `automationSet` op), so it validates and saves like any other SEQ edit; a refused save leaves
+  the take on the row. The read line carries `rec N moves` while recording, `bay armed`,
+  `scene <name>` while a scene is up and the last hand-fired row (`fired row 3 · scene "intro"`).
 - **Sequence deck** (`#seqDeck`, `#wbCueCount`, `#seqDeckSub`): readouts `#wbBeatRead`,
   `#seqBarRead`, `#wbCueRead`; transport `#wbRewind` (`Home`), `#wbPrev`, `#wbPlay` (`Space`),
   `#wbNext`; BPM knob `#seqBpmSlot` (`#wbBpm`, clamped 20–300, PageUp/Down ×10); `LOOP`
@@ -586,8 +602,8 @@ edits at the field level.
 `app/src-tauri/src/lib.rs` exposes the engine over Tauri IPC. The webview bridge is
 `window.__TAURI__.core.invoke(command, args)`; the names below are the **wire names** (two
 commands are Rust functions renamed to `preview_start`/`preview_update` so the front end sees the
-same names as before the CC echo wrapper). 51 commands total; the original 29 names are
-unchanged, the other 22 are additive.
+same names as before the CC echo wrapper). 55 commands total; the original 29 names are
+unchanged, the other 26 are additive.
 
 | Command | Request → response |
 |---|---|
@@ -610,18 +626,22 @@ unchanged, the other 22 are additive.
 | `save_project` | `{ path, graph }` → `()`. Parses, compiles against the registry, checks import files, then writes pretty JSON atomically; refuses a graph that cannot compile or whose imports are missing; refuses an `.owb` extension at the UI. |
 | `osc_open` | `{ path }` → `OscOpen { oscillation: Oscillation, mix: OscMix \| null, graph: Graph }`: parse a `.osc` (format tag + field validation), returning the oscillation, its mixer block and graph for the Rack. |
 | `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, mix, cc bindings, look). |
-| `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes, ccBindings, camera, morph, notes }], triggers }`. Validates/compiles and checks imports. |
+| `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes, ccBindings, camera, morph, notes }], triggers, automation: [{ sample, id, value }] }`. Validates/compiles and checks imports. |
 | `graph_read_params` | `{ graph }` → `RackSeed { values: {id: value}, source: { mode: "text"\|"file", text, nodeKind } }`: read a graph document back into registry values through `owb_project::rack::graph_values` (`owb_project::targets::read` for every id the graph has a slot for — ids with no node in this document are omitted — plus `warp.kind` from the first warp node's kind) + its source node. The inverse of `rack_graph`; the Rack uses it to adopt the SEQ-selected oscillation. The document must parse but is not compiled. |
 | `graph_patch_params` | `{ graph, source: RackSource, values: {id: value} }` → the patched graph as JSON (`owb_project::rack::patch_rack_graph`): the Rack's write-back into a bound graph **in place** — the source node takes `source`'s kind and text, the first warp node's kind follows `warp.kind`, and every registry id with a target in the graph is written through `targets::write` (a slot already at the value is left alone); the nodes the Rack's chain does not build (`hatch`, `resample`, `select-group`, `morph`) and their edges stay. Pure (no worker round-trip), like `rack_graph`. |
 | `project_new` | no args → the same `ProjectDoc` for the **untitled empty draft**: `path` empty, `name: "untitled"`, zero cues, zero oscillations, `bpm 120`. SEQ calls it when it opens with no document, so the cue field is live before any `.owb` exists. The draft validates under the draft rule (`Project::validate_draft`: every rule except "needs at least one cue"); `frame_at` refuses it with `project "untitled" has no cues`. |
-| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `oscSet` (replace an existing oscillation in place by name), `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
+| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `oscSet` (replace an existing oscillation in place by name), `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`, `sceneMotion`, `automationSet` (`{ moves: [{ sample, id, value }] }`: the recorded take, sorted into sample order and validated, an empty list clears the track); an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
 | `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |
 | `project_render` | `{ req: ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset?, exposure?, bloom?, halo?, persistence?, music?, mixShape?, mixMusic?, mixFrame?, cc? } }` → the `render_raw` layout (`[u32 meta][RGB8]`) whose meta adds `beat`, `totalBeats`, `bpm`, `cueIndex`, `cueOscillation`, `beatInCue`, `transitionKind`, `transitionProgress`, `transitionAmount`, `outgoingCue`. The preserved raw single-frame project path (the live SEQ preview uses `preview_start`/`preview_update` with a project surface request). |
 | `project_thumbnail` | `{ req: ProjectThumbnailRequest { cueIndex, resolution? } }` → `ProjectThumbnail { cueIndex, beat, frameIndex, width, height, profile, totalMs, pngBase64 }` (issue #22): the cue's first settled frame rendered single-exposure at the full raster — equal to `owb project render --out --beat <startBeat + transitionBeats>` at the same `--res` — as a base64 PNG for the deck tile. Runs on the render worker on a throwaway tube: the preview tube and the export slots are restored, and the engine transport is pinned to the document's bpm/looping for the render. |
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
 | `live_stop` | no args → the last `LiveStatus` after stopping/joining the run. |
-| `live_status` | no args → `LiveStatus { running, clock, quantise, bpm, device, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, underruns, error }`. |
+| `live_status` | no args → `LiveStatus { running, clock, quantise, bpm, device, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
+| `live_arm` | `{ armed }` → the `LiveStatus` at the time of the call. Arms/disarms the jack bay on the running transport; the run adopts it on its next frame. Error when no run is listening. |
+| `live_record` | `{ armed }` → the status at the time of the call. Arms/disarms the take recorder; disarming publishes the take for `live_take`. Error when no run is listening. |
+| `live_fire` | `{ row }` → the status at the time of the call. Fires trigger row `row` on the run's quantise; a disarmed bay or a row past the end is reported in `lastFire`, not as an error (a live desk must not lose the run over a mis-click). |
+| `live_take` | no args → `AutoMove { sample, id, value }[]`: the last finished take (empty until a `live_record` disarm publishes one). |
 | `live_ports` | no args → host MIDI input port names (`[]` when none). |
 | `live_devices` | no args → `LiveDevice { id, name, isDefault }[]` (output devices). |
 | `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, previewRes, simRes, values, hasB, mute, rack?, path?, project? }`. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
@@ -645,9 +665,12 @@ unchanged, the other 22 are additive.
 
 ### Live playback (`live_*`)
 
-`live_start` hands the beat from the frontend preview clock to `owb_project::Session`, the same
-type `owb project play` drives. `app/src-tauri` depends on `owb-audio` (the cpal ring sink:
-ALSA on Linux, WASAPI on Windows) and `owb-control` (`MidirSource`, the OSC codec).
+`live_start` hands the beat from the frontend preview clock to `owb_project::ShowRuntime` — the
+`Session` plus the scene runtime `owb show`/`owb scope` drive (issue #24: the run used to be a
+bare `Session` with no scene hook, so a `scene` trigger row was recorded and went nowhere; now a
+scene row from a controller, an OSC `/owb/session/scene/<name>` verb or the jack bay actually
+launches the scene and its crossfade). `app/src-tauri` depends on `owb-audio` (the cpal ring
+sink: ALSA on Linux, WASAPI on Windows) and `owb-control` (`MidirSource`, the OSC codec).
 
 `options` (all optional): `clock` = `"internal"` (default) or `"midi"`; `bpm` (20–300, internal
 clock only); `midiPort` (MIDI clock only; absent = first port); `quantise` = `"now"`/`"beat"`
@@ -678,6 +701,27 @@ saved `audioOutputDevice` setting when left on `default output`.
   clock by exactly `dt` per frame, samples frame `k` at the frame start (beat
   `k·dt·bpm/60`; `owb project render`/`play --dry` sample the frame centre), OSC still works,
   frames are rendered and dropped.
+- **Desk commands (issue #24).** The workbench's three buttons reach the run as messages on a
+  channel (`LiveCommand::{Arm, Record, Fire}`), drained at the top of every turn, bounded to 64
+  a turn like the OSC surface. A `Fire` is refused while the bay is disarmed (`lastFire` says
+  `row N: bay is disarmed`); a row past the end or one the session refuses is reported the same
+  way and never stops the run. A fire lands on the run's `quantise`, like `next`/`prev`.
+- **Control recording (issue #24).** Recording is explicit — arm (`live_record true`), play,
+  disarm (`live_record false`), as `docs/architecture.md` §16.4 resolved: a live CC binding
+  stays live control until recorded. While armed, every turn reads the ids this document's
+  `param` trigger rows write and records a move when the value changes
+  (`owb_project::AutoMove { sample, id, value }`, one move per change, not per frame, stamped
+  with the beat's position on the 96 kHz show grid — `owb_project::automation_sample`, so the
+  take replays where it was performed even if the tempo is edited later). An id the desk never
+  wrote is not recorded (recording the registry default would overwrite the document's own
+  graph value on replay). Disarming publishes the take for `live_take`; the UI writes it into
+  the `.owb` through `project_save`'s `automationSet` op. `ProjectEngine::frame_at` applies the
+  track: the moves in force at the frame's sample are written after the motion track, so a
+  recorded move wins over a motion write of the same id. A document with no track renders
+  bit-identically to one written before the field existed.
+  *Not yet covered:* the take captures `param`-row moves only — `next`/`prev`/`goto`/`scene`
+  firings are not written as automation, and the offline render replays the recorded moves but
+  not the scene switches of the pass.
 - **Hardware pass (Windows test laptop, 2026-12-26, Windows 11, release GUI).** Driven in the
   real window over WebView2 CDP; raw numbers in [`docs/windows.md`](windows.md) §11 (the old
   Windows screenshot was retired; current captures are under `docs/images/`):
@@ -943,8 +987,11 @@ deleted only after every row had a new anchor.
   click. The dry path is covered by the `issue_31_*` tests and the harness.
 - **Live configuration is deliberately modest**: the OSC listener is loopback-only (127.0.0.1),
   a run's clock/bpm/device/quantise are fixed at Go live (the preview BPM edits the document, it
-  does not re-tempo a running session), `oscPort` 0 means off, and there is no live control-track
-  recording or scene triggering. `live_stop` keeps the last snapshot.
+  does not re-tempo a running session), and `oscPort` 0 means off. `live_stop` keeps the last
+  snapshot. Control recording and jack-bay scene firing exist since issue #24 (above), with the
+  limits the take section names: `param` moves only, scene switches are not part of the take, and
+  a scene launched in a run replaces the timeline frame with the scene's own engine until
+  another scene or a fresh run (the `owb show` rule).
 - **Laptop re-check pending.** The defect-pass fixes that only show on real WebKitGTK /
   WebView2 rendering or hardware — B03 (readouts while playing), B05/B11 (SEQ after-list and
   LCD overlap), B49 (status strip message), B17 (loopMIDI learn cancel), B26 (audible tempo

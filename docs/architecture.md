@@ -520,5 +520,5 @@ Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
 | 20 | Sync v1 | **MIDI (notes/CC/clock/MTC) + OSC** | Ableton Link P5 |
 | 21 | Timeline | **beats + tempo map**; frame index = sample clock | internal tempo default 120 BPM |
 | 22 | Trigger latency | **next frame boundary (≤16.7 ms)**; optional 1-frame low-latency mode | |
-| 23 | Control recording | **open (#24)** — on by default in live mode, off, or explicit arm/record/disarm | a control track + SMF import/export keep render == live once recording is on |
+| 23 | Control recording | **explicit arm / record / disarm (#24)** — a live CC binding stays live control until recorded; the take is written into the `.owb` as `automation` moves stamped on the 96 kHz grid and `frame_at` replays them | SMF import/export of the track; the take holds `param` moves only (scene switches are not in it) |
 | 24 | Scene switch | **generation switch + 1-frame crossfade** (length configurable) | reuses the ring mechanism |

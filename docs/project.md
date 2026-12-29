@@ -123,6 +123,10 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
       "range": [0.0, 1.0], "curve": "linear" },
     { "on": { "audio": { "kind": "onset", "band": "low", "threshold": 0.6 } },
       "action": "next" }
+  ],
+  "automation": [
+    { "sample": 0, "id": "warp.amount", "value": 0.25 },
+    { "sample": 48000, "id": "warp.amount", "value": 0.75 }
   ]
 }
 ```
@@ -143,7 +147,18 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
 - **scenes**: optional (see §6.1); a project with no `scenes` writes no `scenes` key, a cue
   without `scene` writes no `scene` key, and a trigger without `quantise` writes no
   `quantise` key — an old `.owb` round-trips byte-for-byte in structure.
-- **validation errors** name the offending cue/oscillation/scene/trigger (load must fail
+- **automation** (issue #24): the recorded control track — a live take written into the
+  document as `{ sample, id, value }` moves, in sample order. `sample` is a position on the
+  96 kHz show grid (`AUTOMATION_FS`), not a beat: `automation_sample(beat, bpm) = round(beat ·
+  60/bpm · 96000)` is the one mapping, so a take keeps the timing it was performed at even if
+  the tempo is edited later. A move is sample-and-hold — it stays in force until the next move
+  of the same id — and `Project::automation_at(sample)` returns the set in force. `ProjectEngine`
+  applies it per frame: the moves in force at the frame's sample are written after the motion
+  track, so a recorded move beats a motion write of the same id. `id` must be a registry value
+  id and `value` finite (a verb id, an unknown id, a non-finite value or an out-of-order track
+  is a document error, named by the writer). A project with no take writes **no** `automation`
+  key, so an older `.owb` round-trips unchanged and renders bit-identically.
+- **validation errors** name the offending cue/oscillation/scene/trigger/automation move (load must fail
   cleanly, never panic).
 
 ## 3. Engine semantics (`ProjectEngine`, crate `owb-project`)

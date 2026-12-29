@@ -548,6 +548,42 @@
   font-style: italic;
   color: var(--pl-ink-3);
 }
+/* A scene jack is the bay's fire button (issue #24): clickable only once ARM is on and a
+   live run is listening, so the affordance never promises a click that does nothing. */
+.sd-jackbay .pl-trg.is-fire {
+  cursor: pointer;
+}
+.sd-jackbay .pl-trg.is-fire .pl-jack {
+  box-shadow: inset 0 0 0 1px var(--pl-ink-3);
+}
+.sd-jackbay .pl-trg.is-fire.is-armed .pl-jack {
+  box-shadow: inset 0 0 0 1.5px #143a72;
+}
+.sd-jackbay .pl-trg.is-fire.is-armed:hover .pl-trg-act {
+  color: #143a72;
+}
+.sd-take-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  min-width: 0;
+}
+.sd-take-read {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: 500 9px/1.25 var(--pl-f-mono);
+  letter-spacing: .01em;
+  color: var(--pl-ink-2);
+}
+.sd-take-row .pl-key {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 9px;
+}
 .sd-trg-more {
   margin-top: 1px;
   font: 500 9px/1 var(--pl-f-mono);

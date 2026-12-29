@@ -6,6 +6,32 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Live control recording and jack-bay scene firing (issue #24)** — the two live-path gaps
+  named by `docs/architecture.md` §16.4 decision #23 (resolved: **explicit arm / record /
+  disarm**). The app's live transport is now an `owb_project::ShowRuntime` (session + scene
+  runtime, the engine `owb show` runs), so a `scene` trigger row — from a controller, an OSC
+  `/owb/session/scene/<name>` verb or the workbench's own jack bay — actually launches the
+  scene and its crossfade; before, the run was a bare `Session` with no scene hook and the
+  request went nowhere. New `Session::fire_row(row, quantise)` (and `ShowRuntime::fire_row` /
+  `ShowRuntime::scene`) fires a row by hand on the caller's quantise, the rail a live MIDI/OSC
+  event takes. New commands `live_arm`, `live_record`, `live_fire`, `live_take` (55 commands
+  total); the desk's buttons reach the frame loop as `LiveCommand::{Arm, Record, Fire}`,
+  drained once per turn; `LiveStatus` gains `armed`, `recording`, `takeMoves`, `lastFire`,
+  `scene`. Recording is explicit: armed, each turn records one `AutoMove { sample, id, value }`
+  per changed trigger-written parameter, stamped on the 96 kHz show grid
+  (`owb_project::automation_sample`) so the take replays where it was performed; an id the desk
+  never wrote is not recorded. Disarming publishes the take (`live_take`), and the SEQ's take
+  row writes it into the `.owb` through the ordinary save path (`project_save` with one
+  `automationSet` op — sorted, validated, atomic). The document gains an optional `automation`
+  track (`Project::automation`, `automation_at`, `replace_automation`; no key when empty, so an
+  older `.owb` is byte-identical), and `ProjectEngine::frame_at` applies it per frame after the
+  motion track so a recorded move beats a motion write of the same id — a project without a
+  take renders bit-identically. UI: `ARM` (`#seqTrigArm`) in the Triggers panel, clickable
+  scene jacks (`.pl-trg.is-fire.is-armed`), `REC` (`#wbRecKey`), the take row
+  (`#wbTakeRead` / `#wbTakeKeep` / `#wbTakeDiscard`) and the status echo (`rec N moves`,
+  `bay armed`, `scene <name>`, `lastFire`). Known limits: the take holds `param` moves only
+  (scene switches and cue jumps are not written as automation), and the arm gates only the UI's
+  own button — a mapped CC/note still fires its row.
 - **SEQ cue thumbnails in the deck rail (issue #22)** — every cue module's glass tile
   (`.sd-m-glass`) now carries a real rendered frame instead of the dark placeholder: the cue's
   first **settled** frame at the render raster, rendered single-exposure through the full CRT
