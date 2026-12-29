@@ -418,8 +418,10 @@ the same plate vocabulary.
   `morph` cue's is the first frame past its transition window (its literal first frame is the
   outgoing cue at amount 0). Thumbnails are cached by a fingerprint of the frame's inputs (the
   raster, tempo, sample budget and path, the first cue's profile, the cue, its oscillation and
-  its scene), so an edited cue invalidates only its own tile; only the visible nine-cue page is
-  rendered, one request at a time, never while the preview plays or a cue edit is in flight;
+  its scene), so a cue edit invalidates its own tile and every tile whose cue it changed (a LEN
+  edit moves the following cues' start beats, so their frames change too); only the visible
+  nine-cue page is rendered, one request at a time, never while the preview plays or a cue edit
+  is in flight;
   `#seqCarriage`/`#seqCarTag` tracks the beat;
   `#seqFootLeft`/`#seqFootRight` prints the rail range, span, tempo, meter, loop and selected
   cue transition. `Digit3`–`Digit9` jump to a cue.
