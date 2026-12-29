@@ -161,8 +161,16 @@ alone — so the nodes the Rack's chain never builds (`hatch`, `resample`, `sele
 keep their slots and edges. A fresh Rack graph (`buildOscillation` → `rack_graph`) is the fallback,
 used only when there is no bound graph to patch. The oscillation is replaced under the bound name
 with one `{op:'oscSet', oscillation}` batch — in place, keeping the cue's binding and the parts the
-Rack does not model (`camera`, `morph`, `notes`). Opening a `.osc` or a bare graph JSON on the Rack
-drops the binding (`state.rackOsc = null`).
+Rack does not model (`camera`, `morph`, `notes`). Two more fields the Rack has no control for ride
+through `state.rackOrigin` (`noteRackOrigin`, set when the oscillation is adopted, cleared when the
+Rack becomes a fresh instrument): `look.slow_tau_ms` — not a registry id, so the write-back carries
+the value the oscillation was loaded with, not `OscLook`'s 50 ms default — and whether the
+oscillation had a `mix` block at all. `mix` is `Option<OscMix>`, so `buildOscillation` emits it only
+when the oscillation already had one or the Rack's mixer changed since the load (`mixerKey`: source,
+path/device, mute, law and the four `mix.*` values); a knob edit on an oscillation with no mixer
+writes no `mix` key. Opening a `.osc` or a bare graph JSON on the Rack drops the binding
+(`state.rackOsc = null`); a picked `.osc` also records its own slow tail and mixer state, so SAVE
+rewrites it unchanged.
 
 - **Panel A — SOURCE** (`#rackPanelA`). The `TEXT │ FILE` rocker (`#rackSourceRocker` → generated
   `#rackSourceRockerUi`), the glyph slot (`#rackGlyphSlot`, `#rackGlyphValue`) that opens text

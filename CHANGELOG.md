@@ -209,6 +209,23 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **A knob edit on the Rack rewrote the bound oscillation's stored look and materialised a
+  mixer block (issue #66)** — the SEQ → Rack → SEQ write-back rebuilt the oscillation through
+  `buildOscillation`, which hard-coded `look.slow_tau_ms: 50` (the `OscLook` default — the field
+  has no registry id, so the authored value never reached the Rack) and always emitted
+  `mix: {...}` (`Oscillation.mix` is `Option`). One touch of `fit.margin` on `hatch-plate` in
+  `showcase.owb` therefore rewrote `look.slow_tau_ms` 40.0 → 50.0 and added
+  `{"source":"none","law":"smooth","gain_a":0.0,"gain_b":0.0,"xfade":0.0,"mute":false}` to an
+  oscillation that had no mixer. The Rack now records the parts of the loaded document it does
+  not model (`state.rackOrigin`: the slow tail, whether a `mix` block existed, and the mixer
+  state at load — `noteRackOrigin`, set by `bindRackToSeqOsc` and `openOsc`, cleared when the
+  Rack becomes a fresh instrument) and `buildOscillation` writes the slow tail back from it; a
+  `mix` block is emitted only when the oscillation already had one or the Rack's mixer changed
+  since the load (`mixerKey`). A save-after-knob-edit round trip keeps `40.0` and no `mix` key,
+  and a mixer the user sets in the Rack still saves. Verified in headless Chromium against
+  `app/web` with the mock Tauri bridge (open the showcase → cue 9 `hatch-plate` → Rack →
+  `fit.margin` 0.08 → 0.22 → SEQ: the `oscSet` payload carries `look.slow_tau_ms` 40 and no
+  `mix` key).
 - **A device-rate fallback resampled the finished frame instead of building at the device's rate
   (issue #39)** — the Rack's live play thread asked `CpalSink` for the request's `fs` (96 kHz)
   and, on a device with no 2-channel configuration at that rate, the sink converted the built

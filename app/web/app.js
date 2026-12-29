@@ -106,6 +106,12 @@
     // SEQ ↔ Rack binding: the oscillation the Rack is editing (`{ name, dirty }`), set
     // when the Rack adopts the SEQ-selected cue's oscillation and written back on SEQ.
     rackOsc: null,
+    // The parts of the loaded document no registry param carries: `OscLook.slow_tau_ms`
+    // (the Rack has no knob for it) and whether the document had an `Oscillation.mix` block
+    // at all. Captured when the Rack adopts an oscillation (`bindRackToSeqOsc`, `openOsc`)
+    // and reset when it becomes a fresh instrument, so `buildOscillation` writes them back
+    // instead of defaulting them at write time.
+    rackOrigin: { slowTauMs: null, hasMix: false, mixKey: null },
     rackUiError: null,  // { msg, panel } currently shown as a red chip on a Rack panel head
     // Static Rack graph for the preview transport (motion preset off; the engine
     // applies the motion tracks per frame from the request's motion fields).
@@ -6588,6 +6594,55 @@
     return renderSwapExt(base, 'osc');
   }
 
+  // `OscLook.slow_tau_ms` has no registry id (the Rack has no knob for it), so the value a
+  // document was loaded with is the only one the Rack can write back; `OscLook::default`'s
+  // 50 ms stands in only for an instrument that never had a document (a fresh `.osc` save).
+  const OSC_SLOW_TAU_MS_DEFAULT = 50;
+
+  // Record the document fields the Rack does not model, so `buildOscillation` writes them
+  // back unchanged: `look.slow_tau_ms` (`slowTauMs`), whether the oscillation had a `mix`
+  // block at all, and the mixer state it was loaded with (a mixer *edit* is what licenses
+  // writing a block into an oscillation that had none).
+  function noteRackOrigin(slowTauMs, mix) {
+    const tau = slowTauMs == null ? NaN : Number(slowTauMs);
+    state.rackOrigin = {
+      slowTauMs: Number.isFinite(tau) ? tau : null,
+      hasMix: Boolean(mix),
+      mixKey: mixerKey(),
+    };
+  }
+
+  // The Rack is a fresh instrument (no document behind it): the write-back falls back to the
+  // `OscLook` / absent-mix defaults.
+  function clearRackOrigin() {
+    state.rackOrigin = { slowTauMs: null, hasMix: false, mixKey: null };
+  }
+
+  // The Rack's mixer state as one comparable string: the document's source/path/device/mute
+  // plus the four mixer registry ids (`mix.law` rides in as its name).
+  function mixerKey() {
+    return JSON.stringify([
+      state.mix.source,
+      state.mix.path || '',
+      state.mix.device || '',
+      Boolean(state.mix.mute),
+      mixLawName(),
+      paramNumber('mix.gain_a', 0),
+      paramNumber('mix.gain_b', 0),
+      paramNumber('mix.xfade', 0),
+    ]);
+  }
+
+  // The mixer state that an absent `Oscillation.mix` block means: source `none`, no bed or
+  // device, unmuted, 0 dB gains and xfade 0. A fresh instrument writes a block only when the
+  // mixer is off that default; a loaded document compares against its own load-time state.
+  function mixStateIsDefault() {
+    const mix = state.mix || {};
+    const source = mix.source === 'file' || mix.source === 'stream' ? mix.source : 'none';
+    if (source !== 'none' || mix.path || mix.device || Boolean(mix.mute)) return false;
+    return ['mix.gain_a', 'mix.gain_b', 'mix.xfade'].every((id) => paramNumber(id, 0) === 0);
+  }
+
   async function buildOscillation(path) {
     let graph;
     if (state.customGraph) {
@@ -6596,7 +6651,11 @@
       const req = { ...rackGraphRequest(), frame: 0 };
       graph = JSON.parse(await invoke('rack_graph', { req }));
     }
-    return {
+    const origin = state.rackOrigin || {};
+    const slowTauMs = origin.slowTauMs != null && Number.isFinite(Number(origin.slowTauMs))
+      ? Number(origin.slowTauMs)
+      : OSC_SLOW_TAU_MS_DEFAULT;
+    const oscillation = {
       name: oscStem(path),
       profile: renderProfileName(),
       graph,
@@ -6614,9 +6673,24 @@
         bloom: paramNumber('look.bloom', 0.35),
         halo: paramNumber('look.halo', 0.06),
         slow_frac: paramNumber('look.persistence', 0.04),
-        slow_tau_ms: 50,
+        // The bound oscillation's own slow tail, not the default: a knob edit must not
+        // rewrite a stored look value the Rack cannot show or edit.
+        slow_tau_ms: slowTauMs,
       },
-      mix: {
+      // The document's MIDI CC bindings travel with the `.osc` (`Oscillation.cc_bindings`);
+      // an empty list is omitted by the backend (`skip_serializing_if`).
+      cc_bindings: ccBindingsPayload(),
+      // The audio-tap modulators ride in `Oscillation.tap_modulators` the same way.
+      tap_modulators: tapModulatorsPayload(),
+    };
+    // `mix` is `Option<OscMix>`: materialising the all-off default would be a document edit
+    // of its own. Write it only when the oscillation already had one or the Rack's mixer
+    // was actually set since the document was loaded.
+    const mixerSet = origin.mixKey == null
+      ? !mixStateIsDefault()
+      : origin.mixKey !== mixerKey();
+    if (origin.hasMix || mixerSet) {
+      oscillation.mix = {
         source: state.mix.source,
         path: state.mix.path ? oscRelativeBed(state.mix.path, path) : null,
         device: state.mix.device || null,
@@ -6625,13 +6699,9 @@
         gain_b: paramNumber('mix.gain_b', 0),
         xfade: paramNumber('mix.xfade', 0),
         mute: Boolean(state.mix.mute),
-      },
-      // The document's MIDI CC bindings travel with the `.osc` (`Oscillation.cc_bindings`);
-      // an empty list is omitted by the backend (`skip_serializing_if`).
-      cc_bindings: ccBindingsPayload(),
-      // The audio-tap modulators ride in `Oscillation.tap_modulators` the same way.
-      tap_modulators: tapModulatorsPayload(),
-    };
+      };
+    }
+    return oscillation;
   }
 
   // A registry write while restoring a document: `set_param` through the backend store
@@ -7472,6 +7542,7 @@
     const osc = seqCueOsc();
     if (!doc || !osc) {
       state.rackOsc = null;
+      clearRackOrigin();
       return false;
     }
     if (state.rackOsc && state.rackOsc.name === osc.name) return false;
@@ -7484,6 +7555,7 @@
     if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
       showError(`Oscillation "${osc.name}" has an unreadable graph`);
       state.rackOsc = null;
+      clearRackOrigin();
       return false;
     }
     // Every registry value the graph carries + its source node (the inverse of the
@@ -7534,6 +7606,9 @@
     state.projectPath = '';
     // Keep the bound graph document: the write-back patches it in place (`flushRackOscToSeq`).
     state.rackOsc = { name: osc.name, dirty: false, graphJson: osc.graphJson };
+    // The look's slow tail is not a registry param and `mix` is optional: keep both from the
+    // document so the write-back neither rewrites the tail nor materialises a mixer block.
+    noteRackOrigin(osc.slowTauMs, osc.mix);
     setProjectMode();
     syncMixUi();
     updateTransport();
@@ -7600,6 +7675,7 @@
     const graph = (res && res.graph) || osc.graph;
     if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
       showError('Oscillation graph invalid: missing nodes/edges arrays');
+      clearRackOrigin();
       return;
     }
     state.mix = {
@@ -7619,6 +7695,9 @@
     renderCcBindings();
     syncBackendCcBindings();
     await applyOscParams(osc, mix);
+    // SAVE on the Rack rewrites this document through `buildOscillation`: keep the slow tail,
+    // the presence of the mixer block and the mixer state it was loaded with.
+    noteRackOrigin(osc.look && osc.look.slow_tau_ms, mix);
     state.customGraph = graph;
     state.rackError = null;
     state.projectPath = path;
@@ -7682,6 +7761,8 @@
       state.projectPath = path;
       state.projectName = path.split(/[\\/]/).pop() || 'project.owbproj';
       state.frame = 0;
+      // A bare graph has no `Oscillation` behind it: SAVE falls back to `OscLook` defaults.
+      clearRackOrigin();
       if (state.workbench) {
         await setWorkbench(false);
         await waitForRackIdle();
@@ -7792,6 +7873,8 @@
       return;
     }
     state.customGraph = parsed;
+    // A pasted graph is a bare document, not an `Oscillation`: SAVE writes the look defaults.
+    clearRackOrigin();
     setProjectMode();
     hideError();
     clearExactTimer();
@@ -10181,6 +10264,7 @@
     wbp().doc = doc;
     // A new document: whatever oscillation the Rack was bound to belongs to the old one.
     state.rackOsc = null;
+    clearRackOrigin();
     wbp().beat = 0;
     wbp().cue = 0;
     wbp().page = 0;
