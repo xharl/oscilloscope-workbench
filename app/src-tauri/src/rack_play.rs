@@ -1897,16 +1897,17 @@ mod tests {
         assert!(err.contains("text source is empty"), "{err}");
     }
 
-    /// Issue #39: a 96 kHz / 1600-sample request on a 48 kHz device is retargeted
-    /// before the stream is built — fs becomes 48 kHz, the budget `N = fs_device / fps`
-    /// = 800 and the frame rate stays 60 — instead of a 96 kHz frame the sink would
-    /// resample behind a 24 kHz anti-alias filter.
+    /// Issue #39: a 96 kHz request on a 48 kHz device is retargeted before the stream
+    /// is built — fs becomes 48 kHz, the budget `N = fs_device / fps` halves with the
+    /// rate and the frame rate `fs / n` stays what the request asked for — instead of
+    /// a 96 kHz frame the sink would resample behind a 24 kHz anti-alias filter.
     #[test]
     fn rate_fallback_retargets_a_96k_request_to_a_48k_device() {
+        // The test request is `N` samples at `FS` Hz: `fps = FS / N`.
         let req = request(base_values(), None);
         assert_eq!(req.fs, FS);
         assert_eq!(frame_samples(&req), N);
-        assert!((req.fs / f64::from(N) - 60.0).abs() < 1e-9);
+        let fps = FS / f64::from(N);
 
         // Dry mode has no device: nothing is negotiated and the request is untouched.
         let (dry_req, dry_rate) = negotiate_run_rate(
@@ -1921,19 +1922,20 @@ mod tests {
         assert_eq!(dry_req.fs, FS);
         assert_eq!(frame_samples(&dry_req), N);
 
-        // 96 kHz asked for, 48 kHz device: same 60 fps, N = fs_device / fps = 800.
+        // 96 kHz asked for, 48 kHz device (half the rate): same fps, N = fs_device /
+        // fps = N / 2.
         let rt = retarget_to_rate(req.clone(), 48_000.0);
         assert_eq!(rt.fs, 48_000.0);
-        assert_eq!(frame_samples(&rt), 800);
-        assert!((rt.fs / f64::from(frame_samples(&rt)) - 60.0).abs() < 1e-9);
+        assert_eq!(frame_samples(&rt), N / 2);
+        assert!((rt.fs / f64::from(frame_samples(&rt)) - fps).abs() < 1e-9);
 
         // A pinned scan.samples is a budget at the requested rate too: rescaled with it.
         let mut pinned = req.clone();
-        pinned.values.insert("scan.samples".into(), 1600.0);
+        pinned.values.insert("scan.samples".into(), f64::from(N));
         let rt = retarget_to_rate(pinned, 48_000.0);
         assert_eq!(rt.fs, 48_000.0);
-        assert_eq!(registry_value(&rt.values, "scan.samples"), 800.0);
-        assert_eq!(frame_samples(&rt), 800);
+        assert_eq!(registry_value(&rt.values, "scan.samples"), f64::from(N / 2));
+        assert_eq!(frame_samples(&rt), N / 2);
 
         // A device that takes the requested rate leaves the request unchanged.
         let rt = retarget_to_rate(req, FS);
@@ -1941,23 +1943,25 @@ mod tests {
         assert_eq!(frame_samples(&rt), N);
     }
 
-    /// The runner pinned to the negotiated 48 kHz rate builds 800-sample frames (60
-    /// fps) — the scan's own `n` and `FrameCtx.fs` are the device's, not 96 kHz — and
-    /// the status reports the fallback (`requestedFs` 96000, `rateFallback` true). An
-    /// update that still says 96 kHz / 1600 is retargeted again.
+    /// The runner pinned to the negotiated 48 kHz rate builds `N / 2`-sample frames at
+    /// the request's fps — the scan's own `n` and `FrameCtx.fs` are the device's, not
+    /// 96 kHz — and the status reports the fallback (`requestedFs` `FS`,
+    /// `rateFallback` true). An update that still says 96 kHz / `N` is retargeted
+    /// again.
     #[test]
     fn runner_pinned_to_a_48k_device_builds_device_rate_frames_and_reports_it() {
         let req = request(base_values(), None);
+        let fps = FS / f64::from(N);
         let mut runner = RackRunner::prepare_at(req.clone(), 0, None, None, None, Some(48_000.0))
             .expect("the pinned run prepares");
         assert_eq!(runner.fs, 48_000.0);
-        assert_eq!(runner.n, 800);
+        assert_eq!(runner.n, N / 2);
         assert_eq!(runner.requested_fs, FS);
-        assert!((runner.fps() - 60.0).abs() < 1e-9);
+        assert!((runner.fps() - fps).abs() < 1e-9);
         assert!(runner.rate_fallback());
 
         let frame = runner.next_frame().expect("frame 0 renders");
-        assert_eq!(frame.n, 800, "the scan built the device-rate budget");
+        assert_eq!(frame.n, N / 2, "the scan built the device-rate budget");
         let status = runner_status(
             &runner,
             true,
@@ -1970,19 +1974,19 @@ mod tests {
             None,
         );
         assert_eq!(status.fs, 48_000.0);
-        assert_eq!(status.n, 800);
+        assert_eq!(status.n, N / 2);
         assert_eq!(status.requested_fs, FS);
         assert!(status.rate_fallback);
-        assert!((status.fps - 60.0).abs() < 1e-9);
+        assert!((status.fps - fps).abs() < 1e-9);
 
-        // An update still carrying 96 kHz / 1600 stays at the device rate.
+        // An update still carrying 96 kHz / `N` stays at the device rate.
         let mut edited = req;
         edited.values.insert("xform.tx".into(), 0.25);
         runner.update(edited).expect("the update is adopted");
         assert_eq!(runner.fs, 48_000.0);
-        assert_eq!(runner.n, 800);
+        assert_eq!(runner.n, N / 2);
         let frame = runner.next_frame().expect("frame 1 renders");
-        assert_eq!(frame.n, 800);
+        assert_eq!(frame.n, N / 2);
 
         // A run at the requested rate is not a fallback.
         let at_rate =

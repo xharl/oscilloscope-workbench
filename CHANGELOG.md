@@ -104,7 +104,7 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   now out of the live Rack path: a caller whose frames are already fixed at another rate (a WAV
   through `owb play`) keeps it. Tests: `resolve_rate` (96 kHz
   request on a 48 kHz-only device), the retarget (96 kHz / 1600 → 48 kHz / 800, same fps, pinned
-  budget rescaled), and a runner pinned to 48 kHz building 800-sample frames and reporting the
+  budget rescaled), and a runner pinned to 48 kHz building device-rate frames and reporting the
   fallback. `docs/gui.md`, `docs/rack-mixer.md`, `docs/windows.md` updated.
 - **Live Rack audio was paced by a wall clock, not by the DAC (issue #35)** — the play thread
   held its producer `LEAD_S = 0.1` (a 100 ms cushion) ahead of the device and the sink kept its
