@@ -110,10 +110,10 @@ target\release\owb.exe play hello.wav --device "Speakers (Realtek(R) Audio)" --t
   `--no-resample` to get the hard error instead, `--buffer <frames>` for a fixed device buffer
   (`BufferSize::Fixed`, validated against what the device reports) and `--ring-ms <ms>` to size
   the SPSC ring (default: half a second at the device rate).
-- **Shared mode resamples and can skew L/R** through the Windows mixer APO chain. The
-  architecture calls for WASAPI-exclusive/ASIO for a phase-exact trace (`docs/architecture.md`
-  §15/§17); the cpal sink has no exclusive-mode switch yet, so for measurement work compare
-  against `owb sim` on the same WAV rather than trusting the audio path's timing.
+- **Shared mode resamples and can skew L/R** through the Windows mixer APO chain. A phase-exact
+  trace wants an exclusive-mode sink or ASIO (`docs/architecture.md` §2 error budget #1 and §15);
+  the cpal sink is shared-mode only and has no exclusive-mode switch (#41), so for measurement
+  work compare against `owb sim` on the same WAV rather than trusting the audio path's timing.
 
 ## 5. MIDI in — WinMM
 
@@ -243,10 +243,11 @@ cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
 - No code signing: the NSIS installer works (per-user, no admin prompt) but SmartScreen shows
   *Windows protected your PC* on first launch — *More info → Run anyway*. No MSI installer.
 - WASAPI **shared** mode only (no exclusive/ASIO backend), so the audio path is not
-  phase-exact — see §4.
-- GUI audio/MIDI wiring and scene recall are still deferred (`README.md` → *Deferred*).
-- The CLAP plugin (`owb-plug`) builds on Windows but is not packaged or tested here; it is a
-  plain `cdylib` and the workspace build links it.
+  phase-exact — see §4. An exclusive-mode sink behind a device option is tracked as #41.
+- The GUI's audio and MIDI paths are wired — **Go live** plays through WASAPI (verified
+  2026-12-26, §11); MIDI clock needs a MIDI port and CC learn a MIDI controller; firing scene
+  triggers from the UI is not wired yet (#24).
+- The CLAP plugin crates are retired (#18); the `owb` CLI and the GUI are the product.
 
 ## 10. Verified on Windows (2026-12-25)
 

@@ -13,7 +13,7 @@ blanking via `z`, phosphor decay).
 | quantity | value | source |
 |---|---|---|
 | P31 (GH) chromaticity | x = 0.287, y = 0.521 | Phosphor Technology Ltd, *CRT phosphors* data table: `P31-GH · GL29/N-C1 · ZnS:Cu · 0.287 · 0.521` |
-| P31 emission band | centred 520 nm, "yellowish-green" | Wolf & Deubel (1996), *P31 phosphor persistence at photopic mean luminance level*, Vision Research 36: emission centred at 520 nm (fluorescence and phosphorescence alike); EIA label via TekWiki |
+| P31 emission band | centred 520 nm, "yellowish-green" | Wolf & Deubel (1997), *P31 phosphor persistence at photopic mean luminance level*, Spatial Vision 10(4):323–33 (PMID 9176941): emission centred at 520 nm (fluorescence and phosphorescence alike); EIA label via TekWiki |
 | P31 persistence | 10 % in 0.01–1 ms (medium-short), fast decay + long tail | TekWiki *Phosphor* (Bunker-of-doom CRT phosphor table: `P31 GH … medium short 0.01–1 ms`, "exponential decay"; Wolf & Deubel: 1.4 % residual 50 ms after offset; "sharp impulse followed by a long tail") |
 | CIE 1931 2° CMFs | analytic multi-lobe fit | Wyman, Sloan & Shirley (2013), JCGT 2(2) eq. 4 / Listing 1 |
 | sRGB | IEC 61966-2-1 transfer + D65 matrix | standard |
@@ -51,6 +51,20 @@ default) and `frac` with the slow tail (50 ms, 4 %). A frame at 60 fps therefore
 current sweep plus a faint ghost (~14 % steady-state) of the previous ones — the P31 afterglow
 that vision-research papers argue about (Westheimer 1993; Groner et al. 1993: residual visible
 for hundreds of ms at low luminance).
+
+## Look version
+
+The look is code, not document data: `CrtLook` holds the model above and a `.osc`/`.owb`
+carries only `look.exposure / bloom / halo / persistence / kind` plus `profile.kind`. Any change
+to the model — or to the scan allocation that sets a corner's dwell (#44) — moves existing
+renders, so it bumps the **look version** recorded with the golden manifest (`tests/README.md`)
+and regenerates the goldens in the same reviewed diff; `docs/calibration.md` is re-stated when a
+source number or a tolerance moves. The look version is not written into the document.
+
+Known model limits, accepted until the look version is bumped for them: the spot is a fixed
+Gaussian (no beam-current widening), the P31 tail is a fixed two-exponential, and hot pixels lean
+white through a post-tone-map chroma mix rather than a per-channel shoulder in linear light
+(#51).
 
 ## What this is not
 

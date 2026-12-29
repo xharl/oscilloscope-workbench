@@ -11,8 +11,8 @@
 A modular workbench that turns digital files (text, 2D vector, 3D meshes, trajectories/G-code,
 parametric math) into a stereo audio signal whose XY trace redraws the content on an oscilloscope —
 with transforms, warps, morphing, beat-synced animation and external MIDI/OSC control. It runs
-headless (`owb` CLI), in a Tauri v2 desktop workbench (`owb-gui`) and as CLAP plugins for the
-live instrument and show.
+headless (`owb` CLI) and in a Tauri v2 desktop workbench (`owb-gui`); external control is
+protocol-level (MIDI CC, OSC, MIDI clock, audio in and out).
 
 *The mark is the project itself: an extruded `owb` wordmark, hidden-line wireframed and drawn
 by the scanner on the virtual scope in phosphor green.*
@@ -31,17 +31,16 @@ and Stage surfaces are shown in [Desktop GUI](#desktop-gui)).*
 **Status: v0.3.0-beta.1** — headless core, audio output, the desktop GUI and the project layer
 are working. `cargo test --workspace` is green (1,482 tests at the last gate), the GUI crate's
 own suite (126 tests) runs on the Linux and Windows CI runners, `owb selftest` passes 9/9 against
-`tests/data/numbers.json`, and the CRT accuracy gate holds at 1 LSB @ 512² / 2 LSB @ 1024². The
-live surfaces are implemented too: the **instrument** (`owb-instrument`, the 41 registry host
-parameters), the **show** (`owb-show-plug` + `owb-react`, triggers and an audio tap) and the
-standalone `owb scope` preview. CI runs the whole gate on Linux and on Windows (`test`,
+`tests/data/numbers.json`, and the CRT replica check reports 1 LSB @ 512² / 2 LSB @ 1024². The
+live surfaces are the **Stage** view, the headless show (`owb show --dry`), the standalone
+`owb scope` preview and the `owb-react` audio tap; the CLAP instrument, show and mixer plugins
+are retired. CI runs the whole gate on Linux and on Windows (`test`,
 `windows` and `app-linux` jobs: workspace tests, selftest, smokes and the GUI crate's tests; the
 Windows GUI exe builds on manual dispatch and both exes on tags in `release.yml`). The desktop
 GUI is built on the TEK-2400 plate: **Rack** (panels A–G, the Rack mixer and audible play,
 MIDI CC learn), **Sequencer (SEQ)** (the `.owb` deck, cue editing, scene overrides, triggers,
 live config, Go live), **Stage** (the full-bleed tube), plus the restyled Render, Settings,
-`?` key-map and `D` drawer sheets. See [docs/instrument.md](docs/instrument.md) and
-[docs/live.md](docs/live.md) for the live surfaces; design in [docs/live-design.md](docs/live-design.md),
+`?` key-map and `D` drawer sheets. See [docs/live.md](docs/live.md) for the show and the tap;
 roadmap in [ROADMAP.md](ROADMAP.md).
 
 ## Download (beta)
@@ -160,21 +159,12 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
   cut/blend/morph transitions, beat-driven motion), `Session` (trigger map, quantise,
   hold/resume, `/owb/session/*` OSC verbs), `MidiClockFollower`, `ShowRuntime` (scenes,
   trigger table, quantised launches, JSONL control log) and the tap modulators (`TapModulator`).
-- **Instrument** (`owb-instrument`): the live CLAP instrument — 41 host parameters from the
-  registry (34 continuous + 7 stepped selectors; screen and verb ids excluded), MIDI note →
-  scan-loop rate with velocity, gate, sustain/choke and glide, a 17-bank windowed-sinc loop
-  voice, embedded-`.owb` state, CC-learn with host-automation takeover, free-run/follow-host
-  transport and the host-free editor preview core (`PreviewSettings`, `ScopePreview`) —
-  [`docs/instrument.md`](docs/instrument.md).
-- **Show plugin + audio tap** (`owb-show-plug`, `owb-react`): a bitwise stereo pass-through
-  CLAP effect that copies the DAW track into a lock-free SPSC ring, and the visual-thread tap
-  that turns each ring frame (or a replayed WAV) into level, low/mid/high band energy,
-  flux/onset and tempo/phase features for the show's audio trigger rows and tap modulators —
-  [`docs/live.md`](docs/live.md).
-- **Mixer** (`owb-mix-plug`): the shape × music mixer as a CLAP effect — one stereo input
-  (the music) summed with the `.owb` shape timeline into the stereo output, per-channel
-  gains as host parameters (`mix.shape_x/y`, `mix.music_l/r`), host transport as the
-  timeline clock, post-mix tap for the preview — [`docs/mix.md`](docs/mix.md).
+- **Audio tap** (`owb-react`): turns a live or replayed stereo stream (a WAV through
+  `owb show --tap`) into level, low/mid/high band energy, flux/onset and tempo/phase features
+  for the show's audio trigger rows and tap modulators — [`docs/live.md`](docs/live.md).
+- **Retired** — the CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`,
+  `owb-plug`) are no longer planned and their crates are being removed (#18); the CLI and the
+  GUI are the product and DAW control is protocol-level (MIDI CC, OSC, MIDI clock, audio out).
 
 ## Command line
 
@@ -240,31 +230,19 @@ stream (`/stream.mjpg`) and a still (`/frame.jpg`).
 
 ## Live surfaces
 
-The live program (`docs/live-design.md`) is built in three pieces:
+The live program (`docs/live-design.md`) is built from these pieces:
 
 | piece | what it is | reference |
 |---|---|---|
-| instrument | `owb-instrument` — CLAP id `com.owb.owb-instrument`: 41 registry host parameters, MIDI note → scan-loop rate/gate, 17-bank loop voice, embedded `.owb` loaded through the host state compiled to the loop on `initialize`, CC-learn | [`docs/instrument.md`](docs/instrument.md) |
-| show plugin + tap | `owb-show-plug` — CLAP id `com.owb.owb-show`: stereo pass-through + lock-free tap ring; `owb-react` — the visual-thread tap (level, bands, flux/onset, tempo/phase) | [`docs/live.md`](docs/live.md) §tap, §Audio tap acceptance |
-| mixer | `owb-mix-plug` — CLAP id `com.owb.owb-mix`: the `.owb` timeline summed with the stereo input (the music) into the stereo output, 4 gain params, post-mix tap; `owb project render --music` is the offline twin of the same rule | [`docs/mix.md`](docs/mix.md) |
-| standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show (D9 standalone preview); `owb show --dry` renders the same show headless | [`docs/instrument.md`](docs/instrument.md) §Standalone preview |
+| show | the `.owb` played as a VJ show — scenes, the trigger table, quantised launches, a JSONL control log: `owb show --dry` | [`docs/live.md`](docs/live.md) |
+| audio tap | `owb-react` — level, bands, flux/onset, tempo/phase from a replayed stereo stream (`owb show --tap <wav>`) | [`docs/live.md`](docs/live.md) §tap |
+| standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show | [`docs/live.md`](docs/live.md) |
+| Stage | the chrome-less full-bleed tube in the desktop app | [`docs/gui.md`](docs/gui.md) |
+| Rack mixer | channel A (the generator) × channel B (a stereo WAV bed or a live capture stream), `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law` | [`docs/rack-mixer.md`](docs/rack-mixer.md) |
 
-```sh
-cargo build --release -p owb-instrument      # -> target/release/libowb_instrument.so
-cargo build --release -p owb-show-plug       # -> target/release/libowb_show_plug.so
-cargo build --release -p owb-mix-plug        # -> target/release/libowb_mix_plug.so
-```
-
-Copy each shared library to `~/.clap/<name>.clap` (Windows: rename the `.dll` to `.clap`) and
-rescan in the host. The instrument has no audio input and one stereo output (left = X,
-right = Y); an embedded `.owb` loaded through the host state is compiled to the loop on
-`initialize` (and again after a host state load), so a loaded project plays, and with no
-document it stays silent. The show plugin passes audio
-through bit-identically. The mix plugin takes one stereo input (the music) and outputs the
-sum of it and the shape timeline, with `mix.shape_x`, `mix.shape_y`, `mix.music_l`,
-`mix.music_r` as host parameters; `OWB_MIX_OWB=<file.owb>` loads a show on activation (see
-[`docs/mix.md`](docs/mix.md)). Real CLAP-host loading, MIDI hardware and audible output are
-the hardware-only checklist in [`docs/instrument.md`](docs/instrument.md).
+The CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) are retired
+and their crates are being removed (#18). DAW control is protocol-level: MIDI CC bindings,
+OSC (`/owb/session/*`, `/owb/param/*`), MIDI clock, and audio in/out.
 
 ## Desktop GUI
 
@@ -341,8 +319,8 @@ fallback when `ffmpeg` is missing); Settings keeps audio output, **MIDI IN**, pl
 and preview fps, the screen look rows and profile, and version.
 
 Architecture, command contract, verified behaviour, measured timings and known limits:
-[`docs/gui.md`](docs/gui.md). The standalone `owb scope` preview of a show (no GUI) is
-[`docs/instrument.md`](docs/instrument.md) §Standalone preview. On Windows (MSVC, Build Tools,
+[`docs/gui.md`](docs/gui.md). The standalone `owb scope` preview of a show (no GUI) is the
+`scope` command above ([`docs/live.md`](docs/live.md)). On Windows (MSVC, Build Tools,
 WebView2, WASAPI/WinMM): [`docs/windows.md`](docs/windows.md). Offline use: the GUI does not
 need network access.
 
@@ -372,11 +350,8 @@ Sources, formulas and calibrated defaults: [`docs/crt-display.md`](docs/crt-disp
 | `owb-control` | time, events, queue, MIDI (+ 24-ppqn clock follower), OSC, SMF, modulators |
 | `owb-audio` | ring, output chain, crossfade, AudioSink, cpal device sink (ALSA / WASAPI) |
 | `owb-cli` | `owb` binary: selftest, render, sim, run, bench, view, play, convert, osc render, project render/play, show, scope |
-| `owb-instrument` | live CLAP instrument shell: 41 registry host parameters, MIDI → rate/gate, 17-bank loop voice, state, CC-learn, editor preview core (`docs/instrument.md`) |
-| `owb-show-plug` | live CLAP show effect: bitwise stereo pass-through + lock-free audio tap ring |
-| `owb-mix-plug` | live CLAP mixer effect: the `.owb` timeline summed with the stereo music input, 4 gain params, post-mix tap (`docs/mix.md`) |
 | `owb-react` | visual-thread audio tap: level, low/mid/high bands, flux/onset, tempo/phase; WAV replay |
-| `owb-plug` | the original CLAP instrument prototype: the renderer as a host-synced stereo XY instrument (nih-plug, git rev); `owb-instrument` is the live instrument |
+| `owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug` | retired CLAP plugin crates — not part of the product; being removed (#18) |
 | `owb-project` | `.osc`/`.owb` documents, `ProjectEngine` (cut/blend/morph, beat-driven), `Session` (triggers, quantise, hold/resume, `/owb/session/*`), `ShowRuntime` (scenes, triggers, quantised launches), tap modulators |
 | `app/` | Tauri v2 desktop workbench: static web UI + Rust engine worker (`src-tauri/`) |
 
@@ -391,15 +366,15 @@ and test helpers), `assets/` (test fixtures).
 
 The docs map — every file in `docs/`:
 
-- [docs/instrument.md](docs/instrument.md) — `owb-instrument` reference: crate layout, the 41 host parameters, MIDI mapping, voice engine, state, CC-learn, transport, real-time rules, `owb scope`, CI coverage and the **instrument acceptance** table + hardware-only checklist.
-- [docs/mix.md](docs/mix.md) — `owb-mix-plug` reference: the shape × music mixer as a CLAP effect, offline parity rule, signal flow, install/load in a DAW, headroom, tests.
-- [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the **audio tap acceptance** and **show plugin acceptance** tables, and the real-time loopback acceptance.
+- [docs/instrument.md](docs/instrument.md) — retired: `owb-instrument` reference (41 host parameters, MIDI mapping, voice engine, state, CC-learn, transport, `owb scope`, acceptance tables); the crate is being removed (#18).
+- [docs/mix.md](docs/mix.md) — retired: `owb-mix-plug` reference (the shape × music mixer as a CLAP effect, offline parity rule); the crate is being removed (#18).
+- [docs/live.md](docs/live.md) — live surfaces reference: Stage output path (D7), 3D geometry / morph / motion and `--param`, the audio tap, the acceptance tables (the show-plugin ones describe a retired crate, #18), and the real-time loopback acceptance.
 - [docs/gui.md](docs/gui.md) — desktop GUI: Rack / Sequencer (SEQ) / Stage, the Rack mixer and MIDI CC, the Render/Settings sheets, edit classes and fast-seek, the keyboard map, the full Tauri command contract, measured perf numbers and the **known limits**.
 - [docs/rack-mixer.md](docs/rack-mixer.md) — Rack mixer design spec: channel A × channel B, gains, crossfade law, audible play; implemented through slice 2 (stream capture, slice 3, is not built).
 - [docs/ui-review-gui-refactor-c936338.md](docs/ui-review-gui-refactor-c936338.md) — laptop UI review of the GUI refactor (48 findings B01–B48, ThinkPad T530).
 - [docs/gui-refactor-bug-report-c936338.md](docs/gui-refactor-bug-report-c936338.md) — consolidated GUI defect report (adds B49 and the Windows 11 pass); the fixes are merged — the hardware-bound re-checks are §11 of `docs/laptop-test.md`.
 - [docs/laptop-test.md](docs/laptop-test.md) — manual run sheet for the new UI and the hardware checklist (audio, MIDI, ffmpeg export, fullscreen, scaling) on a Linux or Windows laptop.
-- [docs/live-design.md](docs/live-design.md) — design spec for the live **instrument** and **show**: one core, three surfaces, signal/screen split, 3D geometry, motion, oscillation morph; decisions D1–D22 closed.
+- [docs/live-design.md](docs/live-design.md) — design spec for the live **show** and the retired **instrument**: one core, three surfaces, signal/screen split, 3D geometry, motion, oscillation morph; decisions D1–D22 closed.
 - [docs/ui-redesign.md](docs/ui-redesign.md) — interface redesign: Rack / Sequencer / Stage wireframes, control inventory → disposition, keyboard map, UI decisions U1–U14 closed; *implemented* status line.
 - [docs/project.md](docs/project.md) — oscillation/project vocabulary, `.osc`/`.owb` formats, project engine + workbench contract.
 - [docs/architecture.md](docs/architecture.md) — the full design.
@@ -413,22 +388,16 @@ The docs map — every file in `docs/`:
 
 ## Known limits (beta)
 
-- **Live instrument** — `owb-instrument` has no in-plugin editor window yet (D9): the host-free
-  editor preview core (`PreviewSettings`, `ScopePreview`) is in the crate, its settings ride in
-  `StateOptions.preview`, and the standalone `owb scope` (HTTP MJPEG) is the preview surface
-  today. CC-learn writes live in the plugin-side override layer (the pinned nih-plug exposes no
-  public parameter setter), so the host UI does not follow a CC-written value; one `Voice` is
-  one mono legato voice (no polyphony yet); the embedded-document loop build is covered
-  host-free and through a real `Plugin::initialize` call, with a live CLAP-host re-run
-  pending. Real CLAP-host load, MIDI hardware and audible output are the
-  hardware-only checklist in [`docs/instrument.md`](docs/instrument.md).
+- **CLAP plugins retired** — the instrument, show and mixer plugins (`owb-instrument`,
+  `owb-show-plug`, `owb-mix-plug`, `owb-plug`) are no longer planned and their crates are
+  being removed (#18). The CLI and the GUI are the product; DAW control is protocol-level
+  (MIDI CC, OSC `/owb/session/*` and `/owb/param/*`, MIDI clock, audio in/out). There is no
+  MIDI-note play in the app.
 - **Live show** — Stage output is the window surface only: NDI/Spout and recording are
-  documented later work ([`docs/live.md`](docs/live.md) §Stage output path). The audio tap has
-  no live visual-thread loop yet (`ShowHost` has no audio door): the tested paths are the
-  replay (`owb show --dry --tap`) and the plugin's ring → `TapConsumer` consumer; band-scoped
-  onset rows do not fire from the full-band tap; a real audio device feeding the tap is a
-  hardware run. A real CLAP host and a browser for `owb scope` are in the hardware-only
-  checklist of [`docs/instrument.md`](docs/instrument.md).
+  documented later work ([`docs/live.md`](docs/live.md) §Stage output path). The audio tap's
+  tested paths are the replay (`owb show --dry --tap`); nothing yet drives the tap from the
+  app's live audio, band-scoped onset rows do not fire from the full-band tap, and a real
+  audio device feeding the tap is a hardware run.
 - GUI live playback (audio device, MIDI clock, OSC verbs) is wired behind **Go live** in the
   Sequencer and **Play/Space** in the Rack; WASAPI output and the OSC verbs were verified on
   Windows (2026-12-26, `docs/windows.md` §11). Real-device audio under preview load (0
@@ -449,9 +418,8 @@ The docs map — every file in `docs/`:
   frame; the **Render** sheet (R) writes a full-definition WAV and, with **Audio + video**, an
   MP4 of the same frames at 512²–4096² and 30/60/120 fps — that needs an `ffmpeg` on `PATH`
   (the sheet says so and offers audio only when it is missing), the same requirement as
-  `owb project render --video`. The embedded plugin editor windows (Stage in the show plugin,
-  the instrument scope preview) are deferred; Stage is the app's window surface only (NDI/Spout
-  and recording are later work).
+  `owb project render --video`. Stage is the app's window surface only (NDI/Spout and recording
+  are later work).
 - Installers exist (NSIS setup `.exe` on Windows, `.deb` + `.AppImage` on Linux; no MSI and no
   macOS artifacts yet) but no binary is code-signed — Windows SmartScreen needs *More info → Run
   anyway* (see [ROADMAP.md](ROADMAP.md)).

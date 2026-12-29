@@ -10,17 +10,14 @@ Directions for the next releases:
   `/owb/session/*` verbs, with session state shown in the UI. Left: a DAW MIDI-clock check on a
   host with a MIDI port (the test machine has none), and making the MIDI dependency optional so
   Linux GUI builds do not need ALSA headers (CI installs `libasound2-dev`).
-- **Live surfaces — instrument + show — implemented** (`owb-instrument`,
-  `owb-show-plug`, `owb-react`, `owb scope`, `owb show --tap`; docs in
-  [docs/instrument.md](docs/instrument.md) and [docs/live.md](docs/live.md), design in
-  [docs/live-design.md](docs/live-design.md)): a playable CLAP instrument (notes →
-  pitch/image, CC/automation from the shared parameter registry), the `.owb` as a VJ show
-  (scene/parameter triggers, quantised launches, audio tap), an `owb-show` plugin
-  following the DAW transport, and the chrome-less Stage view; UI trimmed to three
-  surfaces (Rack / Timeline / Stage). The embedded in-plugin editor windows stay deferred
-  (D7/D9): the plugins ship the host-free preview core and `owb scope` is the standalone
-  preview window. Hardware verification (real CLAP host, audio device, MIDI controller)
-  is tracked in #31.
+- **Live surfaces — show + tap — implemented; CLAP plugins retired**: the `.owb` as a VJ show
+  (scene/parameter triggers, quantised launches, `owb show --dry`, an audio tap via
+  `owb show --tap` and the `owb-react` feature extractor), the standalone `owb scope` preview
+  and the chrome-less Stage view; the UI is trimmed to three surfaces (Rack / Sequencer /
+  Stage). The CLAP instrument, show and mixer plugins are retired — DAW control is
+  protocol-level (MIDI CC, OSC, MIDI clock, audio in/out) and the plugin crates are removed.
+  Hardware verification (audio device, MIDI controller, a real capture device) stays on the
+  laptop checklist.
 - **Installers — NSIS + `.deb` + `.AppImage` shipped** (`release.yml`, v0.3.0-beta.1): per-user
   NSIS setup `.exe` (no admin prompt, Start Menu shortcut, WebView2 bootstrapper when missing),
   Debian/Ubuntu `.deb`, AppImage. Left: MSI (WiX) and code signing — SmartScreen warns until the
@@ -45,5 +42,7 @@ Directions for the next releases:
 - Being a DAW or a full vector editor: the renderer is a deterministic file → geometry →
   scan → phosphor-energy pipeline, and the GUI exposes its controls.
 - Replacing real oscilloscope hardware calibration.
+- Shipping a CLAP/VST plugin: external control is protocol-level — MIDI CC bindings, OSC
+  (`/owb/session/*`, `/owb/param/*`), MIDI clock, and audio in/out.
 
 See `CHANGELOG.md` for what has already landed.

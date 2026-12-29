@@ -50,3 +50,7 @@ Notes
 `owb selftest` prints one line per case (expected, measured, tolerance) and exits non-zero on any
 failure. Golden PNGs of each case are written to `tests/golden/sim/`. Changing a tolerance requires
 an explicit line in the commit message.
+
+The CRT look is versioned (`docs/crt-display.md` §Look version): a change to the model or to the
+scan allocation bumps the look version recorded with the goldens, regenerates them in the same
+reviewed diff, and re-states this file where a source number moved.
