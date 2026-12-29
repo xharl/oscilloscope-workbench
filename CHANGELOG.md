@@ -238,6 +238,24 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   `applying_a_custom_motion_track_redraws_the_held_frame` (frame 0 differs after a t=0
   `xform.rz` keyframe track is applied; unchanged tracks still reuse the cached frame).
   `docs/gui.md`, `docs/live.md` updated.
+- **STREAM capture dropped thousands of frames at start-up (issue #68)** — on a 48 kHz
+  stereo input read at the 96 kHz stream rate the capture reported `overruns 2880` and
+  `underruns 2912` in ~2 s with `bufferedMs` 23. Two causes reproduced in a scripted model
+  of the pre-fix path, both in `owb-audio::capture`: (1) `CaptureSource::open` started the
+  cpal stream immediately, and ~100 ms of run set-up before the first `read` overflowed
+  the 40 ms ring (4800 − 1920 = **2880** dropped frames) while the drained ring left a
+  **23.00 ms** converted backlog (both match the reported numbers exactly); (2) the
+  `StereoResampler` look-ahead made the first rate-matched read **32** frames short when
+  the ring was not pre-rolled, counted as an underrun. The pre-roll backlog also did not
+  hold: the play loop renders its first two frames back-to-back, and the model puts the
+  converted buffer at 0 ms on the following paced read — no cushion for callback jitter,
+  so late 10 ms device blocks become counted underruns. Now `open` builds the stream
+  stopped and the first `read` (`start`) plays it; the resampler is primed with one kernel
+  half-width of silence; and a live stream primes its buffer (start-up silence, not counted
+  as underrun) until one frame plus one device callback block is buffered (1 s timeout).
+  Tests: `rate_matched_48k_stream_at_96k_has_no_dropouts`,
+  `startup_priming_absorbs_the_callback_block_beat` (7/10/20 ms blocks, both phases),
+  `priming_times_out_to_counted_underruns`. `docs/rack-mixer.md` §2.3 updated.
 - **A device-rate fallback resampled the finished frame instead of building at the device's rate
   (issue #39)** — the Rack's live play thread asked `CpalSink` for the request's `fs` (96 kHz)
   and, on a device with no 2-channel configuration at that rate, the sink converted the built

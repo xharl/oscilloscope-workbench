@@ -163,12 +163,21 @@ New module `owb-audio::capture` (cpal **input**; `cpal 0.18.2` is already a depe
     channels** map straight; **more than 2** → first two; integer formats converted to f32
     (`cpal::Sample::to_sample`), non-finite samples → 0 (the repo DSP rule).
   - Device rate ≠ 96 kHz → `StereoResampler` (one kernel, stereo-linked — the `MusicBed`
-    rule), so the rest of the mixer sees 96 kHz like every other source.
+    rule), so the rest of the mixer sees 96 kHz like every other source. The converter is
+    primed with its kernel half-width of silence so the first rate-matched read delivers a
+    full frame (no start-up look-ahead shortfall reported as a dropout; issue #68).
   - The callback pushes interleaved f32 into an SPSC ring (`rtrb`, the `CpalSink` ring
-    pattern), ~**40 ms** default capacity.
+    pattern), ~**40 ms** default capacity. The stream is built **stopped** and started by
+    the first `read` (`CaptureSource::start`): starting it in `open` let the ring fill and
+    overflow during the rest of run set-up (~100 ms before the first read on the Windows
+    box — 2880 frames dropped, issue #68).
 - Read side, once per frame: `read(&mut out[..2n]) -> CaptureRead { filled, underrun,
-  overrun }`: pops what the ring holds; shortage zero-fills and counts `underrun`; a ring
-  that overflowed drops its oldest samples and counts `overrun`.
+  overrun }`: pops what the ring holds; shortage zero-fills and counts `underrun`; a frame
+  the callback could not push into a full ring is dropped and counted `overrun`. A live
+  stream primes its buffer at start-up — reads stay start-up silence, not counted as
+  `underrun`, until one frame plus one device callback block's worth is buffered (bounded
+  by a 1 s timeout) — so the 60 fps read cadence and the device's callback-block beat cannot
+  starve it. Scripted sources never prime (tests rely on immediate counted shortage).
 - **What "from a DAW" means here**: the DAW plays into a device the host also exposes as an
   input — on Windows a WASAPI *output* endpoint opened for capture is loopback mode
   (`cpal`'s documented behaviour: "if you use a WASAPI output device as an input device it
@@ -530,7 +539,11 @@ CaptureStatus { device, rate, channels, bufferedMs, underruns, overruns }`, `clo
   pre-mixer golden bytes (identity); `source: stream` is refused.
 - `owb-audio::capture`: device list shape on a device-less host (`[]`, no panic);
   `CaptureSource::open("no-such-device")` error names the device; ring read/underrun/
-  overrun accounting with a scripted producer (no hardware — the `CpalSink` test pattern).
+  overrun accounting with a scripted producer (no hardware — the `CpalSink` test pattern);
+  a rate-matched 48 kHz stream read at 96 kHz over 120 frames fills every frame with zero
+  under/overrun (issue #68), a live-like start (empty ring, 7/10/20 ms callback blocks,
+  60 fps reads with the first two back-to-back) primes without counted dropouts, and
+  priming times out to counted underruns after 1 s.
 - `app/src-tauri`: `RackRunner` dry run — `rack_play_start { dry: true }` for N frames
   yields exactly `mix_into(rack_graph frame k, bed.frame(k, n), gains)` per frame for each
   law; `rack_play_update` mid-run changes law/gains at the next frame boundary and ramps

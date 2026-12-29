@@ -12,13 +12,25 @@
 //! blocks and never allocates; when the ring is full the incoming frames are dropped and
 //! counted (`overrun`).
 //!
+//! The stream stays stopped until the read side actually wants audio: `open` builds the
+//! device stream and the first [`CaptureSource::read`] (or an explicit
+//! [`CaptureSource::start`]) starts it (issue #68). Starting at `open` let the ring fill
+//! and overflow during the rest of run set-up (the output device can take ~100 ms to
+//! open), so thousands of frames were dropped before the first read and the converted
+//! backlog left behind sat as permanent latency.
+//!
 //! The read side ([`CaptureSource::read`], once per mixer frame) drains the ring at the
 //! stream rate: a device that does not run at the requested rate is converted through
 //! the stereo-linked [`StereoResampler`] (one kernel for both channels — the
-//! [`crate::music::MusicBed`] rule), so every mixer surface sees the stream rate. A
-//! shortage zero-fills and is counted (`underrun`). The status readout
-//! ([`CaptureSource::status`]) carries the device identity, its native rate/channels,
-//! the ring fill in milliseconds and the running dropout counters.
+//! [`crate::music::MusicBed`] rule), so every mixer surface sees the stream rate. The
+//! converter is primed with its kernel half-width of silence so the first real block
+//! produces its full output count (the lookahead is converter latency, not a dropout).
+//! A live stream also primes its buffer at start-up: reads until one frame plus one
+//! callback block's worth of audio is buffered play start-up silence that is not
+//! counted as an underrun, so the read cadence and the device's callback blocks cannot
+//! starve the stream. After that a shortage zero-fills and is counted (`underrun`). The
+//! status readout ([`CaptureSource::status`]) carries the device identity, its native
+//! rate/channels, the ring fill in milliseconds and the running dropout counters.
 //!
 //! This is a monitor-grade path: the capture runs on its own device clock with a ~40 ms
 //! buffer, so drift shows up as the occasional counted dropout, not as a glitch.
@@ -33,6 +45,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
@@ -45,6 +58,11 @@ use owb_dsp::resample::StereoResampler;
 /// long enough to ride out a render hiccup, short enough that a stall is audible as a
 /// counted dropout rather than a growing latency).
 pub const DEFAULT_RING_MS: f64 = 40.0;
+
+/// Longest a live stream stays in start-up priming: if the device delivers nothing usable
+/// within this window, reads fall back to normal underrun counting instead of hiding a
+/// stalled device behind start-up silence.
+const PRIME_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What kind of endpoint a device id names: a real capture device, or an output
 /// endpoint captured through the host's loopback path.
@@ -170,6 +188,15 @@ pub struct CaptureSource {
     underruns: u64,
     /// Producer drop count (frames) last observed by `read`.
     overrun_seen: u64,
+    /// True once the cpal stream has been started (`start` / first `read`); scripted
+    /// sources start already running.
+    started: bool,
+    /// True while a live stream is still building its start-up cushion. Reads during
+    /// priming play silence and do not consume buffered audio, and their shortfall is
+    /// not counted as an underrun.
+    priming: bool,
+    /// When priming began (bounds it to [`PRIME_TIMEOUT`]).
+    priming_since: Option<Instant>,
     open: bool,
 }
 
@@ -273,6 +300,30 @@ fn finite_f32(v: f32) -> f32 {
         v
     } else {
         0.0
+    }
+}
+
+/// Stereo-linked converter `device_rate` → `dst_rate`, primed with `half` frames of
+/// silence so the kernel's look-ahead is already in its history. Without the priming the
+/// first read of a rate-matched stream came up `2 * half` output frames short (the
+/// converter withholds outputs whose future taps do not exist yet) and the read side
+/// counted that converter latency as an underrun (issue #68).
+fn primed_resampler(device_rate: u32, dst_rate: u32) -> Option<StereoResampler> {
+    let mut rs = StereoResampler::new(device_rate, dst_rate)?;
+    let zeros = vec![0.0f32; 2 * rs.half()];
+    let mut discard = Vec::new();
+    rs.process(&zeros, &mut discard);
+    Some(rs)
+}
+
+/// Extra output frames the live start-up priming holds back so a read that catches only
+/// one device callback block cannot run the buffer dry: one block's worth, and at least
+/// the part of a frame a single-block read interval is short of (issue #68).
+fn startup_cushion(frames: usize, block_out: usize) -> usize {
+    if block_out == 0 {
+        frames
+    } else {
+        block_out.max(frames.saturating_sub(block_out))
     }
 }
 
@@ -430,9 +481,10 @@ impl CaptureSource {
             stats.clone(),
             last_error.clone(),
         )?;
-        stream
-            .play()
-            .map_err(|e| format!("rack: cannot start input stream on {name:?}: {e}"))?;
+        // The stream is built but NOT started here (issue #68): the rest of run set-up
+        // (compiling the first frame, opening the output device) can take ~100 ms, and a
+        // running capture would fill and overflow the 40 ms ring before the first read.
+        // `start` (called lazily by the first `read`) plays it when the reader wants audio.
 
         Ok(Self {
             stream: Some(stream),
@@ -446,11 +498,14 @@ impl CaptureSource {
             fs,
             requested_device: want.map(str::to_string),
             ring_capacity_samples: cap,
-            resampler: StereoResampler::new(rate, dst_rate),
+            resampler: primed_resampler(rate, dst_rate),
             raw: Vec::new(),
             conv: Vec::new(),
             underruns: 0,
             overrun_seen: 0,
+            started: false,
+            priming: false,
+            priming_since: None,
             open: true,
         })
     }
@@ -486,11 +541,14 @@ impl CaptureSource {
             fs,
             requested_device: None,
             ring_capacity_samples: cap,
-            resampler: StereoResampler::new(device_rate, dst_rate),
+            resampler: primed_resampler(device_rate, dst_rate),
             raw: Vec::new(),
             conv: Vec::new(),
             underruns: 0,
             overrun_seen: 0,
+            started: true,
+            priming: false,
+            priming_since: None,
             open: true,
         };
         let producer = CaptureProducer {
@@ -542,6 +600,66 @@ impl CaptureSource {
     /// True while the stream is open.
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// Start the capture stream if it is not running yet (idempotent; a scripted source
+    /// is always running). [`CaptureSource::open`] builds the cpal stream but leaves it
+    /// stopped so the device does not capture into a filling ring during run set-up; the
+    /// first [`CaptureSource::read`] calls this. A live stream then primes its buffer
+    /// (see [`CaptureSource::read`]).
+    pub fn start(&mut self) -> Result<(), String> {
+        if self.started || !self.open {
+            return Ok(());
+        }
+        if let Some(stream) = self.stream.as_ref() {
+            stream.play().map_err(|e| {
+                format!(
+                    "rack: cannot start input stream on {:?}: {e}",
+                    self.device_name
+                )
+            })?;
+            self.priming = true;
+            self.priming_since = Some(Instant::now());
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    /// True while a live stream's start-up priming is still in progress; ends it after
+    /// [`PRIME_TIMEOUT`] so a stalled device cannot hide behind start-up silence.
+    fn priming_active(&mut self) -> bool {
+        if !self.priming {
+            return false;
+        }
+        if self
+            .priming_since
+            .is_some_and(|t| t.elapsed() >= PRIME_TIMEOUT)
+        {
+            self.priming = false;
+            return false;
+        }
+        true
+    }
+
+    /// Output frames a priming read waits for: this frame plus the start-up cushion,
+    /// sized from the device's average callback block (converted to the stream rate).
+    /// Capped at the ring capacity on the same-rate path, where the ring is the buffer.
+    fn priming_target(&self, frames: usize) -> usize {
+        let callbacks = self.stats.callbacks.load(Ordering::Relaxed);
+        let pushed = self.stats.pushed_frames.load(Ordering::Relaxed);
+        let block_out = if callbacks > 0 && self.device_rate > 0 {
+            let block_in = (pushed / callbacks) as f64;
+            (block_in * self.fs / f64::from(self.device_rate)).ceil() as usize
+        } else {
+            0
+        };
+        let target = frames + startup_cushion(frames, block_out);
+        if self.resampler.is_none() {
+            let ring_frames = (self.ring_capacity_samples / 2).max(frames);
+            target.min(ring_frames)
+        } else {
+            target
+        }
     }
 
     /// Last stream error the host reported, if any.
@@ -596,6 +714,13 @@ impl CaptureSource {
     /// slice is zeroed first so a shortfall is silence) and reports the fill, the
     /// zero-filled frames (`underrun`) and the frames the producer dropped since the
     /// last read (`overrun`).
+    ///
+    /// The first read on a live stream starts it. Until one frame plus one device
+    /// callback block is buffered, a live stream's reads play start-up silence that is
+    /// **not** counted as an underrun (priming; issue #68); after that, or after
+    /// [`PRIME_TIMEOUT`], shortages are counted underruns as usual. A scripted source
+    /// never primes: its test producer pushes blocks explicitly, so a read with nothing
+    /// pushed is a counted underrun.
     pub fn read(&mut self, out: &mut [f32]) -> CaptureRead {
         let frames = (out.len() / 2) as u32;
         for v in out.iter_mut() {
@@ -606,6 +731,15 @@ impl CaptureSource {
                 *last = 0.0;
             }
         }
+        // Lazy start: the input stream stays stopped until the read side wants audio.
+        if self.open && !self.started {
+            if let Err(err) = self.start() {
+                if let Ok(mut slot) = self.last_error.lock() {
+                    *slot = Some(err);
+                }
+                self.open = false;
+            }
+        }
         let total_over = self.stats.overrun_frames.load(Ordering::Relaxed);
         let overrun = total_over.saturating_sub(self.overrun_seen);
         self.overrun_seen = total_over;
@@ -614,20 +748,29 @@ impl CaptureSource {
         if !self.open {
             // A closed source reads silence (counted as underrun).
         } else if self.resampler.is_none() {
-            // Same rate: pop stereo pairs straight into `out`.
+            // Same rate: pop stereo pairs straight into `out`, once the start-up cushion
+            // is in (or priming has timed out).
+            if self.priming_active() {
+                let avail = self.consumer.as_ref().map(|c| c.slots() / 2).unwrap_or(0);
+                if avail >= self.priming_target(frames as usize) {
+                    self.priming = false;
+                }
+            }
             let mut got = 0usize;
-            if let Some(consumer) = self.consumer.as_mut() {
-                while got < frames as usize {
-                    match consumer.pop() {
-                        Ok(l) => match consumer.pop() {
-                            Ok(r) => {
-                                out[2 * got] = finite_f32(l);
-                                out[2 * got + 1] = finite_f32(r);
-                                got += 1;
-                            }
+            if !self.priming {
+                if let Some(consumer) = self.consumer.as_mut() {
+                    while got < frames as usize {
+                        match consumer.pop() {
+                            Ok(l) => match consumer.pop() {
+                                Ok(r) => {
+                                    out[2 * got] = finite_f32(l);
+                                    out[2 * got + 1] = finite_f32(r);
+                                    got += 1;
+                                }
+                                Err(_) => break,
+                            },
                             Err(_) => break,
-                        },
-                        Err(_) => break,
+                        }
                     }
                 }
             }
@@ -643,17 +786,27 @@ impl CaptureSource {
                 self.raw.clear();
             }
             let avail = self.conv.len() / 2;
-            let take = (frames as usize).min(avail);
+            if self.priming_active() && avail >= self.priming_target(frames as usize) {
+                self.priming = false;
+            }
+            let take = if self.priming {
+                0
+            } else {
+                (frames as usize).min(avail)
+            };
             out[..2 * take].copy_from_slice(&self.conv[..2 * take]);
             self.conv.drain(..2 * take);
             filled = take as u32;
         }
 
         let missing = frames.saturating_sub(filled);
-        self.underruns += u64::from(missing);
+        // A shortage while a live stream is still priming is start-up silence (the
+        // device is delivering its first blocks), not a dropout.
+        let counted = if self.priming { 0 } else { missing };
+        self.underruns += u64::from(counted);
         CaptureRead {
             filled,
-            underrun: missing,
+            underrun: counted,
             overrun: overrun.min(u64::from(u32::MAX)) as u32,
         }
     }
@@ -1052,6 +1205,135 @@ mod tests {
         assert_eq!(r.underrun, 0);
         assert_eq!(out, block, "same-rate read is bit-exact");
         assert!(src.status().buffered_ms < 1.0e-9, "the ring is drained");
+    }
+
+    /// Issue #68: a 48 kHz stereo producer read at the 96 kHz stream rate fills every
+    /// 60 fps frame with no counted under- or overrun — the converter's look-ahead
+    /// warm-up is primed into its history instead of showing up as a first-read
+    /// shortfall (the old path was 32 frames short on the first read).
+    #[test]
+    fn rate_matched_48k_stream_at_96k_has_no_dropouts() {
+        let (mut src, mut prod) = source(48_000, 2, FS);
+        let block: Vec<f32> = (0..800).flat_map(|_| [0.25f32, 0.25]).collect();
+        let mut out = vec![0.0f32; 2 * 1600];
+        let mut under = 0u64;
+        let mut over = 0u64;
+        for frame in 0..120 {
+            assert_eq!(prod.push_block(&block), 0, "frame {frame}: ring has room");
+            let r = src.read(&mut out);
+            assert_eq!(r.filled, 1600, "frame {frame}: fully filled");
+            assert_eq!(r.underrun, 0, "frame {frame}: no underrun");
+            assert_eq!(r.overrun, 0, "frame {frame}: no overrun");
+            under += u64::from(r.underrun);
+            over += u64::from(r.overrun);
+        }
+        assert_eq!(under, 0, "no underrun over the run");
+        assert_eq!(over, 0, "no overrun over the run");
+        // Steady state: the constant survives the conversion (stereo-linked, exact DC).
+        assert!(
+            out.iter().all(|v| (v - 0.25).abs() < 1.0e-3),
+            "steady-state frame is the constant: {:?}",
+            &out[..8]
+        );
+        assert_eq!(src.status().overruns, 0);
+        assert_eq!(src.status().underruns, 0);
+    }
+
+    /// Issue #68: a live-like start — empty ring, device callback blocks (7 ms, 10 ms and
+    /// 20 ms), one 60 fps read per frame with the first two reads back-to-back, as the
+    /// play loop does — primes with start-up silence (not counted), then rides the
+    /// callback-block beat with its cushion: zero under/overrun over two seconds.
+    #[test]
+    fn startup_priming_absorbs_the_callback_block_beat() {
+        for block_ms in [7usize, 10, 20] {
+            for phase in [0.0f64, 0.5] {
+                let (mut src, mut prod) = source(48_000, 2, FS);
+                src.started = false;
+                src.start().expect("scripted start is a no-op");
+                assert!(
+                    !src.priming,
+                    "a scripted source never primes (existing unit tests rely on it)"
+                );
+                // Live streams start priming in `start` (the stream is the device); set
+                // the same state by hand for the host-free producer.
+                src.priming = true;
+                src.priming_since = Some(Instant::now());
+
+                let block_in = 48 * block_ms;
+                let block: Vec<f32> = (0..block_in).flat_map(|_| [0.25f32, 0.25]).collect();
+                let mut out = vec![0.0f32; 2 * 1600];
+                let dt_ms = 1000.0 / 60.0;
+                let phase_ms = phase * block_ms as f64;
+                let mut pushed_blocks = 0usize;
+                let mut under = 0u64;
+                let mut over = 0u64;
+                let mut served = 0usize;
+                let mut max_buf = 0.0f64;
+                for frame in 0..120 {
+                    // Frames 0 and 1 are rendered back-to-back at run start; after that
+                    // one frame per 1/60 s.
+                    let t_ms = if frame < 2 {
+                        0.0
+                    } else {
+                        (frame - 1) as f64 * dt_ms
+                    };
+                    while pushed_blocks < 1000
+                        && phase_ms + pushed_blocks as f64 * block_ms as f64 <= t_ms + 1.0e-9
+                    {
+                        assert_eq!(prod.push_block(&block), 0, "block {pushed_blocks}: no drop");
+                        pushed_blocks += 1;
+                    }
+                    let r = src.read(&mut out);
+                    under += u64::from(r.underrun);
+                    over += u64::from(r.overrun);
+                    if r.filled > 0 {
+                        served += 1;
+                        assert_eq!(r.filled, 1600, "frame {frame}: served frames are complete");
+                    }
+                    max_buf = max_buf.max(src.status().buffered_ms);
+                }
+                assert_eq!(
+                    under, 0,
+                    "{block_ms} ms blocks (phase {phase}): no underrun (start-up silence is not counted)"
+                );
+                assert_eq!(over, 0, "{block_ms} ms blocks (phase {phase}): no overrun");
+                assert!(
+                    served >= 110,
+                    "{block_ms} ms blocks (phase {phase}): start-up priming costs only a few frames of silence: served {served}/120"
+                );
+                assert!(
+                    max_buf <= 80.0,
+                    "{block_ms} ms blocks (phase {phase}): the buffer stays near the designed ~40 ms (max {max_buf:.2} ms)"
+                );
+                assert_eq!(
+                    src.status().overruns,
+                    0,
+                    "{block_ms} ms blocks (phase {phase})"
+                );
+                assert_eq!(
+                    src.status().underruns,
+                    0,
+                    "{block_ms} ms blocks (phase {phase})"
+                );
+            }
+        }
+    }
+
+    /// Priming is bounded: once `PRIME_TIMEOUT` has elapsed a still-empty stream counts
+    /// its shortage as an underrun instead of hiding a stalled device.
+    #[test]
+    fn priming_times_out_to_counted_underruns() {
+        let (mut src, _prod) = source(48_000, 2, FS);
+        src.priming = true;
+        src.priming_since = Some(Instant::now() - PRIME_TIMEOUT - Duration::from_millis(1));
+        let mut out = vec![0.0f32; 2 * 1600];
+        let r = src.read(&mut out);
+        assert_eq!(r.filled, 0);
+        assert_eq!(
+            r.underrun, 1600,
+            "a timed-out priming read counts its shortage"
+        );
+        assert!(!src.priming);
     }
 
     /// Closing the source stops reads: every frame is silence counted as underrun.
