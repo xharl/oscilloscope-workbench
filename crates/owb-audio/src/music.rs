@@ -2,7 +2,7 @@
 //! frame index.
 //!
 //! Every mixer surface — `owb project render --music` (offline), `owb project play
-//! --music` / the GUI live run (standalone) and the CLAP mixer — takes the same slice for
+//! --music` / the GUI live run and the Rack mixer — takes the same slice for
 //! frame `k`: bed samples `k·n .. k·n+n` of the bed **at the stream rate** (the bed is
 //! converted once, up front, through [`StereoResampler`], one kernel for both channels;
 //! a file already at `fs` bypasses the converter, never resampled channels

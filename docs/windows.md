@@ -247,7 +247,7 @@ cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
 - The GUI's audio and MIDI paths are wired — **Go live** plays through WASAPI (verified
   2026-12-26, §11); MIDI clock needs a MIDI port and CC learn a MIDI controller; firing scene
   triggers from the UI is not wired yet (#24).
-- The CLAP plugin crates are retired (#18); the `owb` CLI and the GUI are the product.
+- The CLAP plugin crates were retired (#18); the `owb` CLI and the GUI are the product.
 
 ## 10. Verified on Windows (2026-12-25)
 

@@ -4,25 +4,33 @@
 the tree already has, `[new]` what this spec introduces. The implementation reference is
 [`live.md`](live.md).
 
+> **Revised after the plugin retirement (2026-12-28, issue #18).** The desktop app is the
+> primary live surface and DAW control goes through protocol — MIDI CC bindings, OSC, MIDI
+> clock and cpal capture/output. The CLAP instrument/show/mixer plugins are retired; the
+> playable-instrument section (§5), the plugin table that was §8, the plugin rows of §9/§11
+> and the decisions marked **RETIRED** in §12 no longer apply. The app/CLI design below
+> (registry, signal/screen split, 3D geometry, motion, morph, the show model, the tap)
+> stands unchanged.
+
 ## 0. Why
 
 The core is deterministic and complete: `source → graph → scan → phosphor/CRT → PNG / WAV / MP4`,
-plus a `.owb` timeline (`owb-project`). Today the GUI is an offline *workbench* with an
-instrument prototype behind it (`owb-plug`: fixed demo graph, 4 params, no MIDI). The goal is
-two **live** surfaces on the same core:
+plus a `.owb` timeline (`owb-project`). The goal is two **live** surfaces on the same core, in
+the desktop app and the CLI:
 
-- **Instrument** — a playable CLAP instrument for a DAW: notes and CC/automation drive the XY
-  signal and the picture on the scope; first-class DAW citizen (params automatable, state saved).
-- **Show** — a VJ timeline: cues/scenes launched by triggers and by the music itself (DAW
-  transport, MIDI, audio tap), quantised to the beat, with a chrome-less **Stage** output.
+- **Rack** — the live instrument in the desktop app: the parameter registry, the 3D / motion /
+  morph stack, the Rack mixer and the audible play thread, driven by knobs, MIDI CC and OSC.
+- **Show** — a VJ timeline: cues/scenes launched by triggers and by the music itself (MIDI,
+  OSC, the audio tap, MIDI clock), quantised to the beat, with a chrome-less **Stage** output;
+  `owb show --dry` runs the same runtime headless and `owb scope` serves the preview over HTTP.
 
 ## 1. One core, three surfaces
 
 | Surface | Who drives time | What is on screen | Form |
 |---|---|---|---|
-| **Rack** (authoring + instrument params) | you (manual), DAW automation/CC | parameter registry + source + scope | in the desktop app; mirrors the plugin's params |
-| **Timeline** (the `.owb` show) | internal, MIDI clock, DAW host transport, MIDI/OSC/audio triggers | cue/scene list, transport, scene params, trigger rules | desktop app *and* `owb-show` plugin |
-| **Stage** (live output) | inherited from Timeline | visuals only + 1-line HUD (scene, beat, quantise, fps) | full-screen window inside the app/plugin; projector |
+| **Rack** (authoring + instrument params) | you (manual), MIDI CC | parameter registry + source + scope | in the desktop app |
+| **Timeline** (the `.owb` show) | internal, MIDI clock, MIDI/OSC/audio triggers | cue/scene list, transport, scene params, trigger rules | desktop app Sequencer (SEQ) and the CLI (`owb show`, `owb scope`) |
+| **Stage** (live output) | inherited from Timeline | visuals only + 1-line HUD (scene, beat, quantise, fps) | full-screen window inside the app; projector |
 
 UI rule: **each surface shows only its own spine.** Diagnostics (timings, budget, pipeline,
 graph JSON, debug trace, session log, profile) move behind one developer toggle; they are not
@@ -34,7 +42,7 @@ The concrete layout proposal, control inventory and open UI decisions are in
 
 | Term | Meaning | Status |
 |---|---|---|
-| **Parameter** | one entry of the shared registry (id, range, default, unit) — feeds GUI, CLAP params, CC map, OSC, scenes | registry exists per module (`owb-graph`); **one global registry is [new]** |
+| **Parameter** | one entry of the shared registry (id, range, default, unit) — feeds GUI, CC map, OSC, scenes | registry exists per module (`owb-graph`); **one global registry is [new]** |
 | **Scene** | named state: optional oscillation (graph) + parameter values + look + motion | **[new]** (a cue's `oscillation` is a degenerate scene) |
 | **Cue** | a Scene placed on the beat timeline with `length_beats` and a `transition` | `[exists]` in `.owb` (`Cue { oscillation, length_beats, transition }`) |
 | **Transition** | `cut` / `blend` / `morph`, `beats`, `ease` | `[exists]` |
@@ -42,9 +50,9 @@ The concrete layout proposal, control inventory and open UI decisions are in
 | **Motion (animation)** | beat-driven animation of the static frame through the 3D stack: rotate/translate/scale/mirror on any axis, camera moves, warp amount — presets over generic param tracks (§4.2.1) | `OscMotion` (`sway/spin/pulse/off`) animates the **2D** transform node only `[exists]`; 3D presets + tracks `[new]` |
 | **Oscillation morph** | morph between two shapes defined inside one oscillation, driven by `morph.t` (§4.3) | `owb-geom::morph` `[exists]`; `.owb`/`.osc` `morph` block and `morph.t` param `[new]` |
 | **Trigger** | rule `on {note, cc, osc, audio} → action { next, prev, goto, hold, resume, scene, param }` | `[exists]` note/cc × next/prev/goto/hold/resume; **scene/param/osc/audio [new]** |
-| **Clock** | where beat time comes from: `internal`, `midi` (24 ppqn follower), `host` (DAW transport), (`link` later) | internal + midi `[exists]`; host `[exists]` in `owb-plug` prototype; **surface in Session [new]** |
+| **Clock** | where beat time comes from: `internal`, `midi` (24 ppqn follower), (`link` later) | internal + midi `[exists]`; **surface in Session [new]** |
 | **Quantise** | when an action lands: `Now`, `NextBeat`, `NextBar` | `[exists]` (`Session::on_midi/on_osc`) |
-| **Voice** | one running instrument instance (a pitch + gate + its params) | **[new]** |
+| **Voice** | one running instrument instance (a pitch + gate + its params) | retired with the CLAP instrument |
 | **Tap** | audio-input analysis: level, band envelopes, onset/beat detection → triggers/modulators | **[new]** (`owb-react`) |
 | **Take** | recorded control stream (MIDI/CC/OSC/triggers) for deterministic replay | `[exists]` (`owb-control::ControlTrack`, JSONL) |
 | **Stage** | the full-screen output view; the only thing on the projector | **[new]** |
@@ -59,8 +67,6 @@ derived from the music*, not a timeline row.
 ### 3.1 Clocks
 - **internal** — `LocalTransport` at the project bpm `[exists]`.
 - **midi** — `MidiClockFollower` (24 ppqn, Start/Stop/Continue) `[exists]`.
-- **host** — DAW transport: `playing`, `tempo`, `pos_beats`/`pos_seconds` for sample-accurate
-  positioning (in a plugin, never a wall clock) `[exists]` in `owb-plug::process`.
 - **link** — `owb-control`'s optional `link` feature (`LinkPeer` over `ablink`, follows tempo/beat/
   transport; see `docs/link.md`); not yet wired to the CLI/GUI transports or `Session`.
 - All clocks produce the same thing: `(playing, beat, tempo)` at a sample time. The Session
@@ -74,8 +80,8 @@ scene switches: **NextBar** (VJ convention; also `NextBeat`); transport `hold/re
 ### 3.3 Ordering & latency
 Within one audio/clock step: (1) drain input queues (MIDI, OSC, triggers, tap), (2) advance the
 clock to that sample/time, (3) apply due quantised actions (scene change / param write /
-transport), (4) render the frame(s) covering that time. In the plugin this happens inside
-`process` with precompiled plans — no allocation, no blocking, no logging on the audio thread.
+transport), (4) render the frame(s) covering that time. On a live audio thread this happens with
+precompiled plans — no allocation, no blocking, no logging on the audio thread.
 
 ### 3.4 Tempo changes
 Tempo may come from any clock. Scenes keep beat-relative lengths; a tempo change rescales time,
@@ -95,13 +101,12 @@ One table, one source of truth, generated once and shared by every consumer:
   `warp.*`, `scan.*`, `motion.*`), look under `look.*` (exposure, bloom, halo, persistence),
   instrument-only under `inst.*` (post gain, pitch mode…). The `class` field is required and
   has no default.
-- **Consumers**: GUI Rack controls; CLAP host parameters (same ids → DAW automation and MIDI
-  learn for free — **signal class only**, §4.1); internal CC-learn map; OSC/MIDI event paths;
-  Scene snapshots; modulators (keyframes/LFO/envelope `[exists]` in `owb-control::modulate`);
-  Trigger `param` actions.
+- **Consumers**: GUI Rack controls; the internal CC-learn map (**signal class only**, §4.1);
+  OSC/MIDI event paths; Scene snapshots; modulators (keyframes/LFO/envelope `[exists]` in
+  `owb-control::modulate`); Trigger `param` actions.
 - **Precedence** when several sources write the same param at once: manual GUI edit > trigger
   `param` > automation/CC > animation track/modulator > scene base; a higher source owns the
-  target while active and the lower one resumes on release (decided 2026-12-26: a DAW lane on
+  target while active and the lower one resumes on release (decided 2026-12-26: a CC on
   `xform.rx` takes over from `motion.preset = tumble` until it lets go). Scenes snapshot the
   *resolved* value at capture time.
 - **Not parameters**: the source (file/text/import kind) and graph structure — those are
@@ -113,15 +118,14 @@ One table, one source of truth, generated once and shared by every consumer:
 instrument and the display, and it is enforced, not just documented:
 
 - **`signal`** — *feeds the signal path*: it is evaluated before the scan and changing it may
-  change the emitted stereo XY audio (`Frame.xy` → WAV, audio device, CLAP audio out). A
-  physical oscilloscope would show it too, because the picture *is* the audio. These are the
-  parameters a DAW host sees (automatable, CC-learn-able). A signal param may be neutral in a
+  change the emitted stereo XY audio (`Frame.xy` → WAV, audio device). A physical oscilloscope
+  would show it too, because the picture *is* the audio. These are the parameters a controller
+  can drive (automatable, CC-learn-able). A signal param may be neutral in a
   given configuration (`xform.sz` under an orthographic camera just scales the discarded
   depth) — that is allowed, because it is part of the geometry that projects to XY.
 - **`screen`** — changes only the *simulated display*: the optional `z` channel, the simulator
   beam/energy buffer, the CRT composite, the preview raster and rate, the OSD. It can **never**
-  alter an audio sample. These are local preview settings — the instrument plugin does **not**
-  expose them as host parameters.
+  alter an audio sample. These are local preview settings — never audio parameters.
 
 | Registry group | Class | Why |
 |---|---|---|
@@ -136,17 +140,16 @@ instrument and the display, and it is enforced, not just documented:
 | `profile` (device profile: coupling, skew, bandwidth, noise) | **screen** (D13) | models the *scope front-end* inside `owb-sim::analog`; the audio output is pre-scope, WAV = raw scanned XY |
 | `render.raster`, `render.preview_fps` | **screen** (client) | render/preview resolution and rate — no audio effect |
 
-**Naming fix this forces on the prototype**: `owb-plug`'s current `exposure` param is "output
-gain for the XY signal" — that is a *signal* gain misnamed `exposure`. It becomes `inst.gain`
-(signal class); the CRT exposure (`look.exposure`, default 3.6) is a screen param and is not a
-host parameter of the instrument.
+**Naming note**: the old prototype's `exposure` param was "output gain for the XY signal" — a
+*signal* gain misnamed `exposure`; the registry name is `inst.gain` (signal class). The CRT
+exposure (`look.exposure`, default 3.6) is a screen param — never an audio parameter.
 
 Enforcement (§10):
 - **Screen isolation test**: two renders that differ only in screen-class parameters must
   produce **byte-identical WAV** and a visibly different PNG.
-- **Host exposure test**: the instrument plugin's parameter list equals the `class = signal ∧
-  automatable` set of the registry; a screen-class id in a host param list is a build/test
-  failure.
+- **Signal selection test**: the automatable signal set (`class = signal ∧ automatable`) of
+  the registry is pinned, and a CC binding names a signal-class id only; a screen-class id in
+  the CC map is a validation failure.
 - `automatable` is only consulted for signal entries (screen entries ignore it).
 
 ### 4.2 Full 3D signal geometry (DECIDED direction, 2026-12-26)
@@ -173,7 +176,7 @@ source → fit (normalise) → 3D transform stack → 3D deformers → morph (§
        → camera projection → XY plane, z = 0 → resample → order → scan → Frame.xy
 ```
 
-Every node in that chain is **class signal** (host-automatable). The transform stack is a
+Every node in that chain is **class signal** (automatable — CC/OSC). The transform stack is a
 matrix `T · Rz · Ry · Rx · Sh · S` applied to `P3` (points `[x, y, z, 1]`):
 
 | Registry ids | Meaning | Range / default |
@@ -231,8 +234,8 @@ tracks**; the mechanism underneath is data-driven and reuses the existing modula
   signal param can be animated with no new code: `xform.rx/ry/rz/tx/ty/tz/sx/sy/sz`,
   `xform.sh_*`, `warp.amount`, `warp.axis`, `cam.yaw/pitch/dist/fov`, `morph.t`. A
   `morph.sweep` (§4.3) is simply the built-in track on `morph.t`. Tracks are Scene state
-  (structure); the values they write follow §4 precedence (a host automation lane on the
-  same id takes over until it releases).
+  (structure); the values they write follow §4 precedence (a CC write on the same id takes
+  over until it releases).
 - **Presets** — `motion.preset` selects a named bundle; the Rack only ever shows the preset
   + amount (+ period/phase in Advanced). All are **signal-class** (`motion.amp`,
   `motion.period_beats`, `motion.phase`; `motion.preset` is Scene state):
@@ -276,7 +279,7 @@ tracks**; the mechanism underneath is data-driven and reuses the existing modula
   `sway/spin/pulse` renders unchanged; `spin_x` at beat 0.5·period is edge-on
   (`|x| ≤ ε` for a flat frame) and deterministic; `tumble` period matches; a mirror flag
   negates one XY axis without changing the others; tracks are deterministic and lock to
-  `local_beat`; a host automation lane on an animated param overrides the track while held.
+  `local_beat`; a CC write on an animated param overrides the track while held.
 
 ### 4.3 Morph on a single oscillation (DECIDED direction, 2026-12-26)
 
@@ -289,7 +292,7 @@ honours the endpoint invariant (`eval(0) = a`, `eval(1) = b`); the graph `morph`
 plan by geometry content signature and exposes `t` + `mode`. In `.owb`,
 `TransitionKind::Morph` uses it **only between two cues** (previous cue's Geo → next cue's
 Geo over the transition window) — so a one-cue show, a `.osc`, or cue 0 can never morph, and
-`morph.t` does not exist as a host parameter.
+`morph.t` does not exist as a registry parameter.
 
 *Rule.* A morph is also an **oscillation-local operator**. An `Oscillation` may carry an
 optional `morph` block; shape **A** is its own pre-scan Geo, shape **B** is `target`; and
@@ -322,9 +325,9 @@ optional `morph` block; shape **A** is its own pre-scan Geo, shape **B** is `tar
   scan`. The cross-cue `TransitionKind::Morph` stays exactly as today (A = previous cue's Geo,
   B = next cue's Geo over the transition window); it applies *after* each side's own
   oscillation-local morph.
-- **Instrument / Show**: `morph.t` is a host parameter of `owb-instrument` — a DAW lane or CC
-  sweeps the morph in place on a single note; in Show it is a per-scene parameter. `t = 0`
-  must render byte-identically to an oscillation without `morph`.
+- **Show / Rack**: `morph.t` is a per-scene parameter and a Rack/CC target — a CC sweeps the
+  morph in place on one oscillation. `t = 0` must render byte-identically to an oscillation
+  without `morph`.
 - **CLI / files**: additive and backwards compatible — an `.osc` or `.owb` without `morph`
   behaves as today; `.osc`/project round-trip preserves it; renders accept parameter overrides
   (`--param morph.t=0.5`).
@@ -333,58 +336,13 @@ optional `morph` block; shape **A** is its own pre-scan Geo, shape **B** is `tar
   Morph `t` slider; cue row carries the morph marker when its oscillation has a `morph` block
   (no marker is drawn today); `▸ Edit scene → sweep`. (See `ui-redesign.md` §3/§4.)
 
-## 5. Instrument surface (playable)
+## 5. Instrument surface (retired)
 
-### 5.1 What a note does — pitch = scan loop rate
-In XY audio the waveform *is* the picture: the geometry is traced once per loop of period
-`T = 1 / rate`, left = X, right = Y. A note `n` sets
-
-```
-rate_hz = 440 · 2^((n−69)/12) · 2^(bend/12)      (clamp 20 Hz … 2 kHz)
-```
-
-The picture is that same trace; **higher pitch = faster beam = dimmer**, so `look.exposure` is
-key-tracked by rate (a *screen*-class compensation — the audio gain is `inst.gain`, §4.1) unless `inst.keytrack`
-is off.
-
-Two pitch modes:
-- **Free rate (default, D1)** — any note frequency. The trace phase precesses against the
-  display refresh unless `rate` is a multiple of the frame rate, so the figure slowly rolls on
-  the simulated phosphor — what a real unsynced scope does. Fully chromatic.
-- **Frame-locked** — `rate = k · fps` only (image rock-stable): what `owb render --wav` and
-  today's `owb-plug` banks do. Kept as a "sync to display" switch for video captures.
-
-Implementation note: correlate the scan sample budget with the loop length (`n ≈ fs / rate`
-samples per loop) so the shape stays intact across the range; precompute loop-length banks
-(like the existing 17 morph levels × 2 frame rates) and band-limited resample between them.
-Scan budget too low for a high note is an aliasing limit — clamp `samples ≥` the geometry's
-stroke count or document the ceiling.
-
-### 5.2 Velocity, gate, Level
-- **Amplitude = deflection = picture size.** `velocity → deflection gain` (the figure grows
-  and shrinks physically). Loudness then follows automatically; `inst.gain` (post) is the
-  only "volume" knob so the operator can balance without touching the image.
-- **Gate**: sound and beam exist while a note is held (`note on` starts, `note off` → D2).
-- **Mono legato** first (glide on pitch change `inst.glide`); **poly** = N additive voices
-  (each its own note/pitch), the XY outputs sum — overlapping figures superimpose.
-
-### 5.3 Plugin (`owb-instrument`, CLAP via nih-plug)
-- Ports: no audio in, stereo out (XY), MIDI in (`MidiConfig::Basic`, notes + CC + bend).
-- Params: every `automatable` **signal-class** registry entry as a host param (host
-  automation + DAW MIDI learn = "automate anything with MIDI/CC"). **Screen-class parameters
-  (CRT look, raster, profile) are never host params of the instrument** — they only drive the
-  standalone screen and the plugin's own preview ("the exposed parameters are those that
-  change the audio", §4.1). Plugin-internal CC-learn (click knob → wiggle CC) stored in state,
-  for hosts whose learn is coarse.
-- State: serialized graph/scene + parameter values + options (D4). Presets = saved states.
-- Transport: free-running instrument by default (note-driven); optional "follow host transport"
-  for frame-locked mode.
-- Audio thread: precompiled banks + resample, zero alloc/lock/log; `Sample-accurate automation`
-  where needed for scene/param switches.
-
-### 5.4 Preview
-- Standalone instrument screen: the existing scope view driven by the live renderer.
-- Plugin editor window (stage-lite): scope at the preview raster (D9).
+The playable CLAP instrument (`owb-instrument`) and its note → scan-loop-rate model were
+retired with the plugin crates (issue #18): the note → rate/gate mapping is not salvaged.
+The desktop app's **Rack** is the live instrument surface — the registry, the 3D / motion /
+morph stack, the Rack mixer and its audible play thread; `owb scope` is the standalone
+preview window.
 
 ## 6. Show surface (VJ)
 
@@ -408,7 +366,6 @@ exposes `tick(now) → { frames, audio?, stage snapshot }`; deterministic in dry
 ### 6.3 Triggers & sources
 - **MIDI**: notes (`note`, velocity), CC thresholds (`cc`, value) `[exists in ControlMap]`.
 - **OSC**: `/owb/session/*` verbs `[exists]`; `/owb/scene/<name>`, `/owb/param/<id> <v>` `[new]`.
-- **Host automation**: parameter writes from the DAW land in the same registry.
 - **Audio tap** (from the music) — see §7.
 - **Timeline**: cues advance by length; `looping`, `hold`, `resume` `[exists]`.
 
@@ -434,33 +391,22 @@ Listens to the music and turns it into triggers/modulations:
 - **deterministic WAV replay**: the same extractor runs over a WAV file offline, so a
   performance can be replayed bit-identically in tests ("replay matches live" — the parity
   criterion already recorded for this layer). Live input runs on the tap thread only.
-- The tap is the *fourth* cue source; host transport + MIDI cover most cases earlier.
-- **Real-time invariant (decided 2026-12-26)**: visuals never slow the audio. The audio
-  callback only copies samples (pass-through or the instrument's own voice) and pushes a
-  copy into a lock-free SPSC ring; the visual thread (analyse + show + render) runs at its
-  own pace and drops frames when behind. No lock, wait, allocation or render call on the
-  audio path — the audio must stay playable like an instrument.
+- The tap is the *fourth* cue source; MIDI/OSC and the clock cover most cases earlier.
+- **Real-time invariant (decided 2026-12-26)**: visuals never slow the audio. Samples are
+  only copied or replayed (a bounded ring or the WAV replay); analysis, show logic and render
+  run on the visual thread at its own pace and drop frames when behind. No lock, wait,
+  allocation or render call on the audio path — the audio must stay playable like an
+  instrument.
 
-## 8. DAW integration
+## 8. DAW control — protocol, not a plugin
 
-| | `owb-instrument` (CLAP instrument) | `owb-show` (CLAP visual plugin) |
-|---|---|---|
-| Audio in | none | stereo tap (music bus) — analyzed, not processed |
-| Audio out | stereo XY (the sound) | **bit-identical pass-through** (audio in → audio out); audio thread never waits on visuals |
-| MIDI in | notes/CC/bend (playable) | notes/CC (triggers) |
-| Sync | own note clock; optional host transport ("follow host") | host transport (beat/tempo/playing) = the Show clock |
-| Params (host) | **signal-class ⌃ automatable** (continuous + stepped discrete like `motion.preset`); Scene-state structure excluded | **transport/scene verbs only**: stepped `show.scene` + momentary `show.next`/`prev`/`go`/`hold`/`resume`; everything else via triggers/MIDI/OSC |
-| Editor | scope preview (D9) | the **Stage** window |
-| State | scene graph + params (D4) | `.owb` show + tap settings |
-
-Both are thin shells over the same crates; two plugin entry points because a CLAP binary
-exports one plugin (`owb-plug` today → reworked as the instrument; new `owb-show-plug` crate).
-
-**Superseded (draft, 2026-12-27)** — the host-facing identity is *one* plugin: a show contains
-multiple generators and the generator parameters stay live in both modes. See
-[`plugin-design.md`](plugin-design.md): one `com.owb.owb`, `mode = instrument | show`, and the
-mixer as a generator-level setting. The split above was a `nih_export_clap!` (one id per
-cdylib) limitation, not a design decision.
+The desktop app is the primary live surface. DAW control goes through protocol: MIDI CC
+bindings in the app (`midi_learn` on signal-class registry ids), OSC (`/owb/session/*`, and
+`/owb/param/<id>` once wired), MIDI clock (`clock: "midi"`) and cpal audio capture/output.
+The CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) and the
+unified-plugin draft are retired; plugin packaging is off the roadmap. Loopback capture is
+monitor-grade (~40 ms ring, own device clock); sample-locked DAW integration would have
+needed a plugin and that trade-off is accepted (`owb-audio::capture`).
 
 ## 9. Crate / file plan
 
@@ -478,14 +424,11 @@ cdylib) limitation, not a design decision.
   quantise, next/prev/goto/hold/resume, `on_midi`, `on_osc`, `frame_now`, `position`).
   **Add**: `Scene`, scene/param/audio triggers, `ShowRuntime`, host-clock variant;
   `Oscillation.morph` block + `morph.t` evaluation/sweep (§4.3).
-- **`owb-params` `[new]`** — the registry (§4) + CC-learn map + precedence; consumed by GUI,
-  both plugins, session runtime. (Could start inside `owb-graph` and split later.)
-- **`owb-react` `[new]`** — audio tap (§7), offline + live.
+- **`owb-params` `[new]`** — the registry (§4) + CC-learn map + precedence; consumed by the
+  GUI, the CLI and the session runtime.
+- **`owb-react` `[new]`** — audio tap (§7): WAV replay + streaming feature extraction.
 - `owb-audio` — `[exists]`: `CpalSink`, `CpalSink` ring, `OutputChain`, `AudioSink`/`NullSink`,
   `crossfade`.
-- `owb-plug` — `[exists]` prototype → **rework**: MIDI in, registry params, state, pitch (§5),
-  CC-learn, preview.
-- **`owb-show-plug` `[new]`** — the visual plugin (§8).
 - `app/` (Tauri GUI) — **trim** to Rack / Timeline / Stage (§1); live strip lives on Timeline
   with one visible "Go live" control (advanced expander keeps clock/MIDI/OSC/device/dry).
 - `crates/owb-cli` — `owb project play` becomes the headless show runner; add
@@ -500,9 +443,9 @@ cdylib) limitation, not a design decision.
   range/default/unit/**class**; `automatable` only on signal entries; scene capture/recall
   round-trips.
 - **Signal/screen split (§4.1)**: (a) two renders differing only in screen-class params →
-  byte-identical WAV, different PNG; (b) the instrument's host parameter list == registry
-  `class=signal ∧ automatable` (no screen id); (c) a `param` trigger or CC on a screen id is
-  refused at validation when the target is the instrument.
+  byte-identical WAV, different PNG; (b) the automatable signal set == registry
+  `class=signal ∧ automatable` (no screen id); (c) a CC binding on a screen id is refused at
+  validation.
 - **3D signal stack (§4.2)**: identity camera (`ortho`, `ortho_h = 1`) + neutral transform +
   no project node renders **byte-identical** to today (golden); `xform.rz` equals the legacy
   `rot_deg`; `Rz·Ry·Rx` order pinned; `rotate_axis(z, θ)` == 2D rotation; a z=0 shape rotated
@@ -512,19 +455,16 @@ cdylib) limitation, not a design decision.
   NaN samples.
 - **Oscillation morph (§4.3)**: `morph.t = 0` renders byte-identically to the same
   `.osc`/cue without a `morph` block; `morph.t = 1` equals the `target` geometry (endpoint
-  contract of `MorphPlan`); a `sweep` is frame-deterministic; `morph.t` appears in the
-  instrument host param list and is CC-assignable; files without `morph` round-trip and
-  render unchanged; cross-cue `TransitionKind::Morph` goldens unchanged.
-- **Instrument**: note→rate formula; keytrack gain; velocity=deflection; mono/poly; block-size
-  invariance (same output at 64/128/512 sample blocks); no-alloc in `process` (existing test
-  style); CC-learn binds/unbinds.
+  contract of `MorphPlan`); a `sweep` is frame-deterministic; `morph.t` is CC-assignable;
+  files without `morph` round-trip and render unchanged; cross-cue `TransitionKind::Morph`
+  goldens unchanged.
 - **Show**: quantise semantics (Now/NextBeat/NextBar), scene launch at bar line, trigger table
   from `.owb`, backwards compat: a `.owb` without scenes/triggers renders byte-identical to
   today (golden).
 - **Tap**: WAV replay determinism; onset timing within a tolerance.
 - **CI stays device-free** (no audio/MIDI hardware; dry paths only; windows + linux app jobs).
-- Hardware-only acceptance (audible WASAPI/ALSA output, a real DAW host, a real controller) is
-  tracked separately and blocks only the release, as for #31.
+- Hardware-only acceptance (audible WASAPI/ALSA output, a real controller) is tracked
+  separately and blocks only the release, as for #31.
 
 ## 11. Delivery order (D11)
 
@@ -532,38 +472,35 @@ cdylib) limitation, not a design decision.
 |---|---|---|
 | Param registry | `owb-params` + GUI Rack driven by it + CC-learn map | Rack renders from the registry; a CC bound to a knob moves the picture identically to dragging it; existing panels unchanged in effect |
 | Show model | `Scene`, scene/param triggers, `ShowRuntime`, headless `owb show --dry --clock midi\|internal`, `.owb` additions + goldens | A scripted `.owb` show plays a 3-scene sequence with quantised launches, live == replay byte-identical |
-| 3D geometry, motion, morph | §4.2–4.2.1, §4.3: graph `project` node, full 3D `transform` params, 3D `motion` presets over param tracks (rotate XYZ/tumble/spin/orbit/mirror), `Oscillation.morph` + `morph.t` + sweep, `--param` overrides | Identity camera + `motion` off byte-identical; 3D rotations/camera/animation (`spin_x`, `tumble`, mirror) change the WAV deterministically; legacy sway/spin/pulse unchanged; a single-oscillation morph sweeps `t=0→1` on one `.osc`/cue; `morph.t` in host params |
+| 3D geometry, motion, morph | §4.2–4.2.1, §4.3: graph `project` node, full 3D `transform` params, 3D `motion` presets over param tracks (rotate XYZ/tumble/spin/orbit/mirror), `Oscillation.morph` + `morph.t` + sweep, `--param` overrides | Identity camera + `motion` off byte-identical; 3D rotations/camera/animation (`spin_x`, `tumble`, mirror) change the WAV deterministically; legacy sway/spin/pulse unchanged; a single-oscillation morph sweeps `t=0→1` on one `.osc`/cue; `morph.t` CC-assignable |
 | Stage view + UI trim | Three surfaces, diagnostics behind a toggle | Stage full-screen at 60 fps preview; Rack/Timeline carry only their spines; docs/gui.md updated |
-| Instrument | Instrument rework (`owb-plug`): MIDI notes → pitch/velocity, registry params, state, pitch modes | In a CLAP host: playing notes changes pitch and figure size; automation of any registry param; state round-trips |
-| Show plugin | `owb-show` plugin (host transport + MIDI + editor = Stage) | In a DAW: the show follows host beat/tempo, MIDI triggers switch scenes on the bar line |
 | Audio tap | `owb-react`: audio triggers + tap params/modulators + WAV replay | A WAV of music drives the show identically live and replayed; onset/energy rules documented |
-| Editor preview | Plugin editor preview for the instrument + NDI/Spout decision | scope visible in the DAW; output path chosen |
 
 ## 12. Decisions — all DECIDED (2026-12-26)
 
 | # | Question | Options | Recommendation | Status |
 |---|---|---|---|---|
-| D1 | Pitch model | free rate (drifting phase) / frame-locked only | free rate, `sync to display` switch as option | **DECIDED** |
-| D2 | Note-off | silence (gate) / freeze last pitch while held / free-run | gate to silence; hold = freeze the figure | **DECIDED** |
-| D3 | Polyphony | mono first / poly additive | mono legato first, poly in a follow-up | **DECIDED** |
-| D4 | Instrument state | embed graph JSON + params / file path reference | embed (relocatable, presets self-contained) | **DECIDED** |
-| D5 | "Cue from the audio" | host transport / MIDI from tracks / audio analysis | all three, phased: host transport, then audio analysis | **DECIDED** |
-| D6 | `owb-show` audio output | none (tap only) / pass-through | none (the music is the DAW's) | **DECIDED** |
+| D1 | Pitch model | free rate (drifting phase) / frame-locked only | free rate, `sync to display` switch as option | **RETIRED** |
+| D2 | Note-off | silence (gate) / freeze last pitch while held / free-run | gate to silence; hold = freeze the figure | **RETIRED** |
+| D3 | Polyphony | mono first / poly additive | mono legato first, poly in a follow-up | **RETIRED** |
+| D4 | Instrument state | embed graph JSON + params / file path reference | embed (relocatable, presets self-contained) | **RETIRED** |
+| D5 | "Cue from the audio" | host transport / MIDI from tracks / audio analysis | MIDI/OSC first, then the audio tap (host transport retired with the plugin) | **DECIDED** |
+| D6 | `owb-show` audio output | none (tap only) / pass-through | none (the music is the DAW's) | **RETIRED** |
 | D7 | Stage output | full-screen window / NDI-Spout now | window now, NDI/Spout later | **DECIDED** |
-| D8 | Plugin packaging | two plugins (instrument, show) / one combined | two entry points, shared crates | **DECIDED** |
-| D9 | Instrument editor preview | in the instrument pass / later | later (scope window standalone first) | **DECIDED** |
+| D8 | Plugin packaging | two plugins (instrument, show) / one combined | two entry points, shared crates | **RETIRED** |
+| D9 | Instrument editor preview | in the instrument pass / later | later (scope window standalone first) | **RETIRED** |
 | D10 | Naming | Cue = timeline row, Scene = named state, Trigger = event rule | as in §2 | **DECIDED** |
-| D11 | Order | the order of §11 / by priority | headless core and show model first, then UI trim, then plugins | **DECIDED** |
+| D11 | Order | the order of §11 / by priority | headless core and show model first, then the UI trim (the plugin phase is retired) | **DECIDED** |
 | D12 | Where scenes live | inside `.owb` only / also standalone `.owbscene` files | inside `.owb` (single file per show) | **DECIDED** |
-| D13 | Simulated scope front-end (`profile`: coupling, skew, bandwidth, noise) in the audio path? | screen-only (simulated scope) / also applied to audio out | screen-only — WAV/CLAP audio is the raw scanned XY; `profile` stays in `owb-sim::analog` | **DECIDED** |
-| D14 | Screen params in the instrument plugin | never host params (editor/standalone only) / exposed as host params | never host params — the rule of §4.1; editor may show them as local preview controls | **DECIDED** |
+| D13 | Simulated scope front-end (`profile`: coupling, skew, bandwidth, noise) in the audio path? | screen-only (simulated scope) / also applied to audio out | screen-only — the WAV/audio is the raw scanned XY; `profile` stays in `owb-sim::analog` | **DECIDED** |
+| D14 | Screen params in the instrument plugin | never host params (editor/standalone only) / exposed as host params | never host params — the rule of §4.1; editor may show them as local preview controls | **RETIRED** |
 | D15 | Z / blanking | `blanking` stays screen-only while audio is L/R / a Z output channel later | screen-only today; reclassify if a Z channel ships | **DECIDED** |
 | D16 | Camera parameterization (§4.2) | orbit `yaw/pitch/dist/fov` (automation-friendly) / explicit `eye/target/up` vectors | orbit expose as params, raw vectors kept in the graph node/Advanced | **DECIDED** |
 | D17 | Single-oscillation morph target (§4.3) | `variant` (same source + B-side transform set) / other oscillation by name / stored shape snapshot | `variant` default, `oscillation` supported, `shape` later | **DECIDED** |
 | D18 | Morph alignment in 3D | lift Procrustes to 3D similarity / keep 2D Procrustes + linear z | 3D similarity (the shapes are 3D now) | **DECIDED** |
 | D19 | Morph motion default | static `t` + opt-in `sweep` / sweep on by default across a cue | static `t` default; `sweep` opt-in | **DECIDED** |
 | D20 | Animation model (§4.2.1) | presets over generic param tracks (keyframes/LFO, reusing `owb-control::modulate`) / hard-coded motion modes extended per axis | presets now, tracks underneath and exposed as `custom` later | **DECIDED** |
-| D21 | Custom animation tracks in this pass? | yes (UI for track list) / later (presets only; `custom` accepted in file but not edited) | accept in `.osc` form, no editor until after the instrument pass | **DECIDED** |
+| D21 | Custom animation tracks in this pass? | yes (UI for track list) / later (presets only; `custom` accepted in file but not edited) | accept in `.osc` form, no editor yet | **DECIDED** |
 | D22 | Mirror representation (§4.2.1) | signed scale (`sx < 0`) / explicit `xform.mirror_x/y/z` flags | signed scale — no extra params, mirror = negative scale; through-0 collapse is the honest edge-on | **DECIDED** |
 
 **Answers recorded in the 2026-12-26 Q&A** (beyond the recommendation text above):
@@ -572,20 +509,17 @@ cdylib) limitation, not a design decision.
 - D17 — `variant` is the default target; `oscillation` by name supported; `shape` later.
 - D20/D21 — presets are bundles over generic tracks (keyframes/LFO/envelope); `custom` is
   accepted in files but there is no track editor in this pass.
-- Discrete signal selectors (`motion.preset`) are **stepped host params**; Scene-state
-  structure (source content, `morph.target`, `morph.mode`, camera raw vectors) is never a host
-  param.
-- Precedence: host automation/CC takes over its target param while active; the scene's
-  animation track resumes on release.
-- `owb-show` audio is a **bit-identical pass-through** and the visual side can never slow or
-  block the audio path (§7 real-time invariant).
-- `owb-show` host params are limited to `show.scene` (stepped) and the momentary verbs
-  `show.next`, `show.prev`, `show.go`, `show.hold`, `show.resume`.
-- Implementation scope: the whole live program — registry, show model, 3D/motion/morph, the
-  three-surface UI, the instrument, the show plugin, the audio tap and the editor preview core.
+- Scene-state structure (source content, `morph.target`, `morph.mode`, camera raw vectors) is
+  never a registry parameter.
+- Precedence: a CC/OSC write takes over its target param while active; the scene's animation
+  track resumes on release.
+- Implementation scope: the live program — registry, show model, 3D/motion/morph, the
+  three-surface UI and the audio tap. (The CLAP instrument/show/mixer plugins and the editor
+  preview core were built and later retired, issue #18.)
 
 ## 13. Non-goals
 
 - A DAW or MIDI sequencer; Ableton Link backend (deferred #40); NLE/video editor; host plugin
-  *hosting* inside this app; Windows VST3 (CLAP only until a host requires it); replacing the
-  offline render path with the live one (they share the core but keep separate entry points).
+  *hosting* inside this app; DAW plugins (the CLAP path is retired — DAW control is protocol:
+  MIDI CC, OSC, MIDI clock, cpal capture/output); replacing the offline render path with the
+  live one (they share the core but keep separate entry points).

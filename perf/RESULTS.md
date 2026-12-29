@@ -617,6 +617,9 @@ medians are what to compare.
 
 ## Show plugin real-time loopback
 
+> **Retired (2026-12-28, #18).** `owb-show-plug` and this loopback test were removed with the
+> plugin crates. The measurement below is kept as the record of that build.
+
 The harness is the single test `rt_loopback_audio_callback_independent_of_show` in
 `crates/owb-show-plug/src/tests.rs`. It runs two passes in one test — a no-show baseline
 (`"show":"none"`) first, then the heaviest bundled showcase — each building

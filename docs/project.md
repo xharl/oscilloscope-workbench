@@ -31,11 +31,10 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   bed samples `k·n .. k·n+n` of the stream (the bed is converted to the render's `--fs`
   once, stereo-linked; a bed that ends plays zero music), so the WAV, the MP4 and the
   `--out` PNG all carry the **post-mix** signal — the preview draws what the scope draws.
-  The same `mix_into` is what the live/plugin path must call for its frame slice: an
-  offline render and a live run at the same position agree sample for sample. There is no
-  limiter: the sum can exceed ±1 and the WAV writer clips at ±1 — leave headroom with the
-  gains. The plugin side (a `mix` mode fed by the DAW's stereo stream, with a post-mix tap
-  for the preview) is the next slice.
+  The same `mix_into` is what the live paths call for their frame slice — `owb project play
+  --music`, the GUI live run and the Rack mixer (`docs/mix.md`): an offline render and a live
+  run at the same position agree sample for sample. There is no limiter: the sum can exceed
+  ±1 and the WAV writer clips at ±1 — leave headroom with the gains.
 
 ## 1. `.osc` — one oscillation
 

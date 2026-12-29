@@ -5,11 +5,10 @@
 //! [--seconds S] [--look scope|oracle]
 //! ```
 //!
-//! The "standalone preview window" is the design decision recorded for (D9): the
-//! in-plugin editor is deferred to S7 and the scope window comes standalone first. This
-//! command opens an HTTP endpoint serving a live MJPEG preview of the show — the same
-//! browser/LAN window pattern `owb view` already uses, but driven by the **live show
-//! engine** ([`ShowRuntime`] with [`ShowClock::Internal`]) instead of a WAV.
+//! The standalone preview window: this command opens an HTTP endpoint serving a live
+//! MJPEG preview of the show — the same browser/LAN window pattern `owb view` already
+//! uses, but driven by the **live show engine** ([`ShowRuntime`] with
+//! [`ShowClock::Internal`]) instead of a WAV.
 //!
 //! # What drives it
 //!

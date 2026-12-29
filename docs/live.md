@@ -174,66 +174,55 @@ the order given before the engine/session is built:
   `action: "param"`, `quantise: "now"`, `target: <id>` and `row =
   project.triggers.len() + index`.
 
-## tap — audio ring → `Tap` → `AudioBridge` → `AudioEvent`
+## tap — WAV replay → `Tap` → `AudioBridge` → `AudioEvent`
 
-The live audio tap is split across two threads; `owb-react` runs on the visual thread only.
+The audio tap lives in `owb-react` and is plain data: no threads, no clock, no RNG, no I/O,
+no `unsafe`. It is fed one way today — `owb show --dry --tap <wav>` replays a WAV through it
+in lockstep — and the same state machine takes any stream of interleaved `f32` blocks.
 
-- **Audio thread (copy + push only).** `OwbShowPlug::process` hands the block to
-  `process_with_transport_and_midi`; while the transport plays it calls
-  `process_block(&self.ring, channels)`, whose `tap` pushes the first stereo pair
-  interleaved as `[L0, R0, L1, R1, …]` with `Ring::push_interleaved` (a lone channel via
-  `Ring::push_slice`; nothing pushes nothing). The output slices are untouched (bitwise
-  pass-through), no allocation, lock, wait or log happens on this path, and no `owb_react`
-  function is called from the audio callback. The ring is a bounded power-of-two sample
-  ring (`Ring::default()` = `1 << 16` stereo frames = `1 << 17` samples, 131 072 samples,
-  ~1.37 s at 48 kHz); when it is full, `push_interleaved` drops the newest whole stereo
-  frames and counts the samples in `Ring::drops()` — the callback never waits. Dropped
-  samples are simply missing from the stream the tap sees (frame boundaries after a gap
-  shift); `drain` never panics on a dropped or partial stream and the tap still returns
-  finite, clamped frames.
-- **Visual thread (owned consumer).** `OwbShowPlug::tap_consumer(settings)` creates a
-  `TapConsumer` at the plugin's `sample_rate` (set by `initialize`, 48 kHz fallback). It
-  owns an `owb_react::Tap` (the same `Tap::new(sample_rate, settings)` the replay uses), an
-  `owb_react::AudioBridge::new(BridgeSettings::default())` (hysteresis `0.0`) and a
-  pre-sized scratch buffer of `samples_per_frame * 2` samples. `TapConsumer::drain(&ring,
-  &mut frames)` pops that many samples per `Ring::pop_into` call and pushes each pop to
-  `Tap::push_samples(.., 2)`, appending the completed `TapFrame`s; it returns the number of
-  frames appended (0 for an empty ring). The channels argument is always 2; an odd pop count
-  (only possible from a mono `push_slice` producer) has its lone tail sample **cleared**, not
-  held, because carrying it would pair it with the next chunk's left channel and swap L/R.
-  `TapConsumer::events(&frames, &mut out)` feeds each frame through the bridge, appending the
-  five `AudioEvent`s per frame (`Onset/None` = clamped flux, then `Level` for full, low, mid,
-  high); the caller then passes them to `ShowRuntime::on_audio` on the visual thread
-  (`ShowHost` has no audio door yet — the CLI's replay path and the runtime both take
-  `AudioEvent`s through `ShowRuntime::on_audio`). Allocations inside `Tap`, the event
-  vectors and the bridge happen here, on the visual thread, never in `process`.
-- **Same path as the replay.** `owb show --dry --tap <wav>` builds frames with
+- **`Tap`** (`crates/owb-react/src/tap.rs`): `Tap::new(sample_rate, settings)` then
+  `push_samples(interleaved, channels)` per block (any chunking: the frame grid and the
+  filter state are continuous across calls). One `TapFrame` per video frame
+  (`frame_len = round(fs / frame_rate)` samples; 800 samples at 48 kHz / 60 fps): broadband
+  level and peak, low/mid/high band RMS, positive band-energy flux, an onset flag, a tempo
+  estimate and a beat phase. The tap emits one frame per `frame_len` samples, so a feature
+  measured in a frame reaches the bridge **one visual frame** after the sample, plus the
+  tap's documented ±1-frame onset quantisation; the bridge maps a frame synchronously and
+  adds no latency of its own. When the action lands is the row's `quantise` (`scene` rows
+  default to the next bar). Only the trailing partial analysis frame (< `frame_len`
+  samples) is held and never emitted.
+- **Replay.** `owb show --dry --tap <wav>` reads the WAV and builds frames with
   `owb_react::replay_wav(&bytes, TapSettings::default())` — `read_wav` then one
   `Tap::new(rate, settings)` (file rate in `settings.sample_rate`) and one
   `push_samples(interleaved, channels)` — and then runs each frame through
   `AudioBridge::new(BridgeSettings::default())` → `ShowRuntime::on_audio(event,
-  Quantise::NextBeat)`. The live `TapConsumer` calls the same `Tap::push_samples` on the
-  same `Tap` and the same `AudioBridge::events`; the tap is streaming and chunk-invariant, so
-  ring pop size and ring push chunking do not change a frame and the live ring drain matches
-  `replay_wav` on the same PCM. Only the trailing partial analysis frame (< `frame_len`
-  samples) is held by the tap and never emitted on either path.
-- **Latency.** The tap emits one frame per `frame_len = round(fs / frame_rate)` samples
-  (800 samples at 48 kHz / 60 fps = 16.7 ms), so a feature measured in a frame reaches the
-  bridge **one visual frame** after the sample, plus the tap's documented ±1-frame onset
-  quantisation; the bridge maps a frame synchronously and adds no latency of its own. When
-  the action lands is the row's `quantise` (`scene` rows default to the next bar).
+  Quantise::NextBeat)`. The tap is streaming and chunk-invariant, so the block size does
+  not change a frame.
+- **Bridge → events** (`crates/owb-react/src/bridge.rs`): `AudioBridge::events(&frames,
+  &mut out)` appends the five `AudioEvent`s per frame (`Onset/None` = clamped flux, then
+  `Level` for full, low, mid, high); `ShowRuntime::on_audio` matches them against the
+  project's `TriggerOn::Audio` rows at the row's quantise. The flux is full-band, so a
+  band-scoped onset row never fires from this tap (pinned by
+  `band_scoped_onset_rows_never_fire_from_this_tap`; contract note "Per-band onset
+  contract" in `bridge.rs`). Level rows cover the full band and the three bands, gated by
+  the row threshold and the bridge's hysteresis dead-band.
+- **Tap values as modulator sources** (`crates/owb-project/src/tap_mod.rs`):
+  `TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`;
+  `ShowRuntime::{set_tap_modulators, latch_tap}` writes `Layer::Track` through
+  `Session::set_track_param`, so a higher layer still wins and a released layer hands the
+  id back. Tap frames are the lock boundary: a modulated parameter changes only when a new
+  frame is latched, never mid-frame.
 
 ## Audio tap acceptance
 
-Acceptance checklist for the audio tap (`owb-react`, the `owb-show-plug` ring consumer and
-`owb show --tap`). `ok` = the code or a test backs it; `not wired` = the code does not do this
-yet (and a test locks the current behaviour); `gate run` / `hardware run` = needs CI or a real
-audio device / a human.
+Acceptance checklist for the audio tap (`owb-react` and `owb show --tap`). `ok` = the code
+or a test backs it; `not wired` = the code does not do this yet (and a test locks the
+current behaviour); `gate run` / `hardware run` = needs CI or a real audio device / a human.
 
 | Criterion | Status | Evidence |
 |---|---|---|
 | `owb-react` crate: WAV replay + frame-rate features (broadband level, low/mid/high band energy, flux/onset, tempo+phase) | ok | `crates/owb-react/src/tap.rs` (`Tap`, `TapFrame`, `TapSettings`), `wav.rs` (`read_wav`), `lib.rs` (`replay_wav`); tests `silence_gives_zero_level_and_no_onset`, `click_train_at_120_bpm_estimates_tempo`, `band_split_separates_a_low_and_a_high_tone`, `replay_is_deterministic`. |
-| tap runs on the visual thread only, never in the audio callback | ok | `OwbShowPlug::process_block` / `tap` only push samples into the `Ring`; the `owb_react` types are reached only through `TapConsumer` (`crates/owb-show-plug/src/consumer.rs`, created by `OwbShowPlug::tap_consumer`). |
+| the tap is plain data — no threads, clock, RNG, I/O or `unsafe`; blocks in any chunking give the same frames | ok | `crates/owb-react/src/lib.rs` module docs; `replay_is_bit_identical_across_chunking`. |
 | determinism: same WAV → identical frame stream, documented onset/tempo tolerance | ok | `crates/owb-react/src/tests.rs` `replay_is_bit_identical_across_chunking`, `click_onset_frame_is_the_containing_frame`; the tolerance statement lives in the `tap.rs` module docs ("Determinism and tolerance"). |
 | onset rows (`TriggerOn::Audio`, kind `Onset`, full band) fire against the row threshold | ok | `AudioBridge::events` in `crates/owb-react/src/bridge.rs` emits `AudioEvent { kind: Onset, band: None }` with the clamped flux; `bridge_feeds_a_trigger_engine_row`, `onset_event_carries_the_flux_and_no_band`. |
 | band-scoped onset rows (`band: Some(Low)`, `Some(Mid)`, `Some(High)`) | not wired | The tap's flux is full-band, so the bridge emits `Onset` only with `band: None` and a band-scoped onset row never fires — `band_scoped_onset_rows_never_fire_from_this_tap`; contract note "Per-band onset contract" in `bridge.rs`. |
@@ -241,63 +230,53 @@ audio device / a human.
 | latency documented: one visual frame | ok | Latency section in `bridge.rs` module docs and the "Latency" bullet of §tap above: `frame_len = round(fs / frame_rate)` samples, the bridge adds zero. |
 | tap values as modulator sources for registry params, locked at tap-frame boundaries | ok | `crates/owb-project/src/tap_mod.rs` (`TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`), `ShowRuntime::{set_tap_modulators, latch_tap}` writing `Layer::Track` through `Session::set_track_param`; tests `latch_tap_writes_track_layer_and_param_value_reads_it`, `track_layer_yields_to_the_layers_above_it`, `clear_track_params_releases_the_modulated_ids`. |
 | `owb show --dry --tap <wav>` drives audio rows and logs one tap line per frame in the JSONL control log | ok | `--tap` in `crates/owb-cli/src/cmd/show.rs`; `show_tap_wav_fires_audio_trigger_and_logs_each_frame` (the `onset/full` fire line plus 60 `source: "tap"` lines), `show_tap_without_audio_rows_exits_zero_and_only_adds_tap_lines`, `show_tap_bad_wav_is_a_usage_error_and_writes_nothing`. |
-| live path == replay path frame-for-frame | ok | CLI replay vs library replay: `show_tap_stream_matches_replay_wav_frames`; ring drain vs `replay_wav` on the same PCM: `ring_drained_through_tap_consumer_matches_replay_of_the_same_pcm`, `drain_is_independent_of_ring_push_chunking`. |
-| plugin ring → `TapConsumer` → `AudioBridge` → `AudioEvent` (same path as the `--tap` replay) | ok | `TapConsumer::{new, drain, events}` in `crates/owb-show-plug/src/consumer.rs`, `OwbShowPlug::tap_consumer`; `lone_ring_sample_is_cleared_not_carried`, `events_from_drained_frames_match_the_bridge`, `ring_drops_do_not_panic_or_change_frame_shape`, `plugin_tap_consumer_uses_the_plugin_sample_rate`. |
-| `docs/live.md` §tap | ok | The `## tap` section above. |
-| a live visual-thread loop drives `TapConsumer::drain`/`events` (and a `ShowHost` audio door) | not wired | `ShowHost` has no audio door yet and no live window calls `TapConsumer`; the caller passes the events to `ShowRuntime::on_audio` (see §tap). |
-| tap **live** input: a real audio device feeding the tap | hardware run | Not CI: verified by a manual hardware run (a real audio device / host session); CI covers only the device-free replay and ring paths listed above. |
+| CLI replay == library replay frame-for-frame | ok | `show_tap_stream_matches_replay_wav_frames`. |
+| tap **live** input: a real audio device feeding the tap | hardware run | Not CI: the tap is fed by the offline WAV replay today (`owb show --tap`); a live device feed is not wired (the app's live threads do not call `Tap::push_samples`). |
 
-## Real-time acceptance
+## Standalone preview: `owb scope`
 
-The audio callback is measured against a running show by the loopback harness
-`rt_loopback_audio_callback_independent_of_show` in `crates/owb-show-plug/src/tests.rs`: a
-tight loop of `process_block` calls with the heaviest bundled show loaded while a second
-thread drains the ring through `TapConsumer` and drives `ShowHost::feed_transport` at a fake
-60 fps beat schedule plus `handle_midi`, with a no-show baseline in the same test; it asserts
-bit-identical pass-through, a completed audio loop while the visual thread is still running
-and ring drop counts consistent with pushed/popped samples, and prints one `RT-LOOPBACK {json}`
-line per run. Run it with `cargo test -p owb-show-plug rt_loopback -- --nocapture`. The
-measured numbers live in `perf/RESULTS.md` §"Show plugin real-time loopback".
+`owb scope` is the standalone preview window: the command lives in
+`crates/owb-cli/src/cmd/scope.rs` (dispatched from `cmd/mod.rs`); its module doc header
+records the same call sequence described here:
 
-## Show plugin acceptance
+```text
+owb scope <file.owb> [--fps 30] [--res 512] [--port 8099] [--bind 127.0.0.1]
+                     [--seconds S] [--look scope|oracle]
+```
 
-Acceptance checklist for the show plugin (`owb-show-plug`). `ok` = the code or a test backs it;
-`not wired` = the code does not do this yet (a test or the code pins the current behaviour);
-`gate run` = verified by the project's CI run, not by a docs-only change; `hardware run` = needs
-a real CLAP host, audio device or MIDI controller.
-
-| Criterion | Status | Evidence |
-|---|---|---|
-| `owb-show-plug` crate: CLAP stereo effect shell, bitwise identical audio in → out pass-through | ok | `crates/owb-show-plug/src/lib.rs` (`OwbShowPlug`, `pass_through`, `process_block`; `NAME = "OWB Show"`, `CLAP_ID = "com.owb.owb-show"`, stereo effect); tests `pass_through_is_bitwise_identical`, `ring_receives_the_same_samples`, `plugin_surface_is_a_stereo_effect`. |
-| audio thread only copies into a lock-free SPSC ring; the visual side consumes at its own pace and samples are dropped when it is behind | ok | `crates/owb-show-plug/src/ring.rs` (`Ring::{push_interleaved, push_slice, pop_into, drops}`, safe Rust over `AtomicU32` slots, release/acquire counters); tests `no_allocation_drops_or_blocks`, `ring_overflow_drops_are_counted`, `ring_interleaved_push_keeps_frames_whole`, `ring_pop_leaves_the_remainder_queued`. The only lock in `process` is the non-blocking `try_lock` on the show host — a contended block skips the show update and never waits; pass-through and ring push stay lock-free. |
-| audio-callback cost does not scale with show complexity | ok | `rt_loopback_audio_callback_independent_of_show` (below) runs the callback with no show and with `showcase.owb` loaded; the measured per-block times and the assertion guards are in `perf/RESULTS.md` §"Show plugin real-time loopback". |
-| host transport → show clock: playing, tempo, `pos_beats`, time signature become a sample-accurate beat, published lock-free | ok | `crates/owb-show-plug/src/clock.rs` (`ShowClock::{from_transport, from_transport_continuing, free_run, beat_at, advance}`, `TransportView`, `SharedClock`); `OwbShowPlug::process_with_transport`; tests `plugin_process_passes_through_with_clock_active`, `plugin_clock_free_runs_snaps_and_stops_the_tap`, `shared_clock_defaults_and_publishes`. |
-| synthetic-host tests for the clock contract | ok | `crates/owb-show-plug/src/tests.rs`: `from_transport_uses_host_position_and_tempo`, `from_transport_falls_back_to_the_show_bpm`, `pos_beats_absent_free_runs_from_the_running_beat`, `beat_at_is_sample_accurate`, `tempo_change_applies_next_block`, `not_playing_holds_the_beat`, `bad_tempo_or_sample_rate_falls_back`. |
-| `.owb` load from plugin state (embedded/extracted text under the `owb` state field, malformed state rejected) | ok | `crates/owb-show-plug/src/show.rs` (`ShowHost::{load_owb, owb_json}`), `params.rs` (`STATE_OWB_KEY = "owb"`, `ShowParams::{serialize_state, deserialize_state}`); tests `load_owb_parses_a_fixture_and_rejects_garbage`, `state_round_trip`. |
-| `ShowRuntime` on the host clock, fed the block's transport, with quantised scene launch | ok | `ShowHost::{feed_transport, request_scene}` (next-bar quantise through the runtime's `on_osc` scene verb); tests `feed_transport_with_no_show_is_a_noop`, `feed_transport_starts_and_stops_on_playing_edges`, `quantised_launch_waits_for_the_boundary`, `pass_through_stays_bitwise_identical_with_a_show_loaded`. |
-| host params are exactly `show.scene` (stepped) plus the momentary `show.next` / `show.prev` / `show.go` / `show.hold` / `show.resume`; no other parameter id exists | ok | `crates/owb-show-plug/src/params.rs` (`ShowParams`, `HOST_PARAM_COUNT = 6`, `SHOW_PARAM_IDS`, all six `IntParam` built from `registry().host_params_show()` specs, `param_map`); tests `host_params_equal_the_registry_query`, `no_screen_or_foreign_param_is_a_host_param`, `host_params_match_the_registry_specs`, `plugin_surface_is_a_stereo_effect`. |
-| the momentary verb params and the `show.scene` selector drive the show runtime from `process` | not wired | `process` does not read the six params yet (documented in `crates/owb-show-plug/src/lib.rs`); the accessors exist (`ShowParams::scene_selector`, `ShowParams::momentary`, test `show_param_accessors_read_the_verb_values`) and the runtime is driven by host transport, state restore, MIDI and OSC instead. |
-| host MIDI in through the `.owb` trigger table (note/cc) → the same trigger engine | ok | `MIDI_INPUT = MidiConfig::MidiCCs`; `process` drains `context.next_event()` (NoteOn/NoteOff/MidiCC → channel-0 `MidiMsg`) into `ShowHost::handle_midi` under the transport feed's non-blocking `try_lock`; tests `midi_note_trigger_row_launches_its_scene`, `midi_cc_trigger_row_launches_its_scene`, `midi_note_with_no_row_changes_nothing`, `host_midi_value_scaling_maps_unit_range_to_0_127`. |
-| OSC path for host-less runs | ok | `ShowHost::handle_osc` (`crates/owb-show-plug/src/show.rs`) takes the same trigger table and `/owb/session/*` verbs at next-bar quantise; tests `osc_session_next_advances_at_the_bar_line`, `osc_trigger_row_fires_and_wrong_address_is_rejected`; the CLI host-less show is `owb show --dry` (`crates/owb-cli/src/cmd/show.rs`). |
-| preview raster/fps from settings, persisted in plugin state | ok | `crates/owb-show-plug/src/preview.rs` (`PreviewSettings { raster, fps }`, `validate`, bounds 32…1024 / 1…240 fps), `params.rs` (`STATE_PREVIEW_KEY = "preview"`, `ShowParams::{preview_settings, set_preview_settings}`); test `preview_settings_defaults_validation_and_state_round_trip`. |
-| host-free editor-thread preview core: ring → scope raster on the visual thread, no audio-thread coupling | ok | `ScopePreview::{draw_interleaved, frame_rgb, clear, set_settings}` and `ShowPreview::{new, step, frame_rgb}` in `preview.rs`; tests `scope_preview_maps_centre_and_corners`, `scope_preview_is_deterministic_bit_for_bit`, `scope_preview_set_settings_resizes_and_rejects_bad`, `show_preview_drains_the_ring_and_draws`, `show_preview_with_empty_ring_draws_nothing`, `show_preview_bad_settings_is_err`. |
-| editor window = Stage embedded via raw-window-handle | not wired | Deferred (D7/D9): `Plugin::editor()` returns `None` (`crates/owb-show-plug/src/lib.rs`), the crate carries no GUI toolkit, and `ShowPreview` is the editor-thread core a future `Editor` wraps (the ring → `TapConsumer` → `ScopePreview`, preview settings in state). The full Stage web UI stays in `app/web`. |
-| standalone preview of the show (the Stage-like window, outside a host) | ok | `owb scope <file.owb>` (`crates/owb-cli/src/cmd/scope.rs`) serves the show runtime's frames as HTTP MJPEG; tests `scope_preview_matches_the_show_runtime_and_is_deterministic`, `scope_frame_jpg_is_200_image_jpeg`, `scope_index_page_has_stream_img_and_the_routes_404` (`docs/instrument.md` §Standalone preview). |
-| state save/restore: `.owb` + tap settings, golden determinism | ok | `params.rs` (`TapState`, `STATE_TAP_KEY = "tap"`, `DEFAULT_TAP_*`, `ShowParams::{tap_state, set_tap_state}`); tests `state_round_trip`, `tap_state_defaults_when_absent_from_state`, `tap_state_round_trips_through_state_fields`, `tap_state_golden_json`, `state_serialization_is_deterministic`, `malformed_tap_state_rejects_the_whole_state`. State also carries the six `show.*` param snapshots and the `preview` field; a malformed field rejects the whole state and leaves the previous one untouched. |
-| real-time acceptance: loopback harness measures the audio callback with the heaviest bundled show while visuals render; asserts bitwise pass-through, no blocked callbacks, counted visual drops, audio path independent | ok | `rt_loopback_audio_callback_independent_of_show` in `crates/owb-show-plug/src/tests.rs` (no-show baseline and `tests/data/showcase/showcase.owb`, 4000 × 512 stereo frames, a `TapConsumer`/`ShowHost` visual thread, ring drops counted whole-pair and reconciled against pushes); §Real-time acceptance above; run `cargo test -p owb-show-plug rt_loopback -- --nocapture`. |
-| numbers in the perf notes | ok | `perf/RESULTS.md` §"Show plugin real-time loopback" (measurement method and the recorded `RT-LOOPBACK` fields). |
-| `docs/live.md` Show plugin acceptance checklist, CHANGELOG lines, CI coverage | ok | This section and the show plugin lines in `CHANGELOG.md` `[Unreleased]`; `owb-show-plug` is a workspace member, so `cargo test --workspace` in `.github/workflows/ci.yml` builds and tests it on ubuntu and windows (docs-only changes are skipped by the CI path filter). |
-| workspace tests and fmt green with `owb-show-plug` included | gate run | CI runs `cargo fmt --all -- --check` and `cargo test --workspace` on both ubuntu and windows (`ci.yml`). A docs-only change does not trigger a run. |
-| real host: the plugin loads in a CLAP host/DAW as a stereo effect, the host transport drives the show clock, host MIDI reaches the trigger table and audio passes through a real device | hardware run | Needs a real CLAP host, audio device and controller; the same paths are asserted host-free above (`plugin_clock_free_runs_snaps_and_stops_the_tap`, `pass_through_stays_bitwise_identical_with_a_show_loaded`, `midi_note_trigger_row_launches_its_scene`, `feed_transport_starts_and_stops_on_playing_edges`). |
-
-## Known limits (DAW integration run, 2026-12-27)
-
-- **No in-DAW observable for the Show plugin.** `Plugin::editor()` is `None` (D7/D9), the
-  `show.*` params are not read by `process` (the "not wired" row above), and the audio is a
-  bitwise pass-through — a DAW shows the plugin only as a null insert. In-DAW verification
-  of the show runtime stays blocked until the editor window / the unified plugin
-  (`docs/plugin-design.md`); the host-free preview core and `owb scope` are the observable
-  today.
-- **qtractor sends a track's MIDI only to the plugin chain of a MIDI track.** An OWB Show
-  insert on an audio track never receives the trigger clip; a MIDI-track chain is the only
-  in-DAW route to `ShowHost::handle_midi`.
+- Reads, parses and prepares the `.owb` (import paths resolved against the document's
+  directory, as `owb show` does), builds a `ShowRuntime` on the internal clock
+  (`ShowClock::Internal`, `transport_start(0.0)`) and advances it by `dt = 1 / fps` per
+  frame (`advance_internal(dt)` then `beat_now` / `frame_now`; `position` reports the same
+  clock). Frame `k` is rendered at `t = k / fps`; wall time only paces publication, so
+  `Preview::next` is deterministic (same project, schedule and flags → identical frames and
+  JPEG bytes).
+- Each frame is rasterised through the shared `cmd::pipeline` path (`build_sim`,
+  `cue_look_at`, `render_frame`, `check_image`, `frame_samples` with
+  `Subject::Project`): `--look scope` (default) is the RGB8 photoreal CRT composite,
+  `--look oracle` the gray oracle raster encoded as L8; JPEG quality 85, the `owb view`
+  encoder settings.
+- Routes: `GET /` (bezel page with `<img src="/stream.mjpg">`, the `f` / double-click
+  fullscreen toggle and the `/frame.jpg` link), `GET /stream.mjpg`
+  (`multipart/x-mixed-replace`), `GET /frame.jpg` (latest frame, `200 OK`, `image/jpeg`),
+  `404` elsewhere. Defaults: `--fps 30` (accepted 0.1…240), `--res 512` (16…4096),
+  `--port 8099` (0 = ephemeral), `--bind 127.0.0.1`, `--seconds` absent = run until
+  stopped, `--look scope`.
+- `--seconds S` renders `round(S · fps)` frames (at least 1, at most 200 000) and exits 0;
+  without it the server runs until stopped. Exit codes: 0 success (`--help`, bounded run),
+  2 bad command line (including frame ceiling and bad `--look`), 1 unreadable/malformed/
+  invalid `.owb`, render/listen/encode failure. A bad project binds nothing (parsed before
+  `TcpListener::bind`).
+- No audio device and no `--dry`: the command only serves the picture of the running show
+  on the internal clock; MIDI and host clocks are not part of the preview surface.
+- The HTTP server is the shared MJPEG server (`cmd/mjpeg.rs`): the same latest-frame slot,
+  request parser, three routes and accept loop `owb view` uses.
+- **Tests** (`scope.rs`): `scope_defaults_are_30fps_512_and_8099`,
+  `scope_bad_arguments_exit_2`, `scope_seconds_past_the_frame_ceiling_is_a_usage_error`,
+  `scope_preview_matches_the_show_runtime_and_is_deterministic`,
+  `scope_oracle_look_encodes_a_gray_jpeg`,
+  `scope_invalid_owb_is_exit_1_and_binds_nothing`,
+  `scope_frame_jpg_is_200_image_jpeg`,
+  `scope_index_page_has_stream_img_and_the_routes_404`,
+  `scope_render_thread_publishes_a_frame_and_stops_at_the_bound`,
+  `scope_seconds_run_exits_zero_after_rendering`.

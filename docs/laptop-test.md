@@ -3,7 +3,7 @@
 A hand-test procedure for the desktop app and the CLI on a real machine. The scripted steps run
 end to end; the lines a human must look at or listen to are marked **human**.
 
-At the last full gate `cargo test --workspace` reported **1,481 passed, 0 failed**, `owb selftest`
+At the last full gate `cargo test --workspace` reported **1,323 passed, 0 failed**, `owb selftest`
 **ALL PASS (9/9)**, and the `windows` + `app-linux` CI jobs run the GUI crate's own tests
 (`grep -c '#\[test\]' app/src-tauri/src/*.rs` counts the tests in the tree; quote the jobs'
 `test result:` lines on the commit you test — the count only grows). `perf/gui_profile.py
@@ -11,10 +11,9 @@ At the last full gate `cargo test --workspace` reported **1,481 passed, 0 failed
 
 The GUI is the TEK-2400 plate: three surfaces — **Rack**, **Sequencer (SEQ)** and **Stage** —
 plus the Render and Settings sheets, the `?` key map and the `D` developer drawer. The current
-`docs/images/` captures were taken in headless Chromium at 1440×880 with the mock bridge; the
-hardware pass replaces them with real captures (see §6). The live plugin surfaces (instrument,
-show plugin, `owb scope`) have their own hardware checklists in `docs/instrument.md` and
-`docs/live.md`.
+`docs/images/` captures were taken in headless Chromium at 1440×880 with the mock bridge feeding
+a real engine frame (`owb render --text OWB`); the hardware pass replaces them with real captures
+(see §6). `owb scope` and the live show have their checklist in `docs/live.md`.
 
 ## 0. Who does what
 
@@ -60,7 +59,7 @@ python3 perf/gui_profile.py --self-test
 python3 perf/gui_profile.py --step-ids
 ```
 
-Expected: workspace tests **1,481 passed, 0 failed**; selftest **ALL PASS (9/9)**; `node --check`
+Expected: workspace tests **1,323 passed, 0 failed**; selftest **ALL PASS (9/9)**; `node --check`
 silent exit 0; `perf/gui_profile.py --self-test` prints `self-test: ok` and exits 0; `--step-ids`
 lists the plate control ids (`#btnPlay`, `[data-param="look.exposure"] .pl-knob`, `#rackGlyphSlot`,
 `#settingsDialog`, …). Quote the `test result:` lines and the selftest summary.
@@ -352,8 +351,8 @@ Every image under `docs/images/` must be referenced by a doc: the set above plus
   commit-path fix (15.1 ms median, p95 19.9 ms); signal-class fast-seek stays inside 40 ms.
 - **Render hardware** needs `ffmpeg` on `PATH` for the MP4; without it the sheet offers audio
   only. The mock harness proves the flow; the real encoder is HW6–HW9.
-- **Stage** is the window surface only: NDI/Spout and recording are later work; there are no
-  in-plugin editor windows (the plugins ship the host-free preview core + `owb scope`).
+- **Stage** is the window surface only: NDI/Spout and recording are later work; `owb scope` is
+  the standalone preview.
 - `--clock midi` together with `--dry` is a usage error by design; a machine with no MIDI
   interface reports no ports (expected).
 - `owb show --dry` without `--events` writes an empty control log (zero lines is correct).
@@ -368,7 +367,7 @@ commit:             <git log -1 --oneline>
 
 | # | check | expected | observed | pass |
 |---|---|---|---|---|
-| 2.1 | `cargo test --workspace` | 1,482 passed, 0 failed | | |
+| 2.1 | `cargo test --workspace` | 1,323 passed, 0 failed | | |
 | 2.2 | `owb selftest` | ALL PASS (9/9) | | |
 | 2.3 | `node --check app/web/*.js` | exit 0 | | |
 | 2.4 | `perf/gui_profile.py --self-test` | `self-test: ok`, exit 0 | | |

@@ -5,10 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Audio tap: deterministic WAV replay + live ring consumer with level, band, flux, onset and tempo/phase features"
+description = "Audio tap: deterministic WAV replay + streaming level, band, flux, onset and tempo/phase features"
 publish = false
 
 [dependencies]
 # `owb-project` only for the `AudioEvent` / `AudioKind` / `AudioBand` trigger types the
-# bridge emits (task s6-03). No nih_plug, no audio device, no other dependency.
+# bridge emits (task s6-03). No audio device, no other dependency.
 owb-project = { workspace = true }

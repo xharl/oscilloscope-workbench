@@ -22,7 +22,7 @@
 //! Tap frames are the lock boundary: a modulated parameter changes only when a new frame
 //! is latched (`ShowRuntime::latch_tap`), never mid-frame. There is no clock, no RNG and
 //! no time in this module — the caller decides when a frame is latched (feeds it
-//! from the WAV replay, from the plugin's ring), and the same frame always latches
+//! from the WAV replay), and the same frame always latches
 //! the same values.
 
 use serde::{Deserialize, Serialize};

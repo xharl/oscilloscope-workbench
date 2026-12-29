@@ -26,7 +26,7 @@
 //! given (rotation ±3600, shear −4…4, `cam.fov` 5…150/50, `cam.yaw` ±360,
 //! `cam.pitch` ±89, `look.exposure` 3.6, `look.bloom` 0.35, `look.halo` 0.06,
 //! `look.persistence` 0.04, `motion.amp` 0.10, `motion.period_beats` 2, `inst.gain`
-//! 0.8 from the plugin's old `exposure`) and a documented placeholder where the
+//! 0.8, the legacy `exposure` audio gain) and a documented placeholder where the
 //! design only says ">0" or names the id (`cam.dist`, `cam.ortho_h`, `inst.glide`,
 //! `inst.keytrack`, `inst.deflection`, `motion.loop`, `motion.period_beats` upper
 //! bound, `render.preview_fps`, the `render.raster` choices from `app/web`).

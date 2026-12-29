@@ -1,17 +1,15 @@
-//! `owb-react` — the audio tap: WAV replay and live ring consumer.
+//! `owb-react` — the audio tap: WAV replay and streaming feature extraction.
 //!
-//! The tap listens to the music on the **visual thread only** and turns it into one
-//! [`TapFrame`] per video frame: broadband level and peak, low/mid/high band RMS, positive
-//! band-energy flux, an onset flag, a tempo estimate and a beat phase. It never runs in the
-//! audio callback: the audio side (`owb-show-plug`'s SPSC ring, ) merely copies
-//! samples, and the visual side drains them into [`Tap::push_samples`] in `f32` blocks
-//! (`owb-react` does not depend on the plugin yet — wires the ring into this same
-//! entry point).
+//! The tap turns the music into one [`TapFrame`] per video frame: broadband level and
+//! peak, low/mid/high band RMS, positive band-energy flux, an onset flag, a tempo estimate
+//! and a beat phase. It never touches an audio callback: the caller feeds it samples with
+//! [`Tap::push_samples`] in `f32` blocks (any size), and the frame grid and filter state
+//! are continuous across calls.
 //!
 //! ```text
 //! WAV bytes ──read_wav──▶ (rate, channels, interleaved f32) ─┐
 //! ├─▶ Tap::push_samples ─▶ Vec<TapFrame>
-//! live ring pop ─▶ &[f32] interleaved (1 or 2 channels) ─────┘   (one frame per fs/frame_rate samples)
+//! streamed blocks ─▶ &[f32] interleaved (1 or 2 channels) ───┘   (one frame per fs/frame_rate samples)
 //! ```
 //!
 //! Two entry points share one state machine:
@@ -27,8 +25,7 @@
 //! `TapFrame` vector, bit for bit (`replay_is_deterministic`).
 //!
 //! The only crate dependency is `owb-project`, for the `AudioEvent` / `AudioKind` /
-//! `AudioBand` types [`bridge`] emits (task s6-03); there is no `nih_plug` and no audio
-//! device dependency.
+//! `AudioBand` types [`bridge`] emits (task s6-03); there is no audio device dependency.
 //!
 //! * [`tap`] — [`TapSettings`], [`Tap`], [`TapFrame`] and the exact feature formulas;
 //! * [`wav`] — the minimal std-only RIFF/WAVE reader ([`read_wav`]);

@@ -1,113 +1,25 @@
-# `owb-mix-plug` — shape × music mixer (CLAP effect)
+# Shape × music mixer — offline, CLI and the desktop app
 
-The live mixer: the `.owb` shape timeline is **summed** with one stereo input — the music
-signal — and the sum is the plugin's output. One stereo input, one stereo output, four
-gain parameters, no MIDI:
+The `.owb` shape timeline is **summed** with one stereo music signal, and the sum is what
+plays:
 
 ```text
 out_x = shape_x · mix.shape_x + in_l · mix.music_l
 out_y = shape_y · mix.shape_y + in_r · mix.music_r
 ```
 
-Per channel, sample for sample, through `owb_dsp::mix::mix_into` — the same arithmetic
-`owb project render --music` runs offline. Frame `k` covers `n` samples of the host stream
-(beat `k·bpf .. (k+1)·bpf`, `bpf = n / fs · bpm / 60`) and is rendered at its centre
-`(k + 0.5)·bpf`; the music slice for frame `k` is `k·n .. k·n+n` of the input — the very
-rule the offline render uses for the bed, so a live run at a host beat and a render of the
-same project at the same beat agree sample for sample.
+Per channel, sample for sample, through `owb_dsp::mix::mix_into` — the one arithmetic every
+mixer surface runs. Frame `k` covers `n` samples (beat `k·bpf .. (k+1)·bpf`,
+`bpf = n / fs · bpm / 60`) and is rendered at its centre `(k + 0.5)·bpf`; the music slice for
+frame `k` is `k·n .. k·n+n` of the input — the very rule the offline render uses for the
+bed, so a live run at a beat and a render of the same project at the same beat agree sample
+for sample.
 
 | | |
 |---|---|
-| CLAP id | `com.owb.owb-mix` |
-| I/O | 2 in (music) → 2 out (the mix); stereo effect, no MIDI |
-| params | `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r` — ±8, defaults 1,1 |
-| state | the `.owb` text under the `"owb"` field (save/restore with the DAW project) |
-| bootstrap | `OWB_MIX_OWB=<path.owb>` environment variable (read on activation) |
-| gain ramp | 5 ms per sample (`RampedGains`), so automation steps never click |
-
-## Install and load in a DAW (Linux)
-
-```sh
-cargo build --release -p owb-mix-plug
-cp target/release/libowb_mix_plug.so ~/.clap/owb-mix.clap
-```
-
-Rescan plugins in the host. Insert **OWB Mix** as an effect on the music track (or on a bus
-the music and a kick-only send reach), with the DAW transport playing — the host transport
-is the timeline clock: beat = `pos_beats`, tempo = `tempo`.
-
-To hand the plugin a show without a saved state, launch the DAW from a shell with the file
-named:
-
-```sh
-OWB_MIX_OWB=/path/to/show.owb reaper
-```
-
-(or any host). The variable is re-read on every activation, so editing the file and
-toggling the plugin reloads it. The loaded document is part of the plugin state from then
-on: saving the DAW project saves the show too. A malformed document is refused with the
-parser's message and the previous show stays loaded.
-
-## Signal flow
-
-```text
-.owb text ──▶ doc::Timeline (parse_project + ProjectEngine)
-                  │ producer thread: frame_at((k + 0.5)·bpf) for the frames the host
-                  │                  will need next (lookahead 3 frames, 2 ms passes)
-                  ▼ frame ring (rtrb SPSC, 16 entries of (k, Frame))
-   host transport ─▶ Shared atomics ─▶ audio callback (rt::MixRt): frame cursor + mix
-   music in ─────────────────────────▶ sum ─▶ out (the scope pair) ─▶ post-mix tap ring
-```
-
-- **Audio callback** (`rt::MixRt::process`): re-snaps the (frame k, sample pos) cursor to
-  the host beat at each block start — a DAW seek, a tempo change or a stop all show up as a
-  different frame index — then walks `pos += 1`, wrapping to the next frame at the frame's
-  end. When the ring has no entry for the frame index the cursor needs — activation, a
-  seek, or an offline (freewheel) bounce that outruns the producer — it renders that frame
-  inline from the document (`frame_at((k + 0.5)·bpf)`, the `FrameSource` the plugin
-  supplies; this takes the document mutex and allocates the frame). The frame used for
-  grid index `k` is always that one pure function of `k`, whether the producer rendered it
-  ahead or the callback rendered it on the miss: the ring is a **prefetch cache, not the
-  clock**, so an offline bounce is deterministic and equals `owb project render --music`
-  sample for sample. With no document loaded (no ring entry and no source) the callback
-  repeats the last valid frame and bumps the underrun counter (architecture §6); a seek
-  that lands behind frames rendered ahead clears the ring so the producer restarts in
-  order. In steady playback the ring is ahead: no lock and no render in the callback.
-- **Producer** (`producer::Producer`): renders ring entries ahead of the beat from the
-  compiled timeline, nudged by the audio side's `want` index; a seek bumps `epoch` and
-  re-lines it up. It holds the document lock the host-side state load and the audio-side
-  render-on-miss path also take. It is an optimisation: correctness never depends on it
-  being on time.
-- **Transport stopped**: the cursor holds on the frame of the stop position and the frame
-  loops (a held picture) while the music input keeps being mixed. Scrubbing the playhead
-  while stopped jumps to the frame under the playhead.
-- **Gains**: host parameters read once per block, ramped per sample (5 ms at the host
-  rate). Automate them straight from the DAW — no CC needed.
-- **Post-mix tap + preview raster**: every output sample is copied into a lock-free ring
-  (`OwbMixPlug::drain_tap`), and `preview::MixPreview` drains it into an RGB8 scope frame
-  (`MixPreview::step(&plug)` → `frame_rgb()`, same raster rules as the show plugin's
-  `ScopePreview`: `(x, y)` clamped to ±1 mapped to a `raster²` square, trace colour added
-  with saturation). What the preview draws is the signal after the mix — the sum, not the
-  shape alone. No embedded editor window (D7/D9): the rasterizer is the host-free core an
-  `Editor` backend wraps, and `owb project render --music --out frame.png` is the same
-  post-mix picture offline.
-
-## Automation: host parameters or MIDI CC
-
-The four gains can be driven two ways, and they combine per channel:
-
-- **Host parameters** — `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r`
-  (automatable lanes in the DAW; the parameter value is the gain until a CC for that
-  channel arrives).
-- **MIDI CC** — CC 20 → shape X, CC 21 → shape Y, CC 22 → music left, CC 23 → music
-  right. A 7-bit value maps linearly to `0 ..= 2.0` (0 = silence, 64 ≈ unity, 127 = +6 dB).
-  Once a controller has been seen it overrides the parameter for its channel; the 5 ms
-  per-sample ramp turns each 1/127 step into a glide. Other CCs are ignored.
-
-```
-CC 20 -> mix.shape_x   |  CC 22 -> mix.music_l
-CC 21 -> mix.shape_y   |  CC 23 -> mix.music_r
-```
+| gains | `mix.shape_x`, `mix.shape_y`, `mix.music_l`, `mix.music_r` — ±8, defaults 1,1 (`--mix-shape`, `--mix-music`; `LiveOptions.mixShape`/`mixMusic`) |
+| gain ramp | 5 ms per sample (`RampedGains`), so live gain and mute changes do not click |
+| offline twin | `owb project render --music` ([`docs/project.md`](project.md)) and the Rack render (`RackRequest.mix`, below) |
 
 ## Standalone: `owb project play --music` and the GUI live run
 
@@ -124,9 +36,9 @@ renders — is `frame(k) · gs + bed[k·n .. k·n+n] · gm`. A stopped transport
 music (the shape is the silence frame). The GUI live run (`live_start`) takes the same
 three options in `LiveOptions` — `music`, `mixShape`, `mixMusic` (camelCase) — and the
 live panel's **MUSIC / SHAPE / MUSIC G** fields send them; `LiveRunner::turn` does the
-mixing, so a GUI run, a CLI run and the plugin at the same frame agree sample for sample.
+mixing, so a GUI run and a CLI run at the same frame agree sample for sample.
 The bed loader lives in `owb_audio::music::MusicBed` (shared by the CLI, the GUI and the
-plugin's sibling tools).
+Rack mixer).
 
 The SEQ preview pane draws the **post-mix** signal too: `live_status` publishes the bed path
 and gains (`music`, `mixShape`, `mixMusic`) plus the live frame counter, and the front end
@@ -215,26 +127,50 @@ Where it is applied:
   the frame and notes `note: oscillation "intro" mix mute on — output silent`. The Show's
   own `--music` timeline bed still sums on top of the oscillation mix.
 
+**MIDI CC.** CC 20–23 are reserved for the mixer and refused for parameter bindings
+(`owb-project::cc::RESERVED_MIXER_CCS`; the Rack's CC-learn shows
+`MIDI refused · that CC is reserved for the mixer`). The mixer gains themselves are
+signal-class registry ids (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`) and follow the
+same CC/knob rules as every other signal row.
+
 ## Headroom
 
 Nothing limits the sum: shape XY spans most of ±1 and the music can too. The output is
 unclamped f32 (the WAV writer clips at ±1); leave headroom with the gains (e.g. shape 0.7,
-music 0.7) or use the DAW's gain staging / limiter after the plugin.
+music 0.7) or a limiter downstream.
 
 ## Tests
 
-`cargo test -p owb-mix-plug` — 26 host-free tests (no DAW, no audio device): the block
-cursor and frame map (beat-0 play, frame roll, seek jump, backward seek recovery,
-starvation repeat, stopped hold, no-document music pass-through, non-finite input, gain
-ramp, post-mix tap), the producer (lookahead, seeks, idle when stopped), document + state
-round-trip with a refused malformed document, the layout/params/pin, the CC mapping (CC
-20..=23 → the four gains, 0..=2.0, overrides over the parameters), the preview raster
-(post-mix pixel for pixel, not the shape alone, settings validation),
-`live_output_matches_the_offline_rule_sample_for_sample` — the whole live path driven over
-three frames of the fixture against the offline `frame k ↔ (k+0.5)·bpf, bed k·n..k·n+n`
-rule — and the render-on-miss determinism set:
-`a_missed_frame_is_rendered_at_the_frame_centre_not_repeated` (empty ring, block 128 and
-1024, every sample equals the offline rule), `the_frame_source_does_not_change_the_output`
-(ring-filled vs inline-rendered, per-sample bit-identical), `grid_beat_is_the_offline_render_beat`
-and `a_timeline_with_unsorted_oscillations_matches_the_sorted_one` (the cue→oscillation map
-is by name).
+- `owb-dsp::mix` (`cargo test -p owb-dsp`): the sum and per-channel gain
+  (`mix_into_sums_each_channel_with_its_own_gain`), short music
+  (`short_music_plays_the_shape_alone_but_still_gains_it`), non-finite inputs, the odd
+  trailing sample, the 5 ms ramp (`ramp_reaches_the_target_and_settles`,
+  `zero_length_ramp_steps_and_retarget_mid_ramp_is_continuous`), the fader laws
+  (`fader_matches_the_spec_table`, `fader_endpoints_are_exact_for_every_law`, …) and the
+  Rack gain resolver (`rack_gains_identity_at_default_for_every_law`,
+  `rack_gains_absent_b_forces_music_zero`, `rack_gains_applies_db_gains_and_the_law`,
+  `rack_gains_mute_zeroes_all_four_gains`).
+- `owb-project` (`cargo test -p owb-project`): the `Oscillation.mix` block round-trip and
+  validation, and the engine's per-frame mix rule —
+  `frame_at_without_mix_or_with_the_default_mix_is_bit_identical`,
+  `frame_at_with_a_file_mix_equals_hand_computed_mix_into_for_every_law`,
+  `frame_at_ignores_a_stream_mix_and_notes_it_once`,
+  `frame_at_applies_the_incoming_mix_through_blend_and_morph_transitions`,
+  `engine_new_rejects_an_invalid_mix_block` — plus the Rack resolver tests in `rack.rs`
+  (`rack_request_mix_block_deserializes_and_old_payloads_are_unchanged`,
+  `mix_ids_and_the_request_mix_leave_the_graph_unchanged`,
+  `mix_gains_defaults_are_shape_only`, `mix_gains_resolves_the_four_registry_ids`).
+- `owb-cli` (`cargo test -p owb-cli`): `music_mix_with_a_zero_shape_plays_the_bed_then_silence`,
+  `music_mix_sums_the_shape_and_the_bed_with_per_channel_gains`,
+  `music_preview_png_is_the_post_mix_frame`,
+  `music_usage_errors_exit_2_and_a_missing_bed_exits_1`,
+  `live_music_flags_parse_and_are_validated`,
+  `live_dry_with_a_music_bed_reports_it_and_a_missing_bed_is_exit_1`.
+- `app` (`cd app/src-tauri && cargo test --no-fail-fast`, run by CI's `windows` and
+  `app-linux` jobs): `live_runner_sums_a_music_bed_into_the_frames`,
+  `render_mix_fields_scale_the_frame_before_the_tube`,
+  `rack_request_carries_mix_block_and_the_four_mix_values`,
+  `osc_save_open_round_trips_the_mixer_and_graph`,
+  `cc_override_request_recomputes_the_mix_gains_from_the_overridden_values`,
+  `project_render_preview_draws_the_post_mix_signal`,
+  `stream_capture_mixes_channel_b_and_publishes_the_live_frame`.

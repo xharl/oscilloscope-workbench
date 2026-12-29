@@ -2,8 +2,7 @@
 //!
 //! The document's CC map links one MIDI control-change number to one registry parameter,
 //! so a hardware controller can drive a live parameter without touching the file's cues.
-//! The schema is the same as the instrument's CC-learn entry (`owb-instrument` state
-//! options): a flat object `{ "cc": 74, "param_id": "xform.tx" }` with no renames.
+//! One entry is a flat object `{ "cc": 74, "param_id": "xform.tx" }`.
 //!
 //! # Validation
 //!
@@ -11,8 +10,7 @@
 //! enforces the document rules:
 //!
 //! - `cc <= 127` (a 7-bit controller number);
-//! - **CC 20–23 are reserved for the mixer** and refused (the same reservation the
-//!   instrument's CC-learn path uses);
+//! - **CC 20–23 are reserved for the mixer** and refused;
 //! - `param_id` must be a **signal-class** registry id: screen/look ids only change the
 //!   simulated display and are preview-only, and the `show.*` verbs are actions, not
 //!   values;
@@ -40,7 +38,7 @@ pub const MAX_CC: u8 = 127;
 
 /// Control-change numbers reserved for the mixer: **CC 20–23**.
 ///
-/// The four mixer gains use CC 20–23 in the instrument's mixer path, so a document
+/// The four mixer gains use CC 20–23, so a document
 /// binding may not claim them.
 pub const RESERVED_MIXER_CCS: [u8; 4] = [20, 21, 22, 23];
 
