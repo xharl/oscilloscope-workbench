@@ -119,6 +119,13 @@ const MAX_FRAMES: u64 = 200_000;
 /// removing the check.
 const MAX_TOTAL_SAMPLES: u64 = 1 << 25;
 
+/// x264 thread count for every video export (issue #46).
+///
+/// Fixed so the same frames produce the same bytes on every machine: x264 is
+/// deterministic given a thread count, but its default is derived from the host's core
+/// count and changes the bitstream.
+const VIDEO_THREADS: &str = "4";
+
 /// Refuse a frame budget past [`MAX_FRAME_SAMPLES`] before anything is scanned (issue #62).
 ///
 /// `args::frame_len` applies that ceiling to the rates a user types (`--fps`, `owb render`,
@@ -461,6 +468,10 @@ impl PipeSubject {
 /// `save_png_rgb` would compress — gray8 for `--look oracle`, RGB24 for `--look scope`.
 /// x264 with `yuv420p` needs even dimensions; the raster is `--res`, which `--video`
 /// requires to be even.
+///
+/// The MP4 is limited-range BT.709 with the tags written explicitly, and its bytes are
+/// reproducible for the same frames: x264's default thread count is derived from the
+/// host's cores, so a pinned count is part of the reproducibility (issue #46).
 pub(crate) struct VideoPipe {
     /// Destination file (`--video`).
     path: PathBuf,
@@ -477,12 +488,24 @@ pub(crate) struct VideoPipe {
 
 impl VideoPipe {
     /// Start `ffmpeg -y -f rawvideo -pix_fmt <gray|rgb24> -s WxH -r <fps> -i - -c:v libx264
-    /// -pix_fmt yuv420p [quality] <path>`.
+    /// -pix_fmt yuv420p -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p
+    /// -x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709 -color_range tv
+    /// -fflags +bitexact -flags:v +bitexact -map_metadata -1 [quality] -threads 4 <path>`.
     ///
     /// The photoreal look gets an explicit quality target (`-crf 16 -preset medium`): its
     /// halation gradients and graticule band badly at x264's default quantization, while
     /// the flat gray oracle raster is happy with the default. No shell is involved: the
     /// arguments go straight to `exec`, so a path with spaces or quotes needs no escaping.
+    ///
+    /// Colour is limited-range BT.709, converted and tagged explicitly (issue #46): the
+    /// rawvideo input is full-range RGB/gray, and without an explicit target matrix swscale
+    /// converts with BT.601 while an untagged stream leaves every player to guess — a
+    /// saturated P31 green is where a 601/709 mismatch shows. `-x264-params` writes the
+    /// matrix/primaries/transfer into the SPS VUI; `-color_range tv` declares the range.
+    ///
+    /// The container is byte-reproducible for the same frames: `-fflags +bitexact` and
+    /// `-map_metadata -1` drop the encoder/version metadata, and the thread count is pinned
+    /// because x264's default comes from the host's core count and changes the bitstream.
     pub(crate) fn spawn(
         path: &Path,
         res: u32,
@@ -506,12 +529,38 @@ impl VideoPipe {
         let pix_fmt = if look.is_rgb() { "rgb24" } else { "gray" };
         let mut cmd = Command::new("ffmpeg");
         cmd.args([
-            "-y", "-f", "rawvideo", "-pix_fmt", pix_fmt, "-s", &size, "-r", &rate, "-i", "-",
-            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            "-s",
+            &size,
+            "-r",
+            &rate,
+            "-i",
+            "-",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+            "-x264-params",
+            "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+            "-color_range",
+            "tv",
+            "-fflags",
+            "+bitexact",
+            "-flags:v",
+            "+bitexact",
+            "-map_metadata",
+            "-1",
         ]);
         if look.is_rgb() {
             cmd.args(["-crf", "16", "-preset", "medium"]);
         }
+        cmd.args(["-threads", VIDEO_THREADS]);
         let mut child = cmd
             .arg(path)
             .stdin(Stdio::piped())
@@ -1423,6 +1472,116 @@ mod tests {
             let b = std::fs::read(&render_path).expect("read the render-worded MP4");
             assert!(a.len() > 100, "the MP4 must carry encoded frames");
             assert_eq!(a, b, "the pipe must not depend on the subject ({look:?})");
+        }
+    }
+
+    /// ffprobe on PATH? The colour-tag test skips when it is absent (Windows CI has
+    /// neither ffmpeg nor ffprobe).
+    fn ffprobe_available() -> bool {
+        std::process::Command::new("ffprobe")
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// Two encodes of the same frames through the pipe are byte-identical and carry no
+    /// encoder/version metadata (issue #46: `-fflags +bitexact`, `-map_metadata -1`,
+    /// fixed `-threads`).
+    #[test]
+    fn issue_46_video_export_is_byte_reproducible() {
+        if !ffmpeg_available() {
+            eprintln!("skipping issue_46_video_export_is_byte_reproducible: no ffmpeg");
+            return;
+        }
+        let mut scratch = Scratch::new("issue46-repro");
+        for look in [Look::Scope, Look::Oracle] {
+            let frames: Vec<Vec<u8>> = (0..3u8)
+                .map(|k| {
+                    let mut img = vec![0u8; look.frame_bytes(16)];
+                    for (i, px) in img.iter_mut().enumerate() {
+                        *px = (i as u8).wrapping_mul(5).wrapping_add(k * 29);
+                    }
+                    img
+                })
+                .collect();
+            let mut encoded = Vec::new();
+            for _ in 0..2 {
+                let path = scratch.path("mp4");
+                let mut pipe = VideoPipe::spawn(&path, 16, 60.0, look, PipeSubject::Render)
+                    .expect("spawn ffmpeg");
+                for img in &frames {
+                    pipe.write_frame(img).expect("write the frame");
+                }
+                pipe.finish().expect("finish the clip");
+                encoded.push(std::fs::read(&path).expect("read the MP4"));
+            }
+            let (a, b) = (&encoded[0], &encoded[1]);
+            assert!(
+                a.len() > 100,
+                "the MP4 must carry encoded frames ({look:?})"
+            );
+            assert_eq!(
+                a, b,
+                "two encodes of the same frames must be byte-identical ({look:?})"
+            );
+            assert!(
+                !a.windows(4).any(|w| w == b"Lavf"),
+                "the MP4 must not carry the encoder version string ({look:?})"
+            );
+        }
+    }
+
+    /// `ffprobe` reads bt709 / tv on the exported MP4 for both looks (issue #46): before
+    /// the fix every colour field probed `unknown`.
+    #[test]
+    fn issue_46_video_export_tags_bt709() {
+        if !ffmpeg_available() || !ffprobe_available() {
+            eprintln!("skipping issue_46_video_export_tags_bt709: no ffmpeg/ffprobe");
+            return;
+        }
+        let mut scratch = Scratch::new("issue46-tags");
+        for look in [Look::Scope, Look::Oracle] {
+            let path = scratch.path("mp4");
+            let mut pipe =
+                VideoPipe::spawn(&path, 16, 60.0, look, PipeSubject::Render).expect("spawn ffmpeg");
+            for k in 0..2u8 {
+                let mut img = vec![0u8; look.frame_bytes(16)];
+                for (i, px) in img.iter_mut().enumerate() {
+                    *px = (i as u8).wrapping_mul(7).wrapping_add(k * 31);
+                }
+                pipe.write_frame(&img).expect("write the frame");
+            }
+            pipe.finish().expect("finish the clip");
+            let out = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_entries",
+                    "stream=color_space,color_primaries,color_transfer,color_range",
+                    "-of",
+                    "default=nw=1",
+                ])
+                .arg(&path)
+                .output()
+                .expect("run ffprobe");
+            assert!(out.status.success(), "ffprobe failed on the {look:?} MP4");
+            let text = String::from_utf8_lossy(&out.stdout);
+            for want in [
+                "color_space=bt709",
+                "color_primaries=bt709",
+                "color_transfer=bt709",
+                "color_range=tv",
+            ] {
+                assert!(
+                    text.lines().any(|line| line.trim() == want),
+                    "the {look:?} MP4 must tag {want}; ffprobe said:\n{text}"
+                );
+            }
         }
     }
 

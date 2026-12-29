@@ -312,9 +312,11 @@ Numeric probe: peak, slew, DC offset, seam jump, travel length, budget.
 
 - Headless CPU path: float64, fixed summation order → golden PNG regression, gated by the
   look version carried in the golden manifest (#53); CLI `render <asset> --profile <p> --fs
-  96000 --fps 60 --out frame.png`. Cross-platform byte equality is not guaranteed while the
-  tone-map and sRGB tables are built from libm `exp`/`pow` — the tables must be pinned or
-  frozen for that (#46).
+  96000 --fps 60 --out frame.png`. The tone-map and sRGB tables are built from a deterministic
+  `f64` `exp`/`ln`/`pow` (`owb-sim::detmath`: Cody–Waite reduction and a fixed polynomial over
+  IEEE basic arithmetic, no libm) and both tables are pinned by hash in the tests
+  (`issue_46_tonemap_lut_is_byte_pinned`, `issue_46_srgb_lut_is_byte_pinned`), so the 8-bit
+  rasters are byte-identical across the Linux and Windows gates (#46).
 - Live path: the same CPU composite (the oracle *is* the preview) at the preview raster; a
   GPU fast path is a later optimisation of the composition passes only — beam deposit stays
   on the CPU in f64 — validated against the CPU oracle within 1–2 LSB (#45).

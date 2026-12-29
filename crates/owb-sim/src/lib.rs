@@ -6,6 +6,7 @@ pub mod analog;
 pub mod beam;
 pub mod calib;
 pub mod crt;
+mod detmath;
 pub mod phosphor;
 pub mod profile;
 pub mod render;
