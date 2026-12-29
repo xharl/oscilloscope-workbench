@@ -27,6 +27,16 @@
 //! (`BufferSize::Fixed`, validated against the device's reported range) and
 //! `with_ring_ms` sizes the SPSC ring; the audio callback is unchanged (pop or
 //! silence, no allocation, no filtering).
+//!
+//! # Latency telemetry
+//!
+//! The ring capacity is not the latency: it only caps how far a producer may run
+//! ahead. The fill is set by whatever paces the producer, and the device adds its
+//! own buffer. The callback records the two things a caller needs to report that
+//! honestly — [`CpalSink::block_frames`] (one device period, the callback block)
+//! and [`CpalSink::device_latency_ms`] (`playback − callback` from
+//! [`cpal::OutputCallbackInfo`], the device delay the backend reports; 0 when the
+//! backend reports none). Neither is observable before the first callback.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,13 +77,18 @@ struct StreamStats {
     underrun_samples: AtomicU64,
     stream_errors: AtomicU64,
     rejected_full: AtomicU64,
+    /// Largest callback block seen, in frames (one device period).
+    block_frames: AtomicU64,
+    /// Device lead of the latest callback, nanoseconds (`playback − callback`).
+    device_lead_ns: AtomicU64,
 }
 
 /// cpal-backed [`AudioSink`] (ALSA on Linux, WASAPI/CoreAudio elsewhere via cpal).
 pub struct CpalSink {
     /// Device id to prefer; `None` = the host's default output device.
     device_id: Option<String>,
-    /// Requested ring capacity in samples; `0` = the default (half a second stereo).
+    /// Requested ring capacity in samples; `0` = the default
+    /// ([`default_ring_slots`]: 682.7 ms of stereo at 48 or 96 kHz).
     ring_samples: usize,
     /// The open stream; `None` while closed.
     stream: Option<cpal::Stream>,
@@ -133,6 +148,41 @@ impl Default for CpalSink {
     }
 }
 
+/// The default SPSC ring capacity in samples for a `device_rate`: the rate
+/// rounded up to a power of two — 65 536 slots at 48 kHz and 131 072 at 96 kHz,
+/// i.e. **682.7 ms** of stereo (743.0 ms at 44.1 / 88.2 kHz), not the "half a
+/// second" this used to claim. It is a safety cap for a ring-paced producer
+/// (`owb play` keeps it full on purpose), not a latency: a low-latency caller
+/// must size the ring with [`with_ring_ms`](CpalSink::with_ring_ms) and pace its
+/// producer to a fill target.
+pub fn default_ring_slots(device_rate: u32) -> usize {
+    (device_rate as usize).max(1024).next_power_of_two()
+}
+
+/// The ring capacity in samples [`AudioSink::open`] uses, without opening a
+/// device: explicit `ring_samples`, else `ring_ms` at the device rate
+/// (`slots = round(ms / 1000 * rate * 2)`, floored at 2 slots so one push
+/// fits), else [`default_ring_slots`].
+pub fn ring_slots(
+    device_rate: u32,
+    ring_samples: usize,
+    ring_ms: Option<f64>,
+) -> Result<usize, String> {
+    if ring_samples > 0 {
+        return Ok(ring_samples);
+    }
+    if let Some(ms) = ring_ms {
+        if !ms.is_finite() || ms <= 0.0 {
+            return Err(format!(
+                "CpalSink: ring_ms must be finite and positive, got {ms}"
+            ));
+        }
+        let slots = (f64::from(device_rate) * ms / 1000.0 * 2.0).round();
+        return Ok((slots as usize).max(2));
+    }
+    Ok(default_ring_slots(device_rate))
+}
+
 impl CpalSink {
     /// A closed sink that will open the host's default output device.
     pub fn new() -> Self {
@@ -169,7 +219,9 @@ impl CpalSink {
     }
 
     /// Override the SPSC ring capacity in samples (stereo, so one frame sample
-    /// is two ring slots). `0` restores the default (half a second at `fs`).
+    /// is two ring slots). `0` restores the default
+    /// ([`default_ring_slots`]: ≈ 682.7 ms at 48 or 96 kHz) — a safety cap, not
+    /// a latency: pass a duration from the frame for a low-latency producer.
     pub fn with_ring_samples(mut self, samples: usize) -> Self {
         self.ring_samples = samples;
         self
@@ -264,6 +316,21 @@ impl CpalSink {
     /// Frames refused by `write` because the ring had too little room.
     pub fn rejected_full(&self) -> u64 {
         self.stats.rejected_full.load(Ordering::Relaxed)
+    }
+
+    /// Largest callback block seen, in frames — one device period. `0` before the
+    /// first callback. A producer's fill target must be at least one block, or the
+    /// ring drains to zero mid-block and the device underruns every cycle.
+    pub fn block_frames(&self) -> u64 {
+        self.stats.block_frames.load(Ordering::Relaxed)
+    }
+
+    /// Device lead of the latest callback in milliseconds (`playback − callback`
+    /// from [`cpal::OutputCallbackInfo`]; on ALSA the device buffer delay). `0`
+    /// when the backend reports no timestamp or before the first callback — read
+    /// 0 as unknown, not as zero latency.
+    pub fn device_latency_ms(&self) -> f64 {
+        self.stats.device_lead_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0
     }
 
     /// Most recent stream error text, if any.
@@ -417,8 +484,25 @@ impl CpalSink {
         device
             .build_output_stream(
                 config,
-                move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                     stats.callbacks.fetch_add(1, Ordering::Relaxed);
+                    // Latency telemetry: the block is one device period (channels are
+                    // always 2 here), and the backend's `playback − callback` is the
+                    // device delay (ALSA: queued buffer + hardware). The lead is stored
+                    // as the current value, not a max: it is the delay right now.
+                    let block = (data.len() / 2) as u64;
+                    if block > 0 {
+                        stats.block_frames.fetch_max(block, Ordering::Relaxed);
+                    }
+                    let ts = info.timestamp();
+                    let lead = ts
+                        .playback
+                        .saturating_duration_since(ts.callback)
+                        .as_nanos();
+                    if lead > 0 {
+                        let lead = u64::try_from(lead).unwrap_or(u64::MAX);
+                        stats.device_lead_ns.store(lead, Ordering::Relaxed);
+                    }
                     let mut under: u64 = 0;
                     let mut played: u64 = 0;
                     for sample in data.iter_mut() {
@@ -578,20 +662,8 @@ impl AudioSink for CpalSink {
         };
 
         // Ring: explicit samples > milliseconds at the device rate > the default
-        // (half a second of stereo samples: rate * 2 channels * 0.5 s).
-        let cap = if self.ring_samples > 0 {
-            self.ring_samples
-        } else if let Some(ms) = self.ring_ms {
-            if !ms.is_finite() || ms <= 0.0 {
-                return Err(format!(
-                    "CpalSink: ring_ms must be finite and positive, got {ms}"
-                ));
-            }
-            let slots = (f64::from(device_rate) * ms / 1000.0 * 2.0).round();
-            (slots as usize).max(2)
-        } else {
-            (device_rate as usize).max(1024).next_power_of_two()
-        };
+        // (682.7 ms of stereo at 48 or 96 kHz — a safety cap, not a latency).
+        let cap = ring_slots(device_rate, self.ring_samples, self.ring_ms)?;
         let (producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
 
         self.stats = Arc::new(StreamStats::default());
@@ -916,6 +988,55 @@ mod tests {
         assert!(!sink.open);
     }
 
+    /// The default ring is 682.7 ms of stereo at 48/96 kHz (743.0 ms at 44.1/88.2) —
+    /// a safety cap, not the "half a second" the comment used to claim. Pinned so the
+    /// number in the docs and the issue cannot drift from the expression.
+    #[test]
+    fn default_ring_slots_is_the_documented_size() {
+        assert_eq!(default_ring_slots(44_100), 65_536);
+        assert_eq!(default_ring_slots(48_000), 65_536);
+        assert_eq!(default_ring_slots(88_200), 131_072);
+        assert_eq!(default_ring_slots(96_000), 131_072);
+        let ms = |rate: u32| default_ring_slots(rate) as f64 / (2.0 * f64::from(rate)) * 1000.0;
+        assert!((ms(96_000) - 682.67).abs() < 0.01, "96k: {} ms", ms(96_000));
+        assert!((ms(48_000) - 682.67).abs() < 0.01, "48k: {} ms", ms(48_000));
+        assert!(
+            (ms(44_100) - 743.04).abs() < 0.01,
+            "44.1k: {} ms",
+            ms(44_100)
+        );
+        for rate in [44_100u32, 48_000, 88_200, 96_000] {
+            assert!(
+                ms(rate) > 600.0,
+                "{rate} Hz: {} ms is not half a second",
+                ms(rate)
+            );
+        }
+    }
+
+    /// `ring_slots` is the `open` policy without a device: explicit samples, else
+    /// milliseconds at the device rate, else the default; a bad ms is an error.
+    #[test]
+    fn ring_slots_prefers_samples_then_ms_then_default() {
+        assert_eq!(ring_slots(96_000, 8192, Some(1.0)).unwrap(), 8192);
+        assert_eq!(ring_slots(96_000, 0, Some(66.7)).unwrap(), 12_806);
+        assert_eq!(ring_slots(48_000, 0, Some(66.7)).unwrap(), 6_403);
+        assert_eq!(ring_slots(48_000, 0, None).unwrap(), 65_536);
+        assert!(ring_slots(48_000, 0, Some(0.0)).is_err());
+        assert!(ring_slots(48_000, 0, Some(-1.0)).is_err());
+        assert!(ring_slots(48_000, 0, Some(f64::NAN)).is_err());
+        // a sub-millisecond request still leaves room for one push
+        assert_eq!(ring_slots(96_000, 0, Some(0.001)).unwrap(), 2);
+    }
+
+    /// The callback telemetry reads as unknown (0) until a device has run.
+    #[test]
+    fn callback_telemetry_is_zero_before_open() {
+        let sink = CpalSink::new();
+        assert_eq!(sink.block_frames(), 0);
+        assert_eq!(sink.device_latency_ms(), 0.0);
+    }
+
     #[test]
     fn cpal_open_write_close_against_default_device() {
         let _device_guard = device_guard();
@@ -1007,6 +1128,39 @@ mod tests {
         );
         assert!(sink.rejected_full() >= 1);
         assert_eq!(sink.stream_errors(), 0);
+        sink.close();
+    }
+
+    /// The callback records its block size (one device period) and the backend's
+    /// device lead (`playback − callback`) — the two terms a status report adds to
+    /// the ring fill. A backend that reports no timestamp leaves the lead at 0
+    /// (unknown), which is allowed here; the laptop row reads the real number.
+    #[test]
+    fn cpal_callback_records_block_frames_and_device_lead() {
+        let _device_guard = device_guard();
+        if !device_available() {
+            eprintln!("skipping cpal_callback_records_block_frames_and_device_lead: no device");
+            return;
+        }
+        let mut sink = CpalSink::new().with_ring_ms(200.0);
+        sink.open(48_000.0, 2)
+            .expect("open default device at 48k stereo");
+        assert_eq!(sink.ring_capacity_samples(), 19_200);
+        let f = frame(0, 1_600, 0.1);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while sink.callbacks() < 4 && std::time::Instant::now() < deadline {
+            let _ = sink.write(&f);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sink.callbacks() >= 4,
+            "callbacks must run while the stream plays"
+        );
+        let block = sink.block_frames();
+        assert!((64..=8_192).contains(&block), "block {block} frames");
+        let lead = sink.device_latency_ms();
+        assert!((0.0..200.0).contains(&lead), "device lead {lead} ms");
+        eprintln!("device block {block} frames, device lead {lead:.1} ms");
         sink.close();
     }
 

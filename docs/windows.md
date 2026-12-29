@@ -109,7 +109,8 @@ target\release\owb.exe play hello.wav --device "Speakers (Realtek(R) Audio)" --t
   `owb play: … does not offer 96000 Hz stereo; resampling 96000 -> 48000 Hz …`. Use
   `--no-resample` to get the hard error instead, `--buffer <frames>` for a fixed device buffer
   (`BufferSize::Fixed`, validated against what the device reports) and `--ring-ms <ms>` to size
-  the SPSC ring (default: half a second at the device rate).
+  the SPSC ring (default: the device rate rounded up to a power of two — 682.7 ms at 48/96 kHz;
+  the Rack play thread sizes its own ring from the frame instead, #35).
 - **Shared mode resamples and can skew L/R** through the Windows mixer APO chain. A phase-exact
   trace wants an exclusive-mode sink or ASIO (`docs/architecture.md` §2 error budget #1 and §15);
   the cpal sink is shared-mode only and has no exclusive-mode switch (#41), so for measurement

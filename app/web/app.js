@@ -982,7 +982,11 @@
         else {
           const fps = Math.round(Number(rp.status && rp.status.fps)
             || (96000 / Math.max(1, sampleBudget())) || 60);
-          text = `audio: ${rp.deviceLabel || 'default output'} \u00b7 ${fps} fps`;
+          // Estimated output latency (ring fill + the device's own lead, issue #35):
+          // shown once the thread reports one; `bufferedMs` alone is the ring fill.
+          const lat = Math.round(Number(rp.status && rp.status.latencyMs) || 0);
+          const latText = lat > 0 ? ` \u00b7 ${lat} ms` : '';
+          text = `audio: ${rp.deviceLabel || 'default output'} \u00b7 ${fps} fps${latText}`;
         }
       } else if (rp.error) {
         text = `preview only \u2014 ${truncateText(rp.error, 44)}`;

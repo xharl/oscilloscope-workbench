@@ -210,8 +210,9 @@ drops the binding (`state.rackOsc = null`).
   paused`), `#rackMixGrid` (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`),
   `#rackMixXfadeRead`, `#rackMixLawLegend` (`Linear · Equal pwr · Smooth`), the monitor mute
   key (`#rackMuteKey` + `M`), and the audio line (`#rackAudioLine`: `audio: preview only · <fps>
-  fps` paused, `audio: <device> · <fps> fps` playing, `muted`, or `preview only — <error>`; the
-  device name, underruns and any rejected-update error ride the line's title and
+  fps` paused, `audio: <device> · <fps> fps · <ms> ms` playing — the `· <ms> ms` latency term
+  appears once `rack_play_status.latencyMs` is nonzero —, `muted`, or `preview only — <error>`;
+  the device name, underruns and any rejected-update error ride the line's title and
   `rack_play_status`). The mix block is saved with the `.osc`, applied by the Rack play thread
   and the offline Rack render, and `source = stream` is captured live (`owb-audio::capture`)
   with the playing preview drawing the play thread's last mixed frame (`liveFrames` on the
@@ -614,7 +615,7 @@ unchanged, the other 17 are additive.
 | `rack_play_update` | `{ request: RackRequest }` → `RackPlayStatus`; coalesced snapshot update while playing. |
 | `rack_play_mute` | `{ muted: boolean }` → `RackPlayStatus`; live mute via the 5 ms ramp. |
 | `rack_play_stop` | no args → `Result<RackPlayStatus, String>`; stops and joins the thread. |
-| `rack_play_status` | no args → `RackPlayStatus { running, muted, dry, device, fs, n, fps, frame, underruns, error, mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } … }`; the audio line and drawer poll it. |
+| `rack_play_status` | no args → `RackPlayStatus { running, muted, dry, device, fs, n, fps, frame, frames, bufferedMs, latencyMs, dropouts, underruns, error, mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } … }`; `bufferedMs` is the ring fill and `latencyMs` the estimate (fill + the device lead); the audio line and drawer poll it. |
 | `set_fullscreen` | `{ fullscreen: boolean }` → `boolean` (the state set on the `main` webview window); error `main window not found` or `fullscreen: …`. |
 | `render_capabilities` | no args → `{ ffmpeg: boolean }` — whether an `ffmpeg` on `PATH` answers `-version`; checked when the Render sheet opens. |
 | `render_start` | `{ job: RenderJob }` → job id (`u64`). One `RenderJob`, tag `kind` with `deny_unknown_fields`: `{kind:'project', path, wav?, video?, png?, beat, res, fps, look, music?, mixShape?, mixMusic?}` or `{kind:'rack', request: RackRequest, frames, res, fps, look, profile, exposure?, bloom?, halo?, persistence?, wav?, video?}`. One job at a time; `fps` becomes the stream rate (`fps × samples per frame`: the document's budget, or the Rack `scan.samples`/`samples`) before the worker starts; the render runs on a cancel-flag thread. |
@@ -888,13 +889,18 @@ deleted only after every row had a new anchor.
   median, p95 19.9 ms, headless mock; a sample can still touch 20 ms when the mock's
   frame-emission timer aligns with a frame boundary). Fast-seek signal edits stay comfortably
   inside 40 ms.
-- **Live output latency is not right yet.** The Rack play thread fills an output ring sized to
-  the device rate rounded up to a power of two (131 072 f32 slots = 65 536 stereo frames ≈ 0.68 s
-  at 96 kHz) before it waits for room, so a control change is adopted up to a ring's worth ahead
-  of the DAC: knob → audible ≈ 0.68 s while the preview answers in tens of ms (#35). Nothing
-  reports the end-to-end latency — `rack_play_status.bufferedMs` is the only figure, and
-  underruns are one counter covering startup, drain and xruns (#49). On Windows the sink is
-  WASAPI shared-mode only (#41).
+- **Live output latency** is ring fill + device buffer + one frame of quantization, not the ring
+  capacity. The play thread sizes its ring from the frame (`rack_ring_ms`: 4 frames, 66.7 ms at
+  60 fps / 96 kHz) and paces the producer on the ring **fill** — 2 frames, or one device callback
+  block when that is larger — so a control change is adopted within the fill, not a ring's worth
+  ahead of the DAC (the old wall-clock `LEAD_S` 100 ms lead is gone, #35). The end-to-end estimate
+  is `rack_play_status.latencyMs` = ring fill + the device lead from `OutputCallbackInfo`
+  (`playback − callback`; `0` when the backend reports no timestamp), shown in the audio line as
+  `· <ms> ms`; `bufferedMs` stays the ring fill alone. The device term is real-hardware only (no
+  output device in the headless environment — laptop row HW18 reads it), underruns are still one
+  counter covering startup, drain and xruns (#49), and the library's 682.7 ms default ring stays
+  for the ring-paced callers (`owb play`, `owb project play`, the SEQ live transport, which keep
+  the wall-clock lead). On Windows the sink is WASAPI shared-mode only (#41).
 - **Preview transport allows one frame in flight** and pays an ack round trip per frame, so play
   mode cannot beat `1/(render + transport + ack)` (#50). The profiling table above was measured
   against the mock bridge and does not exercise that path.

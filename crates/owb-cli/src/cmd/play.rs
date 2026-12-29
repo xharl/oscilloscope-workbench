@@ -51,7 +51,7 @@ fn usage() -> &'static str {
      --dc <hz>         enable the DC blocker at this corner (e.g. 15.9), default off\n  \
      --loops <n>       repeat the WAV n times, default 1\n  \
      --buffer <frames> request a fixed device buffer (BufferSize::Fixed), default device default\n  \
-     --ring-ms <ms>    SPSC ring capacity in milliseconds, default: half a second at the device rate\n  \
+     --ring-ms <ms>    SPSC ring capacity in ms, default: device rate rounded up to a power of two (682.7 ms at 48/96 kHz)\n  \
      --no-resample     refuse a WAV rate the device does not offer (default: pick the device rate and resample)\n  \
      --list-devices    print the host's output devices and exit"
 }
