@@ -199,16 +199,24 @@ drops the binding (`state.rackOsc = null`).
 - **Panel F — OUTPUT / flow** (`#rackPanelF`). `#rackFlow` and the facts
   `#rackFactFrameClock`, `#rackFactSignalCount`, `#rackFactScreenCount`, `#rackFactLoop`,
   `#rackFactRasterSize`.
-- **Panel G — MIXER** (`#rackPanelG`). Channel B source rocker `OFF │ FILE` (`#rackMixSource`,
-  generated `#rackMixSourceRocker`; `STREAM` is not offered until capture lands), the file row
+- **Panel G — MIXER** (`#rackPanelG`). Channel B source rocker `OFF │ FILE │ STREAM`
+  (`#rackMixSource`, generated `#rackMixSourceRocker`; `STREAM` appears only when
+  `audio_inputs` returns a device, so a device-less host keeps `OFF │ FILE`), the file row
   (`#rackMixFileRow`, `#rackMixFile`, `#rackMixPick` → `pick_file {kind:'music'}`,
-  `#rackMixClear`), `#rackMixGrid` (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`),
+  `#rackMixClear`), the stream row (`#rackMixStreamRow`, `#rackMixDevice` select — `default
+  input` plus every capture/loopback device, a saved id missing on this host listed as
+  `not found` —, `#rackMixDeviceRefresh` ↻ re-lists, `#rackMixStreamStat` shows the live
+  capture status `48 kHz · 2 ch · 40 ms buffer · dropouts N` or the D7 note `saved device not
+  found — using default input`, `#rackMixStreamNote` says `preview shows channel A only while
+  paused`), `#rackMixGrid` (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`),
   `#rackMixXfadeRead`, `#rackMixLawLegend` (`Linear · Equal pwr · Smooth`), the monitor mute
   key (`#rackMuteKey` + `M`), and the audio line (`#rackAudioLine`: `audio: preview only · <fps>
   fps` paused, `audio: <device> · <fps> fps` playing, `muted`, or `preview only — <error>`; the
   device name, underruns and any rejected-update error ride the line's title and
-  `rack_play_status`). The mix block is saved with the `.osc`
-  and applied by the Rack play thread and the offline Rack render.
+  `rack_play_status`). The mix block is saved with the `.osc`, applied by the Rack play thread
+  and the offline Rack render, and `source = stream` is captured live (`owb-audio::capture`)
+  with the playing preview drawing the play thread's last mixed frame (`liveFrames` on the
+  preview snapshot → `Engine::preview_live_frame`).
 - **CRT** (`#rackCrtSlot`): the bezel, `#scopeScreen` (`.screen-empty` with the `.boot-ring`
   spinner until the first frame sets `.has-frame`), `#scopeCanvas` (raw RGBA preview), the
   paused PNG path `#scopeImg`, OSD spans (`#osdChannel`, `#osdRes`, `#osdFrame`, `#osdProfile`,
@@ -575,6 +583,7 @@ unchanged, the other 17 are additive.
 | `render_raw` | `{ req: RenderRequest }` → binary `tauri::ipc::Response`: `[u32 LE meta_len][meta JSON][RGB8]`; the raw preview payload (`preview` RGB8 only; oracle rejects preview). |
 | `save_rendered_png` | `{ path, frame? }` → `()`. Writes the last rendered frame as PNG; refuses a stale `frame` naming both frames; the job runs at the head of the worker queue. The app passes the shown project frame index on SEQ/Stage and the Rack frame on Rack; `project_frame_raw` records project frames in the same export slots. |
 | `profile_note` | `{ line }` → `()`; appends a JSONL line when `OWB_GUI_PROFILE_LOG` is set, otherwise a no-op. |
+| `audio_inputs` | `[]` → `[{ id, name, kind: "input" \| "loopback", isDefault }]` — the host's capture devices (`owb_audio::capture::input_devices`); `[]` on a host with none, which keeps the Rack's `STREAM` row hidden. |
 | `pick_file` | `{ kind }` → `string \| null`. Native open dialog: `graph` → `.osc`/`.json`/`.owbproj` (Rack OPEN; a picked `.owb` routes to SEQ), `project` → `.owb`/`.owbproj`, `source` → SVG/DXF/G-code/NC/STL/OBJ/GLB/PNG/JPG/JPEG/CSV, `music` → `.wav` (mixer bed), `osc` → `.osc` (SEQ `IMPORT .osc`), unknown kind → unfiltered. |
 | `pick_save_path` | `{ defaultName, extension }` → `string \| null`; native save dialog; appends `.<extension>` when the chosen name has none (and leaves an existing extension alone). Rack uses `osc`/`png`; SEQ uses `owb`; Render uses `wav` (`defaultName:'owb-render'`). |
 | `load_project` | `{ path }` → the file's raw text. The Rack OPEN path uses it for a bare graph JSON custom graph (`nodes`/`edges`); `.osc` files go to `osc_open` and `.owb` files to `project_open`. Errors name the path. |
@@ -859,10 +868,13 @@ deleted only after every row had a new anchor.
 - **Rack is one oscillation.** There is no `morph` node in the Rack graph (`morph.*` ids are
   ignored; morph is a SEQ cue transition). A future node canvas could expose arbitrary DAG
   wiring; custom graphs are edited as JSON in the drawer's Graph JSON section today.
-- **Stream capture is not built.** The mixer's `STREAM` source is hidden in G MIXER; only
-  `OFF`/`FILE` (a stereo WAV bed) and the document `mix` block exist. An `.osc` with
-  `mix.source:"stream"` is refused for offline renders and plays channel B silent on the live
-  path.
+- **Stream capture is host-dependent.** `STREAM` is offered when `audio_inputs` lists a
+  device (ALSA/PipeWire capture, Windows WASAPI capture endpoints and output endpoints as
+  loopback, macOS input and loopback); a host with no capture device keeps `OFF │ FILE` and
+  an `.osc` with `mix.source:"stream"` falls back to off there. The capture is monitor-grade
+  (~40 ms ring, not sample-locked to a DAW — dropouts are counted in `#rackMixStreamStat`);
+  real-device operation is the laptop checklist (HW16–HW17). Offline renders still refuse
+  `stream` (`rack render: a stream cannot be rendered — choose a file or turn channel B off`).
 - **MIDI CC limits.** Bindings are signal-class ids only; screen/verb ids are refused, CC 20–23
   are reserved for the mixer, and the mapping is `0..=127 → [min,max]`. A loaded `.osc`/custom
   graph follows a CC on the audible play thread and the knob echo, but the preview frame does

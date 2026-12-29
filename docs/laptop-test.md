@@ -142,10 +142,15 @@ modules (the deck pages beyond nine).
    exact frame replaces it and the chip clears. Edit a Look knob (`EXPOSURE`): no fast-seek; a
    drag coalesces for 30 ms while the knob is down, and the release renders one exact frame at
    once.
-6. **G MIXER.** `SOURCE B` rocker `OFF │ FILE`; pick a stereo WAV bed; `A`/`B` gain knobs and
-   `XFADE` change the readout (`A 1.000 · B 0.000`); `LAW` cycles `Linear · Equal pwr · Smooth`
-   (the full names show in the LCD while editing). The `STREAM` source row is not offered yet —
-   that is known, not a bug. `M`/`MUTE` toggles the monitor mute (badge `MUTED` in the strip).
+6. **G MIXER.** `SOURCE B` rocker `OFF │ FILE │ STREAM` (`STREAM` appears only on a host with a
+   capture device); pick a stereo WAV bed; `A`/`B` gain knobs and `XFADE` change the readout
+   (`A 1.000 · B 0.000`); `LAW` cycles `Linear · Equal pwr · Smooth` (the full names show in
+   the LCD while editing). `STREAM`: the `Input` select lists `default input` plus every
+   capture device (loopback endpoints on Windows/macOS); `↻` re-lists; playing feeds channel
+   B through the 40 ms ring (HW16) and `#rackMixStreamStat` shows `48 kHz · 2 ch · … ms
+   buffer · dropouts N`; the playing preview draws the captured mix while the paused preview
+   stays channel A only (`preview shows channel A only while paused`). `M`/`MUTE` toggles the
+   monitor mute (badge `MUTED` in the strip).
 7. **Audible Play.** With a real output device and `SOURCE B` off or a bed loaded, press
    `Space`/Play: the preview plays and the audible play thread starts (`PLAYING · …` in the
    strip, the audio line shows `audio: <device> · <fps> fps`). Listen for a clean tone; no
@@ -326,13 +331,17 @@ Every image under `docs/images/` must be referenced by a doc: the set above plus
 | HW12 | SEQ Go live (dry / internal / MIDI if port / OSC port) | status `● LIVE`, beat advances, cue follows, OSC verb counted, `STOP` clean; MIDI clock follows the controller when a port exists | | |
 | HW13 | SEQ trigger sheet save | edited rows save; read-only pass-through rows stay byte-identical; file reload shows them | | |
 | HW14 | Export PNG (`E`) on Rack and SEQ | file written, correct surface frame, PNG signature; reopens in an image viewer | | |
-| HW15 | Console | no uncaught JS error, no failed Tauri command during HW1–HW14 | | |
+| HW15 | Console | no uncaught JS error, no failed Tauri command during HW1–HW14 | | | |
+| HW16 | Rack `STREAM`: `SOURCE B` → `STREAM`, pick an input/loopback device, play | `#rackMixStreamStat` shows rate/channels/buffered ms, dropouts stay low; mixing another source into the device is audible in channel B; the scope shows the captured trace while playing | | |
+| HW17 | Rack `STREAM`: unplug the device mid-run / reopen a `.osc` naming a missing device | play thread reports the error in the `#rackAudioLine` title or `#mixStreamStat` note; a missing saved device falls back to the default input with `saved device not found — using default input`; no crash | | |
 
 ## 9. What is NOT expected to work yet — do not file these
 
-- **Stream capture is not built** (`STREAM` source): the mixer offers `OFF │ FILE` only; an
-  `.osc` whose `mix.source` is `"stream"` is refused for offline renders and runs channel B
-  silent in project playback (`docs/mix.md`).
+- **Stream capture needs a real input device** (`STREAM` source): on a host with no capture
+  device the mixer keeps `OFF │ FILE` and an `.osc` whose `mix.source` is `"stream"` falls back
+  to off; offline renders refuse `stream` and project playback runs channel B silent
+  (`docs/mix.md`). Real-device behaviour (WASAPI loopback, PipeWire monitor, hotplug) is
+  HW16–HW17.
 - **MIDI CC is signal-class only**: screen and verb ids are refused; **CC 20–23** are reserved
   for the mixer. A loaded `.osc`/custom graph follows a CC on the audible play thread and the
   knob echo, but the preview frame does not rebuild the custom graph.

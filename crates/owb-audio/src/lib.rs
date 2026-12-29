@@ -5,6 +5,7 @@
 //! is the real output device. The device tests skip themselves on hosts with no
 //! output device, so the crate still builds and tests headless.
 
+pub mod capture;
 pub mod cpal_sink;
 pub mod device;
 pub mod music;

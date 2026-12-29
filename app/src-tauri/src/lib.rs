@@ -217,6 +217,12 @@ pub struct Engine {
     /// MIDI CC runtime shared with the app's MIDI-IN input and the preview/play threads;
     /// `None` in tests and whenever no MIDI input is configured.
     cc: Option<CcRuntime>,
+    /// Dedicated scope + RGB scratch for the live captured-frame preview
+    /// (`PreviewJob::RackLive`, issue #11): the play thread's stream frame is rasterised
+    /// through the scope look without touching the graph simulator's replay state.
+    live_sim: Option<owb_sim::ScopeSim>,
+    live_sim_key: Option<crate::preview::LiveSimKey>,
+    live_rgb: Vec<u8>,
 }
 
 /// The music bed for a preview render: loaded at `LIVE_FS` (the rate the live runner
@@ -1833,6 +1839,9 @@ impl Engine {
         self.last_res = 0;
         self.last_image_frame = None;
         self.last_preview_downsampled = false;
+        self.live_sim = None;
+        self.live_sim_key = None;
+        self.live_rgb.clear();
         if let Some(session) = self.project.as_mut() {
             session.sim = None;
             session.key = None;
@@ -5019,6 +5028,36 @@ fn live_devices() -> Result<Vec<LiveDevice>, String> {
     })
 }
 
+/// One audio input device for the Rack mixer's `STREAM` source (`audio_inputs`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInput {
+    pub id: String,
+    pub name: String,
+    /// `"input"` (a capture endpoint) or `"loopback"` (a WASAPI / CoreAudio output
+    /// endpoint captured in loopback mode).
+    pub kind: String,
+    /// True for the host's default device of that kind.
+    pub is_default: bool,
+}
+
+/// The host's audio input devices (`audio_inputs`): the Rack mixer's `STREAM` source is
+/// offered when this list is non-empty. `[]` when the host reports none or cannot
+/// enumerate — the Rack keeps the `STREAM` row hidden then (issue #11).
+#[tauri::command]
+fn audio_inputs() -> Vec<AudioInput> {
+    owb_audio::capture::input_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|device| AudioInput {
+            id: device.id,
+            name: device.name,
+            kind: device.kind.as_str().to_string(),
+            is_default: device.is_default,
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // MIDI CC control: MIDI-IN input → lock-free CC tap → document bindings
 
@@ -5900,7 +5939,9 @@ fn module_map() -> HashMap<String, ModuleInfo> {
 pub fn run() {
     let cc = CcRuntime::new();
     let engine = EngineHandle::start_with_cc(Some(cc.clone()));
-    let preview = preview::PreviewHandle::new(engine.sender().ok());
+    let rack_play = rack_play::RackPlayHandle::with_cc(Some(cc.clone()));
+    let live_frames = rack_play.live_frames();
+    let preview = preview::PreviewHandle::new(engine.sender().ok(), Some(live_frames));
     let watch_preview = preview.clone();
     let watch_cc = cc.clone();
     let boot_cc = cc.clone();
@@ -5912,7 +5953,7 @@ pub fn run() {
         .manage(engine)
         .manage(preview)
         .manage(cc)
-        .manage(rack_play::RackPlayHandle::with_cc(Some(boot_cc.clone())))
+        .manage(rack_play)
         .manage(LiveHandle::with_cc(Some(boot_cc.clone())))
         .manage(render::RenderHandle::default())
         .setup(move |app| {
@@ -5958,6 +5999,7 @@ pub fn run() {
             live_status,
             live_ports,
             live_devices,
+            audio_inputs,
             pick_file,
             pick_save_path,
             set_fullscreen,
@@ -10209,6 +10251,7 @@ mod tests {
             values,
             has_b: false,
             mute: false,
+            live_frames: false,
             rack: None,
             path: None,
             project: None,
@@ -10995,5 +11038,51 @@ mod tests {
         q.motion_preset = Some(2.0);
         let rewound = e.render(&q).unwrap();
         assert!(rewound.advance_ms > 0.0);
+    }
+
+    /// Captured-frame preview (issue #11): `Engine::preview_live_frame` rasterises the
+    /// play thread's mixed `xy` through the scope look directly (no graph evaluation):
+    /// the RGB frame follows the xy, is the requested preview raster, and a malformed
+    /// frame is refused rather than padded.
+    #[test]
+    fn live_preview_frame_renders_the_xy_through_the_scope_look() {
+        let mut engine = Engine::new();
+        let mut r = req(test_graph("text", "HI"));
+        r.preview = true;
+        r.preview_resolution = Some(128);
+        let n = 160u32;
+        let circle: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let t = i as f32 / n as f32 * std::f32::consts::TAU;
+                [0.7 * t.cos(), 0.7 * t.sin()]
+            })
+            .collect();
+        let f0 = engine
+            .preview_live_frame(&circle, n, 0, &r, 128)
+            .expect("the live frame renders");
+        assert_eq!((f0.width, f0.height), (128, 128));
+        assert!(f0.rgb, "the live preview is an RGB8 raster");
+        assert_eq!(f0.frame_index, 0);
+        assert_eq!(f0.frame_n, n);
+        assert_eq!(f0.bytes.len(), 3 * 128 * 128);
+        assert!(
+            f0.bytes.iter().any(|b| *b > 0),
+            "the mixed xy draws into the raster"
+        );
+
+        // A different xy draws a different raster: the live frame is what is drawn.
+        let flat = vec![0.0f32; 2 * n as usize];
+        let f1 = engine
+            .preview_live_frame(&flat, n, 1, &r, 128)
+            .expect("the flat frame renders");
+        assert_eq!(f1.frame_index, 1);
+        assert_ne!(f0.bytes, f1.bytes, "the raster follows the mixed xy");
+
+        // A malformed frame (too few samples for `frame_n`) is refused, not padded.
+        let err = engine
+            .preview_live_frame(&flat[..4], n, 2, &r, 128)
+            .err()
+            .expect("a short xy is refused");
+        assert!(err.contains("live frame"), "{err}");
     }
 }

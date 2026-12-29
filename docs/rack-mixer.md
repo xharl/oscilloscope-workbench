@@ -1,10 +1,13 @@
 # Rack mixer — channel A × channel B (design spec)
 
-Status: **implemented** (rev 5, merged 2026-12-28) — slices 1–2 are in `main`: the registry
-rows `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law`, `owb-dsp::mix` (`FaderLaw`, `fader`,
-`db_to_gain`, `rack_gains`), the document `mix` block in `.osc`/`.owb`, the Rack **G MIXER**
-panel, the audible `rack_play_*` thread with the 5 ms mute ramp, and the Render sheet's mixer
-line. **Slice 3 (stream capture) is not built** — the `STREAM` source stays hidden (O6).
+Status: **implemented** (rev 5, merged 2026-12-28; slice 3 landed with issue #11) — all three
+slices are in: the registry rows `mix.gain_a` / `mix.gain_b` / `mix.xfade` / `mix.law`,
+`owb-dsp::mix` (`FaderLaw`, `fader`, `db_to_gain`, `rack_gains`), the document `mix` block in
+`.osc`/`.owb`, the Rack **G MIXER** panel, the audible `rack_play_*` thread with the 5 ms mute
+ramp, the Render sheet's mixer line, and **slice 3 — stream capture**:
+`owb-audio::capture` (`CaptureSource`, `input_devices`), the `audio_inputs` command, the
+Rack's `STREAM` source row and the captured-frame preview while playing. Real-device
+verification is the laptop checklist (`docs/laptop-test.md`, HW16–HW17).
 Scope: the Rack's instrument-level mixer — channel A (the generator) × channel B (an audio
 file or an audio input stream), per-channel gain, a crossfade fader with a **selectable
 law**, the channel-B source, audible Rack play with a mute toggle, and the mixer state
@@ -36,7 +39,7 @@ arithmetic (`owb_dsp::mix::mix_into`), the bed is their bed
 | Rack audio | the Rack's audible play thread (`rack_play_start`/`update`/`mute`/`stop`/`status`, driven by `G MIXER` and the `Space` transport) and `owb_cli::api::render_rack` (Render sheet WAV/MP4); `Space`/`#btnPlay` starts the preview and the play thread together |
 | mixer arithmetic | `owb_dsp::mix::{MixGains, mix_into, RampedGains}` — `X[i] = x[i]·shape[0] + l[i]·music[0]`, `Y[i] = y[i]·shape[1] + r[i]·music[1]` |
 | stereo bed | `owb_audio::music::MusicBed::load(path, fs)` — stereo WAV (16/24 PCM, 32f), resampled once, slice `k·n .. k·n+n` for frame `k` |
-| capture (input) | **none** — `owb-audio` has an output sink only (`cpal_sink`, `output`); no input stream anywhere |
+| capture (input) | `owb-audio::capture` — `CaptureSource::open(device, fs)` (cpal input stream → stereo ring at the device rate, stereo-linked resampler to `fs`, `read(&mut [f32]) -> CaptureRead` with underrun/overrun accounting, `status()`), `input_devices()` for the picker; no new dependency (`rtrb`, `cpal` already in the tree) |
 | registry (`owb-params`) | no `mix.*` ids (`cam.* fit.* hatch.* inst.* look.* morph.* motion.* profile.* render.* resample.* scan.* select.* show.* source.* warp.* xform.*` exist) |
 | documents | `.osc` = `Oscillation { name, profile, graph, motion, look, camera?, morph?, notes? }` (`owb.osc/1`); `.owb` = `Project` with an inline `oscillations` array of the same object; neither has a mixer block |
 | Rack UI | left rail = SIGNAL block (Source + `RACK_LAYOUT`: Shape / Motion / Scan, `▸ 3D transform`, `▸ Advanced`) built from the registry; nothing mixer-shaped; the Rack's Save writes bare graph JSON |
@@ -223,7 +226,10 @@ thread "owb-rack-play" (started by Play, stopped by Pause):
   of gain/fader/law only never recompiles.
 - **Status** (`rack_play_status`, polled ~15 Hz like `live_status`):
   `{ running, muted, device, fs, n, fps, frames, underruns, error,
-     mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } }`.
+     mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns,
+            deviceRate, deviceChannels, deviceNote } }` — the capture fields are `None`/0
+  without a stream; `device` is the id the capture is open on and `deviceNote` carries the D7
+  fallback or a stream error.
 - **While paused**: no audio thread, no capture; the preview renders on its own timer as
   today and `Preview` is generator-only or file-mixed (§4).
 - **Loop**: frames run `k = 0, 1, 2, …` continuously (the Rack has no stop bar); the
@@ -237,14 +243,14 @@ thread "owb-rack-play" (started by Play, stopped by Pause):
   tube; `Engine.music_bed` cache exists). `RenderRequest` gains the same four optional
   fields (`music`, `mixShape`, `mixMusic`, `mixFrame`); the frontend sends `music =
   state.mix.file` and the gain pairs from its own registry values when `source = file`.
-- **Stream source**: the preview stays **generator-only** in v1 (there is no deterministic
-  slice); the mixer group notes `preview shows channel A only while streaming`. Follow-up:
-  feed the thread's last mixed frame into the preview (`rack_play_status` → a `lastFrame`
-  ring) — not in this pass.
-- **While playing** the preview frame comes from the thread (post-mix for every source: the
-  thread hands its last mixed frame's `xy` alongside the status, so the scope shows what
-  the device was fed, stream included — the cheap version of the same idea; the paused
-  preview keeps the rules above).
+- **Stream source while paused**: the preview stays **generator-only** (there is no
+  deterministic slice); the mixer group notes `preview shows channel A only while paused`.
+- **While playing with `source = stream`** the preview draws the play thread's last mixed
+  frame: the runner publishes every post-mix frame into a shared `LiveFrameSlot`, the
+  preview snapshot carries `liveFrames: true`, and the preview thread rasterises that `xy`
+  through the scope look at the preview raster (`Engine::preview_live_frame`, a dedicated
+  live simulator so the paused graph render keeps its own replay state). The scope shows
+  what the device was fed, captured channel B included. Paused keeps the rules above.
 - **Muted**: the preview draws the silenced output — a flat trace at the centre (the beam
   at rest) — because mute is applied in the mix step, not in the device write. The
   `#audioState` / `#btnMute` state says `muted`.
@@ -493,7 +499,7 @@ CaptureStatus { device, rate, channels, bufferedMs, underruns, overruns }`, `clo
 | `crates/owb-project/src/{osc.rs, rack.rs, engine.rs, project.rs}` | `OscMix`/`MixSource`/`MixLaw`, `Oscillation.mix`, validation, `RackMix`, `RackRequest.mix`, `mix_gains`, `frame_at` applies a file mix, `prepare_project` bed check |
 | `crates/owb-cli/src/api.rs` | `render_rack` mixes per frame (bed file; refuses stream) |
 | `app/src-tauri/src/{rack_play.rs (**new**), lib.rs}` | `rack_play_*`, `audio_inputs`, `osc_open`/`osc_save`, `RenderRequest` mix fields, `pick_file_filter` music arm |
-| `app/web/{index.html, app.js, plate.css, rack.css, dialogs.css}` | Rack `G MIXER` panel (source rocker `TEXT │ FILE`, file row, `mix.gain_a/b/xfade/law` rings, `#rackMuteKeyBtn` + `M`), audible Play, `#rackAudioLine`, `state.mix` (incl. `muted`), `.osc` open/save on the Rack, preview mix fields, Render sheet read-only `MIXER` line (`#renderMixerLine`); the `STREAM` source row is hidden until capture lands |
+| `app/web/{index.html, app.js, plate.css, rack.css, dialogs.css}` | Rack `G MIXER` panel (source rocker `OFF │ FILE │ STREAM`, file row, stream input row `#rackMixStreamRow` / `#rackMixDevice` / `#rackMixDeviceRefresh` / `#rackMixStreamStat`, `mix.gain_a/b/xfade/law` rings, `#rackMuteKeyBtn` + `M`), audible Play, `#rackAudioLine`, `state.mix` (incl. `muted`) + `state.mixInputs`, `.osc` open/save on the Rack, preview mix fields + `liveFrames`, Render sheet read-only `MIXER` line (`#renderMixerLine`) |
 | `docs/{gui.md, laptop-test.md, mix.md, project.md}`, `CHANGELOG.md` | contract, run sheet, mixer section in mix.md, the `mix` block in the `.osc`/`.owb` schema (project.md), changelog |
 
 ## 9. Tests & parity
@@ -631,9 +637,11 @@ Resolved by Xavier (2026-12-27):
   `owb osc render`, the Render dialog WAV/MP4) — one rule inside `rack_gains` / the mix
   step, with the CLI note and the dialog `MIXER` line `mute on — output silent`.
 
-Still open:
+Resolved by issue #11 (slice 3):
 
-- **O6 — stream capture now or later** (slice 3; brief in §10.1).
+- **O6 — stream capture**: built. `owb-audio::capture` + `audio_inputs` + the Rack's `STREAM`
+  row (offered when `audio_inputs` is non-empty) + the `#mixStreamStat` readout + the
+  captured-frame preview while playing (§4). Hardware end-to-end is the laptop sheet.
 
 ## 12. Non-goals (v1)
 

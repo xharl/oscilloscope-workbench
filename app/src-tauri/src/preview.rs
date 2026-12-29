@@ -44,7 +44,9 @@ use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::State;
 
+use owb_core::frame::Frame;
 use owb_dsp::mix::{rack_gains, FaderLaw};
+use owb_sim::{ScopeProfile, ScopeSim};
 
 use crate::{Engine, Job, ProjectRenderRequest, RenderRequest};
 
@@ -123,6 +125,10 @@ pub struct PreviewRequest {
     /// Mixer mute: all four gains echo as zero.
     #[serde(default)]
     pub mute: bool,
+    /// Rack surface, playing, stream channel B: draw the play thread's last mixed frame
+    /// (the captured, post-mix `xy`) instead of re-evaluating the graph (issue #11).
+    #[serde(default)]
+    pub live_frames: bool,
     /// The Rack request (`surface == rack`).
     #[serde(default)]
     pub rack: Option<RenderRequest>,
@@ -231,6 +237,15 @@ pub struct PreviewFrame {
 /// One preview render job for the engine worker.
 pub enum PreviewJob {
     Rack(RenderRequest),
+    /// The play thread's last mixed frame (`source = stream`, issue #11): rasterise the
+    /// captured post-mix `xy` through the preview look instead of evaluating the graph.
+    /// `frame` is the preview loop's own tick counter (the header's frame index).
+    RackLive {
+        req: RenderRequest,
+        xy: Vec<f32>,
+        frame_n: u32,
+        frame: u64,
+    },
     Project {
         path: String,
         req: ProjectRenderRequest,
@@ -517,7 +532,108 @@ fn error_note(msg: &str) -> String {
 // ---------------------------------------------------------------------------
 // Engine side (runs on the render worker, called from the Job arm in lib.rs)
 
+/// Cache key for the live captured-frame preview scope: the profile, the raster, the
+/// stream rate and the look parameters that reach the beam/phosphor model (clamped the
+/// way `make_look` clamps them). A look-only edit keeps the scope's tube state; a
+/// profile/raster/persistence change rebuilds it.
+pub(crate) type LiveSimKey = (String, u32, u64, Option<u64>, [Option<u64>; 3]);
+
+fn live_sim_key(req: &RenderRequest, res: u32) -> LiveSimKey {
+    let bits = |v: Option<f64>, lo: f64, hi: f64| {
+        v.filter(|x| x.is_finite())
+            .map(|x| x.clamp(lo, hi).to_bits())
+    };
+    (
+        req.profile.clone(),
+        res,
+        req.stream_fs.to_bits(),
+        bits(req.persistence, 0.0, 0.5),
+        [
+            bits(req.exposure, 0.1, 12.0),
+            bits(req.bloom, 0.0, 1.0),
+            bits(req.halo, 0.0, 0.5),
+        ],
+    )
+}
+
 impl Engine {
+    /// Render the Rack play thread's last mixed frame (`source = stream`) through the
+    /// preview look at `preview_res` — the captured-frame preview while a stream channel B
+    /// plays (issue #11). `xy` is the play thread's post-mix output, exactly what the
+    /// device was fed, so the scope shows the captured input too.
+    ///
+    /// A dedicated scope (`live_sim`) carries the beam/phosphor state across live
+    /// frames; the graph path's own replay state (`sim`) is untouched, so pausing
+    /// returns to the deterministic graph render with no corruption.
+    pub fn preview_live_frame(
+        &mut self,
+        xy: &[f32],
+        frame_n: u32,
+        frame: u64,
+        req: &RenderRequest,
+        preview_res: u32,
+    ) -> Result<PreviewFrame, String> {
+        let total_start = Instant::now();
+        let need = frame_n as usize * 2;
+        if frame_n == 0 || xy.len() < need {
+            return Err(format!(
+                "preview: live frame needs {need} samples for {frame_n} frames, got {}",
+                xy.len()
+            ));
+        }
+        if !(req.stream_fs.is_finite() && req.stream_fs > 0.0) {
+            return Err("stream_fs must be finite and positive".into());
+        }
+        let profile_name = req.profile.clone();
+        let mut profile = ScopeProfile::by_name(&profile_name)
+            .ok_or_else(|| format!("unknown profile {profile_name:?}"))?;
+        profile.fs = req.stream_fs;
+        profile.res = preview_res;
+        let key = live_sim_key(req, preview_res);
+        if self.live_sim_key.as_ref() != Some(&key) {
+            let look = Self::make_look(req, preview_res);
+            match self.live_sim.as_mut() {
+                Some(sim) if sim.res == preview_res => sim.reset_for(&profile, Some(look)),
+                _ => self.live_sim = Some(ScopeSim::with_look(&profile, look)),
+            }
+            self.live_sim_key = Some(key);
+        }
+        let sim = self
+            .live_sim
+            .as_mut()
+            .ok_or_else(|| "preview: no live simulator".to_string())?;
+        let sample = Frame::from_xy(frame, frame_n, xy[..need].to_vec());
+        let t_crt = Instant::now();
+        sim.render_rgb_into(&sample, &mut self.live_rgb);
+        let crt_ms = t_crt.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+        let bpm = match req.bpm {
+            Some(v) if v.is_finite() && v > 0.0 => v,
+            _ => 120.0,
+        };
+        let scope_fps = req.stream_fs / f64::from(frame_n);
+        Ok(PreviewFrame {
+            bytes: self.live_rgb.clone(),
+            rgb: true,
+            width: preview_res,
+            height: preview_res,
+            frame_index: frame,
+            frame_n,
+            stream_fs: req.stream_fs,
+            scope_fps,
+            total_ms,
+            eval_ms: 0.0,
+            crt_ms,
+            advance_ms: 0.0,
+            sim_res: preview_res,
+            beat: 0.0,
+            bpm,
+            total_beats: 0.0,
+            looping: true,
+            gains: None,
+        })
+    }
+
     /// Render one preview frame for `job`. This is the engine worker's body for
     /// `Job::Preview`: it runs on the render worker so the stateful simulator, the
     /// cached CRT tables and the open project document stay on their one thread.
@@ -556,6 +672,18 @@ impl Engine {
                     looping: true,
                     gains: None,
                 })
+            }
+            PreviewJob::RackLive {
+                req,
+                xy,
+                frame_n,
+                frame,
+            } => {
+                let preview_res = req
+                    .preview_resolution
+                    .unwrap_or(req.resolution)
+                    .clamp(crate::MIN_RES, crate::MAX_RES);
+                self.preview_live_frame(&xy, frame_n, frame, &req, preview_res)
             }
             PreviewJob::Project { path, req } => {
                 let stale = !matches!(&self.project, Some(session) if session.path == path);
@@ -611,6 +739,9 @@ struct PreviewHandleInner {
     state: Mutex<RunState>,
     wake: Condvar,
     stop: AtomicBool,
+    /// The Rack play thread's last mixed frame, for the captured-frame preview while a
+    /// stream source plays (`None` = no live preview).
+    live: Option<crate::rack_play::LiveFrameSlot>,
 }
 
 /// The app's preview state (one preview thread at a time): managed by [`crate::run`].
@@ -641,13 +772,17 @@ impl PreviewHandle {
     /// Build the handle around the render worker's job sender. `None` (a poisoned
     /// sender at startup) is reported by the first preview try instead of failing
     /// the whole app boot.
-    pub(crate) fn new(engine: Option<Sender<Job>>) -> Self {
+    pub(crate) fn new(
+        engine: Option<Sender<Job>>,
+        live: Option<crate::rack_play::LiveFrameSlot>,
+    ) -> Self {
         Self {
             inner: Arc::new(PreviewHandleInner {
                 engine: Mutex::new(engine),
                 state: Mutex::new(RunState::default()),
                 wake: Condvar::new(),
                 stop: AtomicBool::new(false),
+                live,
             }),
         }
     }
@@ -945,7 +1080,27 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                     req.preview = true;
                     req.debug = false;
                     req.frame = action.frame;
-                    PreviewJob::Rack(req)
+                    // Captured-frame preview (issue #11): while a stream source plays, draw
+                    // the play thread's last mixed frame through the scope look. The paused
+                    // preview (and a scope-less look) keeps the deterministic graph render.
+                    let live = if action.snap.live_frames && rack.look == "scope" {
+                        inner
+                            .live
+                            .as_ref()
+                            .and_then(|slot| slot.latest())
+                            .filter(|frame| frame.n > 0 && frame.xy.len() >= 2 * frame.n as usize)
+                    } else {
+                        None
+                    };
+                    match live {
+                        Some(frame) => PreviewJob::RackLive {
+                            xy: frame.xy[..2 * frame.n as usize].to_vec(),
+                            frame_n: frame.n,
+                            frame: action.frame,
+                            req,
+                        },
+                        None => PreviewJob::Rack(req),
+                    }
                 }
                 None => {
                     let _ = channel.send(InvokeResponseBody::Json(error_note(

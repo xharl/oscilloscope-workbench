@@ -79,6 +79,11 @@
     // The four numeric mixer ids (`mix.gain_a`, `mix.gain_b`, `mix.xfade`, `mix.law`)
     // live in `paramValues` like every other registry value.
     mix: { source: 'none', path: '', device: '', mute: false },
+    // Audio input devices from `audio_inputs` (the mixer STREAM source picker). Empty on
+    // a host with no capture device — the STREAM tab and row stay hidden then.
+    mixInputs: [],
+    mixInputsLoaded: false,
+    mixInputsError: null,
     // MIDI CC bindings of the open document (`Oscillation.cc_bindings`): `{ cc, param_id }`
     // with `cc` 0..127 and a signal-class registry id. The backend CC runtime mirrors
     // this list (`midi_bindings`); echo frames drive the bound knobs' arcs.
@@ -748,8 +753,11 @@
       previewRes,
       simRes,
       values: { ...state.paramValues },
-      hasB: state.mix.source === 'file',
+      hasB: state.mix.source === 'file' || state.mix.source === 'stream',
       mute: Boolean(state.mix.mute),
+      // Captured-frame preview (issue #11): a playing Rack with a stream source draws
+      // the play thread's last mixed frame instead of re-evaluating the graph.
+      liveFrames: surface === 'rack' && playing && state.mix.source === 'stream',
       // LOOP off: the preview thread stops on the last frame instead of wrapping it
       // behind the front end's back (the project surface loops from its document).
       loopPlay: surface === 'rack' ? Boolean(state.loop) : true,
@@ -991,6 +999,7 @@
     const title = statusErr || (rp.status && rp.status.device ? String(rp.status.device) : '');
     if (el.title !== title) el.title = title;
     el.classList.toggle('is-muted', text === 'muted');
+    updateMixStreamStat();
   }
 
   function stopRackPlayAudio() {
@@ -1224,6 +1233,9 @@
         fillProfiles(info.profiles || []);
         setText('#settingsVersion', `OWB GUI v${info.version || '0'}`);
         setText('#devVersion', `OWB GUI v${info.version || '0'}`);
+        // The mixer's input picker before the Rack rocker is built: STREAM is offered
+        // only when the host reports a capture device.
+        await loadMixInputs();
         // Build the registry-driven Rack and seed the render state before the first
         // graph is built, so every row and every rendered frame reads the same store.
         // `booted` stays false until both finish: an early edit can never hit a null
@@ -3316,19 +3328,22 @@
 
   // The `RenderRequest` mixer fields for the Rack preview/render snapshot: channel A's
   // gain pair (`mixShape`), channel B's (`mixMusic`) and the bed path (`music`). A stream
-  // source carries channel A's gain with no bed (the bed is the play thread's, and
-  // channel B of a stream is not mixed in v1). `mixFrame` stays unset so the engine
-  // reads the bed at the request's own frame and a playing loop advances in step; mute
-  // sends zero pairs and no bed, which the tube draws as the flat trace.
+  // source carries channel A's gain with no bed: the paused preview stays channel A only
+  // (there is no deterministic slice of a live capture), and while the play thread runs
+  // with `liveFrames` the preview thread draws the thread's last mixed `xy` instead.
+  // `mixFrame` stays unset so the engine reads the bed at the request's own frame and a
+  // playing loop advances in step; mute sends zero pairs and no bed, which the tube
+  // draws as the flat trace.
   function mixPreviewFields() {
     const mix = state.mix || { source: 'none', path: '', device: '', mute: false };
-    // Channel B is a file bed (or a stream, in the play thread): the preview carries
-    // channel A's gain for every source, and channel B only when a bed is attached.
-    const hasB = mix.source === 'file';
+    // Channel B is present for a file bed and for a capture stream alike: channel A's
+    // gain carries the fader's `a` (the law made visible) for every source, and the
+    // bed is summed only when a file is attached.
+    const hasB = mix.source === 'file' || mix.source === 'stream';
     const pair = mixFaderPair(mixLawName(), paramNumber('mix.xfade', 0));
     const gA = mixDbToGain(paramNumber('mix.gain_a', 0));
     const gB = mixDbToGain(paramNumber('mix.gain_b', 0));
-    const hasBed = !mix.mute && hasB && Boolean(mix.path);
+    const hasBed = !mix.mute && mix.source === 'file' && Boolean(mix.path);
     // With no channel B the fader has nothing to cross to: channel A plays at its own
     // gain, exactly as `owb_dsp::mix::rack_gains` computes it.
     const a = hasB ? pair.a : 1;
@@ -3348,11 +3363,143 @@
     if (el.textContent !== text) el.textContent = text;
   }
 
+  // ── G Mixer: audio input devices (`audio_inputs`) and the STREAM source ──
+  function mixInputsAvailable() {
+    return Array.isArray(state.mixInputs) && state.mixInputs.length > 0;
+  }
+
+  function mixDeviceLabel(dev) {
+    if (!dev) return '';
+    const parts = [dev.name || dev.id];
+    if (dev.kind === 'loopback') parts.push('loopback');
+    if (dev.isDefault) parts.push('default');
+    return parts.join(' · ');
+  }
+
+  // The channel-B source rocker: OFF | FILE, plus STREAM only when the host reports a
+  // capture device (`audio_inputs`). Rebuilt when that availability changes.
+  function buildMixSourceRocker() {
+    const P = window.OWBPlate;
+    const host = $('#rackMixSource');
+    if (!P || !host) return;
+    host.innerHTML = '';
+    const options = mixInputsAvailable() ? ['OFF', 'FILE', 'STREAM'] : ['OFF', 'FILE'];
+    const raw = state.mix.source;
+    const value = raw === 'file' ? 'FILE'
+      : (raw === 'stream' && mixInputsAvailable() ? 'STREAM' : 'OFF');
+    const mr = P.rocker({
+      id: 'mix.source',
+      label: 'Channel B source',
+      options,
+      value,
+      onChange: (v) => setMixSource(v === 'FILE' ? 'file' : (v === 'STREAM' ? 'stream' : 'none')),
+    });
+    mr.el.id = 'rackMixSourceRocker';
+    host.appendChild(mr.el);
+    rackUi.mixSource = mr;
+  }
+
+  // Fill `#rackMixDevice` from `state.mixInputs`: `default input` plus every device;
+  // a saved device id that is not on this host stays listed as `not found` so the
+  // selection survives (the backend falls back to the default input with a note, D7).
+  function syncMixDeviceOptions() {
+    const sel = $('#rackMixDevice');
+    if (!sel) return;
+    const want = (state.mix && state.mix.device) || '';
+    const sig = `${want}|${(state.mixInputs || []).map((d) => `${d.id}:${d.name}:${d.kind}:${d.isDefault ? 1 : 0}`).join(',')}`;
+    if (sel.dataset.sig === sig) return;
+    sel.dataset.sig = sig;
+    sel.innerHTML = '';
+    const dflt = document.createElement('option');
+    dflt.value = '';
+    dflt.textContent = 'default input';
+    sel.appendChild(dflt);
+    let found = want === '';
+    for (const dev of state.mixInputs || []) {
+      const opt = document.createElement('option');
+      opt.value = dev.id;
+      opt.textContent = mixDeviceLabel(dev);
+      sel.appendChild(opt);
+      if (dev.id === want) found = true;
+    }
+    if (want && !found) {
+      const opt = document.createElement('option');
+      opt.value = want;
+      opt.textContent = `${want} · not found`;
+      sel.appendChild(opt);
+    }
+    sel.value = want;
+  }
+
+  // `#rackMixStreamStat`: the capture status while streaming (device rate/channels,
+  // buffer fill, dropout count) or the D7 fallback / stream error note.
+  function updateMixStreamStat() {
+    const el = $('#rackMixStreamStat');
+    if (!el) return;
+    const mix = state.mix || { source: 'none' };
+    const base = 'input stream — not sample-locked to the DAW';
+    let text = base;
+    let warn = false;
+    if (mix.source === 'stream' && state.rackPlay && state.rackPlay.status) {
+      const m = state.rackPlay.status.mix;
+      if (m && m.source === 'stream') {
+        if (m.deviceNote) {
+          text = String(m.deviceNote);
+          warn = true;
+        } else if (m.deviceRate) {
+          const rate = Number(m.deviceRate) || 0;
+          const khz = rate / 1000;
+          const ch = Number(m.deviceChannels) || 0;
+          const buf = Number(m.bufferedMs) || 0;
+          const drops = (Number(m.underruns) || 0) + (Number(m.overruns) || 0);
+          const rateText = Number.isInteger(khz) ? String(khz) : khz.toFixed(1);
+          text = `${rateText} kHz · ${ch} ch · ${buf.toFixed(0)} ms buffer · dropouts ${drops}`;
+        }
+      }
+    }
+    if (el.textContent !== text) el.textContent = text;
+    el.classList.toggle('is-warn', warn);
+  }
+
+  // Fetch the host's audio input devices (`audio_inputs`); `[]` on a host that reports
+  // none or cannot enumerate — the STREAM source stays hidden then.
+  async function loadMixInputs(quiet = true) {
+    try {
+      const list = await invoke('audio_inputs');
+      state.mixInputs = Array.isArray(list) ? list.filter((d) => d && d.id) : [];
+      state.mixInputsError = null;
+    } catch (err) {
+      state.mixInputs = [];
+      state.mixInputsError = errText(err);
+    }
+    state.mixInputsLoaded = true;
+    if (state.mixInputsError && !quiet) logUi(`audio inputs failed \u2014 ${state.mixInputsError}`);
+    if (state.mix.source === 'stream' && !mixInputsAvailable()) {
+      // No capture device on this host: the STREAM source cannot be offered.
+      state.mix.source = 'none';
+      afterMixChanged();
+    }
+    if (rackUi.mixSource && $('#rackMixSource')) buildMixSourceRocker();
+    syncMixUi();
+  }
+
   function syncMixUi() {
     const mix = state.mix || { source: 'none', path: '', device: '', mute: false };
-    if (rackUi.mixSource) rackUi.mixSource.setValue(mix.source === 'file' ? 'FILE' : 'OFF');
+    if (mix.source === 'stream' && state.mixInputsLoaded && !mixInputsAvailable()) {
+      // The host has no capture device: STREAM cannot be offered (a document that
+      // names it keeps its path/device, but the source falls back to off).
+      mix.source = 'none';
+    }
+    if (rackUi.mixSource) {
+      rackUi.mixSource.setValue(mix.source === 'file' ? 'FILE'
+        : (mix.source === 'stream' ? 'STREAM' : 'OFF'));
+    }
     const fileRow = $('#rackMixFileRow');
     if (fileRow) fileRow.hidden = mix.source !== 'file';
+    const streamRow = $('#rackMixStreamRow');
+    if (streamRow) streamRow.hidden = mix.source !== 'stream';
+    syncMixDeviceOptions();
+    updateMixStreamStat();
     const pathEl = $('#rackMixFile');
     if (pathEl) {
       const base = mix.path ? String(mix.path).split(/[\\/]/).pop() : 'no file';
@@ -3388,7 +3535,11 @@
   }
 
   function setMixSource(source) {
-    const next = source === 'file' ? 'file' : 'none';
+    let next = source === 'file' ? 'file' : (source === 'stream' ? 'stream' : 'none');
+    if (next === 'stream' && !mixInputsAvailable()) {
+      next = 'none';
+      logUi('mix: no audio input device');
+    }
     if (state.mix.source === next) {
       syncMixUi();
       return;
@@ -3396,6 +3547,19 @@
     state.mix.source = next;
     syncMixUi();
     afterMixChanged();
+    if (next === 'stream') logUi(`mix B input ${state.mix.device || 'default input'}`);
+  }
+
+  function setMixDevice(deviceId) {
+    const next = deviceId == null ? '' : String(deviceId);
+    if ((state.mix.device || '') === next) {
+      syncMixUi();
+      return;
+    }
+    state.mix.device = next;
+    syncMixUi();
+    afterMixChanged();
+    logUi(`mix input ${next || 'default input'}`);
   }
 
   async function pickMixFile() {
@@ -3692,20 +3856,9 @@
       rackUi.sourceRocker = sr;
     }
 
-    // Channel B source rocker in the G Mixer panel (OFF | FILE; STREAM arrives with
-    // the audio-input backend).
-    if ($('#rackMixSource')) {
-      const mr = P.rocker({
-        id: 'mix.source',
-        label: 'Channel B source',
-        options: ['OFF', 'FILE'],
-        value: state.mix.source === 'file' ? 'FILE' : 'OFF',
-        onChange: (v) => setMixSource(v === 'FILE' ? 'file' : 'none'),
-      });
-      mr.el.id = 'rackMixSourceRocker';
-      $('#rackMixSource').appendChild(mr.el);
-      rackUi.mixSource = mr;
-    }
+    // Channel B source rocker in the G Mixer panel (OFF | FILE, plus STREAM when the
+    // host reports a capture device — see buildMixSourceRocker).
+    buildMixSourceRocker();
 
     // CRT: 512² glass with the preview canvas as its content child.
     if ($('#rackCrtSlot')) {
@@ -5162,7 +5315,9 @@
       line = `B: ${bed} (file) · law ${mixLawName()} · A ${formatMixDb(paramNumber('mix.gain_a', 0))} dB`
         + ` · B ${formatMixDb(paramNumber('mix.gain_b', 0))} dB · xfade ${paramNumber('mix.xfade', 0).toFixed(2)}`;
     } else if (mix.source === 'stream') {
-      line = `B: ${mix.device || 'default input'} (stream) · law ${mixLawName()} · A ${formatMixDb(paramNumber('mix.gain_a', 0))} dB`
+      const dev = (state.mixInputs || []).find((d) => d.id === mix.device);
+      const label = mix.device ? ((dev && dev.name) || mix.device) : 'default input';
+      line = `B: ${label} (stream) · law ${mixLawName()} · A ${formatMixDb(paramNumber('mix.gain_a', 0))} dB`
         + ` · B ${formatMixDb(paramNumber('mix.gain_b', 0))} dB · xfade ${paramNumber('mix.xfade', 0).toFixed(2)}`;
     } else {
       line = 'B: off';
@@ -5870,6 +6025,12 @@
     if (mixPick) mixPick.addEventListener('click', pickMixFile);
     const mixClear = $('#rackMixClear');
     if (mixClear) mixClear.addEventListener('click', clearMixFile);
+    const mixDevice = $('#rackMixDevice');
+    if (mixDevice) mixDevice.addEventListener('change', (e) => setMixDevice(e.target.value));
+    const mixDeviceRefresh = $('#rackMixDeviceRefresh');
+    if (mixDeviceRefresh) mixDeviceRefresh.addEventListener('click', () => {
+      loadMixInputs(false).catch((err) => logUi(`audio inputs failed \u2014 ${errText(err)}`));
+    });
     const fileDrop = $('#fileDrop');
     if (fileDrop) {
       const stop = (e) => { e.preventDefault(); e.stopPropagation(); };
