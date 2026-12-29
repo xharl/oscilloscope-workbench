@@ -740,3 +740,86 @@ once in 48; the 43.4 ms sample ran while the host was loaded). Signal-class edit
 untouched (17.0 ms after vs 16.7 ms before, inside 40 ms), and the steady-state DOM counters
 are unchanged (0 layouts / 0 recalcs per second). The real preview thread's composite time is
 the laptop run's number.
+
+## Follow-up (2026-12-29): the engine hotspots re-measured on `main` (issue #21)
+
+Issue #21 asked for three older numbers to be re-taken before optimising anything:
+**dynamic morph at ~70 % of show CPU**, **dense parametric graphs at 55–63 ms/frame**, and
+**`MorphPlan::build`'s alignment step at ~75 % of a moving morph frame**. This section replaces
+them.
+
+**Host and tree.** The §1 Windows laptop (Intel Core i7-10875H, 8 cores / 16 threads, 2.3 GHz,
+Windows 11 Pro 10.0.26300), `rustc 1.101.0`, `--release` defaults; `main` @ `fcc35d8`
+(v0.3.0-beta.1), `perf/`'s own workspace. Every number is the median of 5 runs, min–max in
+brackets. `owb-geom::morph` and the `owb-project` engine are unchanged since §8.3 — the deltas
+against §8.1/§8.3 are this box's numbers, not a code change.
+
+**Harness.**
+- `perf/examples/hotspots_21.rs` (committed): the whole 9-cue showcase timeline on the
+  `project render` frame grid (`beat = (k + 0.5)·beats_per_frame`, 2 040 frames at 120 bpm), the
+  morph part of the three morph windows from a 120-beat sweep each (a replica pass, the
+  `frame_at_split` method), and the two dense-parametric fixtures below.
+- The engine-internal split is a **probe worktree** (`probe/hotspot21`, not committed): thread-
+  local `Instant` counters in `owb-geom::morph` around `MorphPlan::build`, `MorphPlan::eval`,
+  `build_auto`'s matching, `make_pair`'s resample and `align`'s search / procrustes, read around
+  the same sweeps in `perf/examples/hotspot_probe.rs`. It attributes the engine's **own** calls
+  (no replica). The timers add ~10 µs to a moving morph frame, so read the shares, not the µs.
+
+### 1. Dynamic morph share of the show CPU
+
+Whole showcase timeline (2 040 frames):
+
+| instrument | total | morph `build`+`eval` | share |
+|---|---:|---:|---:|
+| probe (engine-internal) | 234.1 ms = 114.8 µs/frame [110.6–133.7] | 20.1 + 3.5 µs/frame | **20.4 %** [18.5–21.3] |
+| `hotspots_21` (replica split) | 226.0 ms = 110.8 µs/frame [107.5–138.5] | 51.1 ms | **22.9 %** [19.3–23.3] |
+
+- The probe counts **301 `MorphPlan::build` and 301 `eval`** over the 2 040 frames: the three
+  morph windows (300 frames) rebuild every frame; the rest of the show builds none.
+- **~70 % survives only inside a morph window, not over the show**: a `cue7` (moving morph)
+  frame is build 54.6 % + eval 9.7 % = **64 %** morph by the probe.
+
+### 2. `MorphPlan::build`: where a morph frame goes now (probe, medians, µs/frame)
+
+| window (120-beat sweep) | frame | build | eval | of build: match | resample | align | search | procrustes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `cue2_morph_linear` [12,16) | 139.2 | 53.4 (38.7 %) | 9.6 (6.8 %) | 0.23 | 19.7 | 31.1 | 5.8 | 25.1 |
+| `cue4_morph_out` [28,30) | 91.9 | 23.0 (25.2 %) | 4.5 (4.8 %) | 0.21 | 8.0 | 13.8 | 3.0 | 10.7 |
+| `cue7_morph_in_out` [52,56) | 509.3 | 277.7 (54.6 %) | 49.2 (9.7 %) | 0.29 | 120.6 | 153.1 | 35.2 | 117.6 |
+
+- **The alignment step is no longer ~75 % of a moving morph frame — it is ~30 %** (`cue7`:
+  153.1 of 509.3 µs) and 55 % of `build`; inside it the Procrustes solve weighs 117.6 µs and the
+  cyclic offset search 35.2 µs. Resample is the other half of `build` (120.6 µs); matching
+  0.3 µs. The rest of the frame (scan, `GeoFingerprint`, geometry reads, …) is 35.7 %.
+- Replica cross-check (`hotspots_21`): `cue7` build 286.4 / eval 69.6 µs; `cue2` 52.5 / 9.5;
+  `cue4` 21.5 / 4.1 — same picture inside the replica's extra pass.
+- §8.3's "`build` is ~75 % of a moving morph frame" does not reproduce on this box: 54.6 %,
+  with eval 9.7 %.
+
+### 3. Dense parametric frames
+
+`perf/fixtures/parametric-dense.owb`: cross-cue `morph` (4 beats) plus an oscillation-local
+variant `morph` swept by `t`; the incoming side is `import-parametric` → `fit` → `resample` →
+`xform` → `scan`. The cost note in `docs/project.md` does not name the generator; the fixture
+uses `harmonograph` (its default `n` is 2048, matching the note, and the retune `n = 1024`),
+which reproduces the note's ~10× retune ratio. 120-beat sweep, one plan build per frame:
+
+| fixture | points / side | sweep µs/frame (median) | min of 32 at one beat | probe: build / eval | of build: resample / align (search / procrustes) |
+|---|---:|---:|---:|---:|---:|
+| dense `n=2048`, `step=0.002` | 95 467 | **15 359** [15 041–17 793] | 5 013 | 9 578 (62.8 %) / 2 287 (14.9 %) | 4 800 / 4 641 (1 223 / 3 425) |
+| coarse `n=1024`, `step=0.02` | 9 555 | **1 592** [1 438–1 840] | 604 | 884 (55.5 %) / 247 (15.0 %) | 401 / 465 (117 / 348) |
+
+- The note's 55–63 ms/frame is superseded: **15.3 ms/frame** on this build/host (one 60 fps
+  frame), 1.6 ms/frame retuned (≈10 % of a frame) — a 9.6× ratio, the note's ~10×.
+- A `lissajous a=2 b=3 n=2048` variant (7 034 points) is 1.8 ms/frame: the point count is the
+  driver, not the generator.
+- At 95k points the frame is still over a 16.7 ms budget, and every stage is a separate O(K)
+  pass: resample 4.8 ms, Procrustes 3.4 ms, eval 2.3 ms, offset search 1.2 ms.
+
+### Decisions
+
+- **Showcase morph:** no new fix beyond what is filed — the correspondence work is #42 (plan
+  keyed on topology so a moving side reuses its plan; exact assignment; score the offset after
+  alignment); #49/#55 hold (301 builds = one per morph-window frame).
+- **Dense parametric:** filed as **#57** — the 95k-point frame is 15 ms of O(K) passes paid
+  every frame; lowering `n` / `resample.max_step` is still the only remedy today.
