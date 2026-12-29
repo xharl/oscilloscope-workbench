@@ -1698,6 +1698,51 @@ mod tests {
         assert!(bad.cues.is_empty(), "a refused edit changes nothing");
     }
 
+    /// SEQ → Rack → SEQ: `set_oscillation` replaces an oscillation in place under the
+    /// same name — the cue keeps pointing at it and the slot order is unchanged. An
+    /// unknown name and an invalid oscillation are refused and change nothing.
+    #[test]
+    fn set_oscillation_replaces_in_place_and_refuses_unknown_names() {
+        let mut p = demo();
+        let before: Vec<String> = p.oscillations.iter().map(|o| o.name.clone()).collect();
+        let name = p.oscillations[0].name.clone();
+        let cue_count = p.cues.len();
+        let mut next = p.oscillations[0].clone();
+        next.look.exposure = 5.5;
+        let index = p
+            .set_oscillation(next)
+            .expect("an existing name is replaced in place");
+        assert_eq!(index, 0);
+        assert_eq!(p.oscillations[0].name, name);
+        assert!((p.oscillations[0].look.exposure - 5.5).abs() < 1e-12);
+        assert_eq!(
+            p.oscillations
+                .iter()
+                .map(|o| o.name.clone())
+                .collect::<Vec<_>>(),
+            before,
+            "slot order and names are unchanged"
+        );
+        assert_eq!(p.cues.len(), cue_count);
+        p.validate().expect("the replaced document still validates");
+
+        // Unknown name: refused, nothing changes.
+        let mut stranger = p.oscillations[0].clone();
+        stranger.name = "ghost".into();
+        let err = p.set_oscillation(stranger).unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+        assert_eq!(p.oscillations.len(), before.len());
+        assert!(!p.oscillations.iter().any(|o| o.name == "ghost"));
+
+        // An invalid oscillation (unknown profile) is refused and the old one stays.
+        let mut bad = p.oscillations[0].clone();
+        bad.profile = "nope".into();
+        let keep = p.oscillations[0].look.exposure;
+        let err = p.set_oscillation(bad).unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+        assert!((p.oscillations[0].look.exposure - keep).abs() < 1e-12);
+    }
+
     #[test]
     fn project_trigger_json_rejects_unknown_actions_and_bad_shapes() {
         let base = r#"{"format":"owb.project/1","name":"p","cues":[{"oscillation":"a","length_beats":1.0}],"oscillations":[{"name":"a","graph":{"nodes":[{"id":"s","kind":"scan","params":[]}],"edges":[]}}],"triggers":[TRIGGER]}"#;

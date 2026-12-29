@@ -146,6 +146,18 @@ images are `owb-icon.png`, `owb-scope.png` and `owb-rotate.gif` (README).
 The Rack is one oscillation, built per request by the backend (`rack_graph`). Every control is
 generated from the `owb-params` registry or is a fixed static view over a registry id.
 
+**SEQ ↔ Rack binding.** The cue field's selected oscillation is the Rack's instrument. On
+entering the Rack from SEQ (`setWorkbench(false)` → `bindRackToSeqOsc`), the selected cue's
+`resolvedOscillation` is adopted: `graph_read_params` reads the oscillation's graph back into
+registry values + its source node (the inverse of `rack_graph`), `applyOscParams` restores
+profile / look / motion / mix, the mixer block and `cc_bindings` ride along; the Rack then edits
+the param-built instrument as usual (`state.customGraph` stays null, so every knob works). Any
+Rack edit (`writeParam`, `markRackChange`, a picked source) flags the binding dirty; entering
+SEQ (`flushRackOscToSeq`) rebuilds the oscillation the way `+ OSC` does (`buildOscillation`)
+under the bound name and sends one `{op:'oscSet', oscillation}` batch — in place, keeping the
+cue's binding and the parts the Rack does not model (`camera`, `morph`, `notes`). Opening a
+`.osc` or a bare graph JSON on the Rack drops the binding (`state.rackOsc = null`).
+
 - **Panel A — SOURCE** (`#rackPanelA`). The `TEXT │ FILE` rocker (`#rackSourceRocker` → generated
   `#rackSourceRockerUi`), the glyph slot (`#rackGlyphSlot`, `#rackGlyphValue`) that opens text
   entry in the LCD (`Enter`/click; `ABCD` is drawn through the glyph path), the FILE block
@@ -289,9 +301,11 @@ the same plate vocabulary.
   in / out / in_out), `BEATS` (`#seqCueBeatsSlot`), `LEN` (`#seqCueLenSlot`, 0.25–1024 beats in
   0.25 steps), `START`/`END` (`#seqCueStart`/`#seqCueEnd`), and the `AFTER THIS CUE` list
   (`#seqAfterList`, `#seqAfterIx`). Every edit is one validated `project_save` batch
-  (`ops`: `oscAdd`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`,
+  (`ops`: `oscAdd`, `oscSet`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`,
   `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`); a refused op writes nothing, shows the
-  engine message on the banner/strip, and snaps the widgets back.
+  engine message on the banner/strip, and snaps the widgets back. Selecting another cue and
+  switching to the Rack loads that cue's oscillation there; Rack edits come back as one
+  `oscSet` batch when SEQ is entered again (see the Rack section).
 - **`+ OSC` / `IMPORT .osc`** — the only way a new oscillation enters an `.owb` from the GUI. Both
   send one `project_save` batch: `{op:'oscAdd', oscillation}` with the full `.osc` body
   (`name`, `profile`, `graph`, `motion`, `look`, `mix`, `cc_bindings`), followed by
@@ -558,9 +572,10 @@ unchanged, the other 17 are additive.
 | `save_project` | `{ path, graph }` → `()`. Parses, compiles against the registry, checks import files, then writes pretty JSON atomically; refuses a graph that cannot compile or whose imports are missing; refuses an `.owb` extension at the UI. |
 | `osc_open` | `{ path }` → `OscOpen { oscillation: Oscillation, mix: OscMix \| null, graph: Graph }`: parse a `.osc` (format tag + field validation), returning the oscillation, its mixer block and graph for the Rack. |
 | `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, mix, cc bindings, look). |
-| `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes }], triggers }`. Validates/compiles and checks imports. |
+| `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes, ccBindings, camera, morph, notes }], triggers }`. Validates/compiles and checks imports. |
+| `graph_read_params` | `{ graph }` → `RackSeed { values: {id: value}, source: { mode: "text"\|"file", text, nodeKind } }`: read a graph document back into registry values through `owb_project::targets::read` (ids with no graph slot in this document are omitted) + its source node. The inverse of `rack_graph`; the Rack uses it to adopt the SEQ-selected oscillation. The document must parse but is not compiled. |
 | `project_new` | no args → the same `ProjectDoc` for the **untitled empty draft**: `path` empty, `name: "untitled"`, zero cues, zero oscillations, `bpm 120`. SEQ calls it when it opens with no document, so the cue field is live before any `.owb` exists. The draft validates under the draft rule (`Project::validate_draft`: every rule except "needs at least one cue"); `frame_at` refuses it with `project "untitled" has no cues`. |
-| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
+| `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `oscSet` (replace an existing oscillation in place by name), `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`; an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
 | `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |
 | `project_render` | `{ req: ProjectRenderRequest { beat, resolution, previewResolution?, profile?, reset?, exposure?, bloom?, halo?, persistence?, music?, mixShape?, mixMusic?, mixFrame?, cc? } }` → the `render_raw` layout (`[u32 meta][RGB8]`) whose meta adds `beat`, `totalBeats`, `bpm`, `cueIndex`, `cueOscillation`, `beatInCue`, `transitionKind`, `transitionProgress`, `transitionAmount`, `outgoingCue`. The preserved raw single-frame project path (the live SEQ preview uses `preview_start`/`preview_update` with a project surface request). |
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |

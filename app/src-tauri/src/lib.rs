@@ -703,6 +703,31 @@ impl MixInfo {
     }
 }
 
+/// What the Rack reads back out of a graph document when it adopts a SEQ oscillation
+/// (`graph_read_params`): the inverse of `owb_project::rack::rack_graph`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RackSeed {
+    /// Registry id → value for every id that has a graph slot in the document (read
+    /// through `owb_project::targets::read`); ids with no target in this document are
+    /// omitted, so the caller leaves those knobs alone.
+    pub values: std::collections::HashMap<String, f64>,
+    /// The document's source node (`text` or `import-…`).
+    pub source: RackSeedSource,
+}
+
+/// The source node of a graph document (`graph_read_params`).
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RackSeedSource {
+    /// `text` or `file`.
+    pub mode: String,
+    /// The node's text channel: the glyph string, or the file path.
+    pub text: String,
+    /// The import node kind (`import-svg`, …) for a file source; `text` otherwise.
+    pub node_kind: String,
+}
+
 /// One embedded oscillation, summarized for the cue inspector.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -724,6 +749,14 @@ pub struct OscInfo {
     /// The graph document, pretty-printed for the inspector's read-only pane.
     pub graph_json: String,
     pub nodes: usize,
+    /// The oscillation's MIDI CC bindings, as the `.owb` stores them (`cc` +
+    /// `param_id`); the Rack adopts them when SEQ's selected oscillation loads.
+    pub cc_bindings: Vec<owb_project::cc::CcBinding>,
+    /// Parts of the oscillation the Rack does not model (`camera`, `morph`, `notes`):
+    /// passed through so a write-back (`oscSet`) keeps them.
+    pub camera: Option<serde_json::Value>,
+    pub morph: Option<serde_json::Value>,
+    pub notes: Option<String>,
 }
 
 /// The open document as one reply: everything the workbench's three tables and the
@@ -822,6 +855,15 @@ pub enum ProjectEdit {
     /// profile, an invalid look/motion/mix or a graph that does not compile is refused
     /// and the file is not written.
     OscAdd {
+        oscillation: owb_project::osc::Oscillation,
+    },
+    /// Replace the oscillation named `oscillation.name` in place (the Rack's edits
+    /// written back into the cue's oscillation when SEQ is entered again).
+    ///
+    /// Validated like `OscAdd` (graph compile, imports, document rules); an unknown
+    /// name is refused. The slot, the cues pointing at it and any scene naming it stay
+    /// as they are.
+    OscSet {
         oscillation: owb_project::osc::Oscillation,
     },
     SceneEnsure {
@@ -1027,6 +1069,16 @@ fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), S
                 .map_err(|e| format!("oscillation {:?}: graph compile: {e}", oscillation.name))?;
             check_graph_imports(&oscillation.graph)?;
             project.add_oscillation(oscillation.clone())?;
+        }
+        ProjectEdit::OscSet { oscillation } => {
+            // Same pre-checks as OscAdd: the document rules do not compile graphs.
+            let registry = catalog_registry();
+            oscillation
+                .graph
+                .compile(&registry)
+                .map_err(|e| format!("oscillation {:?}: graph compile: {e}", oscillation.name))?;
+            check_graph_imports(&oscillation.graph)?;
+            project.set_oscillation(oscillation.clone())?;
         }
         ProjectEdit::SceneEnsure { name, oscillation } => {
             project.ensure_scene(name, oscillation.as_deref())?;
@@ -1476,6 +1528,10 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
                 mix: osc.mix.as_ref().map(MixInfo::from_mix),
                 graph_json,
                 nodes: osc.graph.nodes.len(),
+                cc_bindings: osc.cc_bindings.clone(),
+                camera: osc.camera.as_ref().and_then(|c| serde_json::to_value(c).ok()),
+                morph: osc.morph.as_ref().and_then(|m| serde_json::to_value(m).ok()),
+                notes: osc.notes.clone(),
             }
         })
         .collect();
@@ -3029,6 +3085,49 @@ impl Engine {
         Ok(doc)
     }
 
+    /// Read a graph document back into registry values (`graph_read_params`): the
+    /// inverse of `owb_project::rack::rack_graph`, used when the Rack adopts the SEQ
+    /// oscillation selected on a cue.
+    ///
+    /// Every registry id with a graph slot in the document is read through
+    /// `owb_project::targets::read`; ids with no target here are left out of the map.
+    /// The source node (`text` or `import-…`) is reported as [`RackSeedSource`]. The
+    /// document must parse; it is not compiled — a missing import is the renderer's
+    /// error, not the load's.
+    pub fn graph_read_params(&self, graph_src: &str) -> Result<RackSeed, String> {
+        let graph = Graph::from_json(graph_src).map_err(|e| format!("Project JSON: {e}"))?;
+        let mut values = std::collections::HashMap::new();
+        for view in params::registry_views() {
+            if let Ok(value) = owb_project::targets::read(&graph, view.id) {
+                values.insert(view.id.to_string(), value);
+            }
+        }
+        let node = graph
+            .nodes
+            .iter()
+            .find(|n| n.id == "source")
+            .or_else(|| {
+                graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.kind == "text" || n.kind.starts_with("import-"))
+            });
+        let source = match node {
+            Some(n) if n.kind == "text" => RackSeedSource {
+                mode: "text".into(),
+                text: n.text.clone(),
+                node_kind: "text".into(),
+            },
+            Some(n) => RackSeedSource {
+                mode: "file".into(),
+                text: n.text.clone(),
+                node_kind: n.kind.clone(),
+            },
+            None => RackSeedSource::default(),
+        };
+        Ok(RackSeed { values, source })
+    }
+
     /// Open a `.owb` document (`project_open`), replacing any open project.
     ///
     /// Parse errors are `owb_project::parse_project`'s own messages (they name the
@@ -4397,6 +4496,8 @@ enum Job {
     ProjectOpen(String, mpsc::Sender<Result<ProjectDoc, String>>),
     /// The untitled empty document SEQ opens on when no `.owb` is open (`project_new`).
     ProjectNew(mpsc::Sender<Result<ProjectDoc, String>>),
+    /// Read a graph document back into registry values (`graph_read_params`).
+    GraphReadParams(String, mpsc::Sender<Result<RackSeed, String>>),
     ProjectSave {
         path: String,
         edits: ProjectEdits,
@@ -4525,6 +4626,11 @@ impl EngineHandle {
                         }
                         Job::ProjectNew(reply) => {
                             guarded(&mut engine, "project_new", reply, |e| e.project_new())
+                        }
+                        Job::GraphReadParams(graph, reply) => {
+                            guarded(&mut engine, "graph_read_params", reply, |e| {
+                                e.graph_read_params(&graph)
+                            })
                         }
                         Job::ProjectSave { path, edits, reply } => {
                             guarded(&mut engine, "project_save", reply, |e| {
@@ -4777,6 +4883,14 @@ async fn project_open(handle: State<'_, EngineHandle>, path: String) -> Result<P
 #[tauri::command]
 async fn project_new(handle: State<'_, EngineHandle>) -> Result<ProjectDoc, String> {
     on_worker(&handle, move |tx| Job::ProjectNew(tx)).await?
+}
+
+/// Read a graph document back into registry values + its source node
+/// (`graph_read_params`): what the Rack needs to adopt the SEQ oscillation selected on
+/// the current cue (source text/file, every parameter the graph carries).
+#[tauri::command]
+async fn graph_read_params(handle: State<'_, EngineHandle>, graph: String) -> Result<RackSeed, String> {
+    on_worker(&handle, move |tx| Job::GraphReadParams(graph, tx)).await?
 }
 
 /// Apply bpm / loop / cue lengths / trigger-map edits, write the `.owb`, and reply with
@@ -5830,6 +5944,7 @@ pub fn run() {
             osc_save,
             project_open,
             project_new,
+            graph_read_params,
             project_save,
             project_transport,
             project_render,
@@ -8090,6 +8205,95 @@ mod tests {
         let doc2 = e.project_open(target.to_str().unwrap()).expect("re-open");
         assert_eq!(doc2.path, target.to_str().unwrap());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// SEQ → Rack → SEQ: a Rack-built graph reads back into the registry values it was
+    /// built from (`graph_read_params` — the inverse of `rack_graph`), and the `oscSet`
+    /// op replaces the project's oscillation in place so the cue renders the edit.
+    #[test]
+    fn graph_read_params_inverts_rack_graph_and_osc_set_replaces_in_place() {
+        let e = Engine::new();
+        let mut values = params::default_values();
+        values.insert("warp.amount".into(), 0.42);
+        values.insert("fit.margin".into(), 0.17);
+        values.insert("hatch.angle_deg".into(), 33.0); // the Rack chain has no hatch node
+        let req = owb_project::rack::RackRequest {
+            source: owb_project::rack::RackSource::Text {
+                text: "OWB".into(),
+                height: 1.0,
+            },
+            values: values.clone(),
+            frame: 0,
+            samples: 1600,
+            fs: 96000.0,
+            bpm: 120.0,
+            mix: None,
+        };
+        let graph = owb_project::rack::rack_graph(&req).expect("the Rack graph builds");
+        let json = graph.to_json_pretty().expect("the graph prints");
+        let seed = e.graph_read_params(&json).expect("the graph reads back");
+        assert_eq!(seed.source.mode, "text");
+        assert_eq!(seed.source.text, "OWB");
+        assert!((seed.values["warp.amount"] - 0.42).abs() < 1e-9);
+        assert!((seed.values["fit.margin"] - 0.17).abs() < 1e-9);
+        assert!((seed.values["scan.samples"] - values["scan.samples"]).abs() < 1e-9);
+        assert!(
+            !seed.values.contains_key("hatch.angle_deg"),
+            "an id with no node in the graph is left out"
+        );
+
+        // `oscSet` on a real document: the oscillation is replaced in place, the cue
+        // keeps pointing at it, and the edited graph renders.
+        let path = scratch_showcase("osc-set");
+        let text = fs::read_to_string(showcase_path()).expect("the showcase is readable");
+        let project = parse_project(&text).expect("the showcase parses");
+        let mut e2 = Engine::new();
+        let before = e2
+            .project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+        let mut edited = project.oscillations[0].clone();
+        let name = edited.name.clone();
+        edited.look.exposure = 5.5;
+        edited.graph = graph.clone();
+        let after = e2
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::OscSet {
+                        oscillation: edited.clone(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .expect("oscSet replaces the oscillation in place");
+        assert_eq!(after.oscillations.len(), before.oscillations.len());
+        let got = after
+            .oscillations
+            .iter()
+            .find(|o| o.name == name)
+            .expect("the oscillation keeps its name");
+        assert!((got.exposure - 5.5).abs() < 1e-9);
+        assert_eq!(after.cues.len(), before.cues.len());
+        assert_eq!(after.cues[0].resolved_oscillation, before.cues[0].resolved_oscillation);
+        e2.project_frame_raw(&project_req(1.0))
+            .expect("the edited oscillation renders");
+
+        // An unknown name is refused and the file stays as it was.
+        let mut ghost = edited.clone();
+        ghost.name = "ghost".into();
+        let err = e2
+            .project_save(
+                path.to_str().unwrap(),
+                &ProjectEdits {
+                    ops: vec![ProjectEdit::OscSet { oscillation: ghost }],
+                    ..Default::default()
+                },
+            )
+            .expect_err("oscSet refuses a name the project does not hold");
+        assert!(err.contains("ghost"), "{err}");
+        let reread = e2.project_open(path.to_str().unwrap()).expect("re-open");
+        assert_eq!(reread.oscillations.len(), before.oscillations.len());
+        let _ = fs::remove_file(&path);
     }
 
     /// #71: the preview composite (256²) and the pause composite (512²) shared one
