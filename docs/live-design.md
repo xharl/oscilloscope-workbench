@@ -280,6 +280,12 @@ tracks**; the mechanism underneath is data-driven and reuses the existing modula
   (`|x| ≤ ε` for a flat frame) and deterministic; `tumble` period matches; a mirror flag
   negates one XY axis without changing the others; tracks are deterministic and lock to
   `local_beat`; a CC write on an animated param overrides the track while held.
+- **Status (issue #26)** — the `custom` track editor exists: the Rack's **Motion Tracks**
+  sheet (`docs/gui.md` § *Motion Tracks sheet*) edits the oscillation's `MotionSpec.tracks`
+  (one target per track, KEYFRAMES / LFO / ENVELOPE source, ADD / SET, amount / offset /
+  period / phase) and the curve LCD is drawn with the engine's own modulator math. The
+  `.osc` `motion` block is the `MotionSpec` (`preset` + numbers + `tracks`); a keyframe
+  track round-trips its `points` and re-opens as the curve it rendered.
 
 ### 4.3 Morph on a single oscillation (DECIDED direction, 2026-12-26)
 
@@ -508,7 +514,8 @@ needed a plugin and that trade-off is accepted (`owb-audio::capture`).
   `eye/target/up` live only in the `project` node and the developer drawer's Advanced block.
 - D17 — `variant` is the default target; `oscillation` by name supported; `shape` later.
 - D20/D21 — presets are bundles over generic tracks (keyframes/LFO/envelope); `custom` is
-  accepted in files but there is no track editor in this pass.
+  accepted in files but there is no track editor in this pass. (**D21 amended by issue #26:**
+  the track editor shipped as the Rack's Motion Tracks sheet — see §4.2.1 *Status*.)
 - Scene-state structure (source content, `morph.target`, `morph.mode`, camera raw vectors) is
   never a registry parameter.
 - Precedence: a CC/OSC write takes over its target param while active; the scene's animation

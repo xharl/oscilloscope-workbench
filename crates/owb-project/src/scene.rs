@@ -151,7 +151,10 @@ impl SceneState {
             .oscillation(oscillation)
             .ok_or_else(|| format!("{who}: unknown oscillation {oscillation:?}"))?;
         let params = resolve_params(&who, &scene.params)?;
-        let motion = refine_motion(scene.motion.clone().unwrap_or_else(|| osc.motion.clone()), &params);
+        let motion = refine_motion(
+            scene.motion.clone().unwrap_or_else(|| osc.motion.clone()),
+            &params,
+        );
         Ok(Self {
             name: scene.name.clone(),
             oscillation: oscillation.to_string(),
@@ -665,8 +668,8 @@ impl SceneRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::osc::OscMotion;
     use crate::engine::ProjectEngine;
+    use crate::osc::OscMotion;
     use crate::osc::{MotionMode, Oscillation};
     use crate::project::{ProjectSettings, Transition};
     use owb_graph::Node;

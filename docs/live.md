@@ -113,7 +113,10 @@ a variant `cam` group interpolates only its overridden `cam.*` slots per frame.
 ### Motion
 
 - **`MotionSpec`** (`owb_project::motion`) — `{ preset, period_beats, amp, phase, loop,
-  tracks }` (the Rust field is `loop_`, serialised as `loop`). Presets:
+  tracks }` (the Rust field is `loop_`; `loop` is written only when it is `false` — the
+  default `true` is omitted). It is the `.osc` `motion` block, the `.owb` scene `motion`
+  override and the `Oscillation.motion` field (`OSC_FORMAT` unchanged — the field kept its
+  name, its type is the spec). Presets:
   `off`, `sway`, `spin_x`, `spin_y`, `spin_z`, `tumble`, `orbit`, `bob`, `pulse`, `roll`,
   `flip_x`, `flip_y`, `wobble`, `custom`. `preset_tracks(preset, amp, period_beats,
   phase)` expands a preset into `MotionTrack` rows (all `TrackMode::Add`, `offset: 0`):
@@ -130,12 +133,17 @@ a variant `cam` group interpolates only its overridden `cam.*` slots per frame.
   `local_beat / period_beats + phase` — no clock, no RNG. `eval_tracks` evaluates a list
   in order; `transform_params` returns the 12-slot transform vector; `parameter_writes`
   returns `(registry_id, value, mode)` rows.
-- **Legacy motion** — `.osc` / `.owb` oscillations still carry `OscMotion { mode,
-  period_beats, amp, phase }` with `MotionMode` `sway` / `spin` / `pulse` / `off`.
-  `MotionSpec::from_legacy` maps `spin → spin_z` and the engine converts every
-  `OscMotion` to a `MotionSpec` (`CompiledOsc.motion`); `sway` / `spin_z` / `pulse` keep
-  the legacy formulas bit-for-bit through `transform_params`. A legacy `{"mode": ...}`
-  document maps to the canonical `preset` on read.
+- **Track serialisation** — a `TrackSource` is tagged by `kind`: `lfo` (`shape`, `rate_hz`,
+  `depth`, `offset`, `phase`), `keyframes` (`points: [{ t, value, ease }]` — the sorted
+  points read back through `Keyframes::points`, `ease` `linear`/`smooth`/`hold`), `envelope`
+  (`attack_s`, `decay_s`, `amount`, `t0`). A keyframe track therefore round-trips exactly: a
+  saved `.osc` re-opens as the curve it rendered (`osc_custom_motion_tracks_round_trip_…`
+  pins parse → serialise byte-identity and the evaluated values).
+- **Legacy motion** — a legacy document's `{"mode": "sway" | "spin" | "pulse" | "off"}`
+  block maps to the canonical preset on read (`MotionSpec::from_legacy`: `spin → spin_z`);
+  `OscMotion` / `MotionMode` remain as the legacy four-mode type behind the bit-identical
+  `sway` / `spin_z` / `pulse` formulas in `transform_params`, and the app keeps the legacy
+  four-mode spelling in `MotionInfo.mode`. New documents never write `mode`.
 - **Engine writes** — `apply_motion_to_plan` resolves every write id through
   `targets::target_for` into a `ParamTarget` and writes the node slot through
   `plan.set_params` (clamped by `owb_params::resolve`, defaults padded from the module
@@ -143,10 +151,15 @@ a variant `cam` group interpolates only its overridden `cam.*` slots per frame.
   ids from `transform_params`, so motion off restores the base transform. Writes are
   batched per node and skipped when unchanged. `motion.*` ids resolve to
   `ParamTarget::Motion` (scene-state fields, not graph params); the engine folds
-  `motion.amp` / `motion.period_beats` / `motion.phase` into the scene's `OscMotion`,
+  `motion.amp` / `motion.period_beats` / `motion.phase` into the scene's `MotionSpec`,
   selects the `MOTION_PRESETS` bundle by rounded index for `motion.preset` and carries the
-  resulting `MotionSpec` into the frame, while `motion.loop` stays a preview loop length
-  (frames) with no effect on a scanned frame.
+  resulting `MotionSpec` (preset or `custom` tracks) into the frame, while `motion.loop`
+  stays a preview loop length (frames) with no effect on a scanned frame.
+- **Custom tracks at the edges** — the Rack carries them in `RackRequest.motion_tracks`
+  (read only when the resolved preset is `custom`; `rack_graph` Rule 3 evaluates them
+  instead of a bundle), the preview/`RenderRequest` in `motion_tracks`, and the app's
+  `motion_preset_tracks` command exposes `preset_tracks` for the GUI sheet's read-only
+  preset list and its `Copy to custom`.
 
 ### CLI `--param id=value`
 
@@ -161,8 +174,9 @@ the order given before the engine/session is built:
   In `project render` / `show`, if any oscillation has a `morph`, every morph-bearing one
   gets the override and the others are skipped.
 - `motion.amp`, `motion.period_beats`, `motion.phase` clamp to the registry ranges and
-  write the oscillation's `OscMotion`. `motion.loop` and `motion.preset` are recognised
-  ids but exit 2 here: the document `OscMotion` carries no loop or preset name.
+  write the oscillation's `MotionSpec`; `motion.preset` selects the `MOTION_PRESETS`
+  preset by rounded index (`custom` keeps the document's own `tracks`). `motion.loop` is
+  recognised but exits 2: it is a preview loop length, not a document field.
 - `render` has no graph document and maps only its direct pipeline:
   `source.height`, `fit.margin`, `scan.order`, `scan.budget`, `scan.blank_samples`,
   `scan.blanking`, `scan.samples`; other ids exit 2 `not a render parameter`.

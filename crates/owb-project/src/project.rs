@@ -1623,8 +1623,8 @@ pub fn to_project_json(project: &Project) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::motion::{MotionPreset, MotionSpec};
     use crate::engine::ProjectEngine;
+    use crate::motion::{MotionPreset, MotionSpec};
     use crate::osc::{MotionMode, OscMotion};
     use owb_graph::Node;
 

@@ -521,8 +521,8 @@ mod tests {
     use owb_core::frame::Frame;
     use owb_graph::{Graph, Node};
     use owb_project::{
-        to_project_json, Cue, Ease, MotionMode, MotionSpec, OscLook, OscMotion, Oscillation, Project,
-        ProjectEngine, Transition, TransitionKind,
+        to_project_json, Cue, Ease, MotionMode, MotionSpec, OscLook, OscMotion, Oscillation,
+        Project, ProjectEngine, Transition, TransitionKind,
     };
     use owb_sim::render::save_png_rgb;
     use std::path::Path;

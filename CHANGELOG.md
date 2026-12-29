@@ -6,6 +6,24 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Custom motion tracks: the Motion Tracks sheet (issue #26)** — `custom` animation is now
+  editable in the GUI. Rack panel C gains a `Tracks…` key (`#rackMotionTracks`) that opens the
+  Motion Tracks sheet (`#motionDialog`): a track list, a per-track editor (target, KEYFRAMES /
+  LFO / ENVELOPE source, ADD / SET, amount / offset / period / phase, a curve LCD drawn with the
+  engine's own modulator math, draggable keyframe diamonds, click-the-lane to add / `⌫` to
+  remove, ease rocker, LFO shape rocker, envelope fields) and the `motion.tracks[i]` JSON as the
+  document stores it. Opened on a preset the list is that preset's read-only bundle from the new
+  `motion_preset_tracks` command (56 commands total) and `Copy to custom` materialises it.
+  Underneath, the `.osc` `motion` block and the `.owb` scene `motion` override are `MotionSpec`
+  (`preset`, `period_beats`, `amp`, `phase`, `tracks`; `loop` written only when `false`), a
+  legacy `{"mode": …}` block still parses (`spin → spin_z`), `TrackSource::Keyframes` serialises
+  its sorted points through `Keyframes::points` so a keyframe track round-trips,
+  `RackRequest.motion_tracks` / `RenderRequest.motion_tracks` carry `custom` tracks into
+  `rack_graph`, the preview and the render, and `--param motion.preset=<index>` selects a preset
+  on the CLI (`motion.loop` still exits 2). Verified in headless Chromium against `app/web` with
+  the mock Tauri bridge (boot → open the sheet → Add track → click the lane for a key → edit the
+  amount → Apply: the Rack request carries `motionTracks` with the edited keys and
+  `motion.preset` 13, no console errors, all three columns fit 1440×880).
 - **Live control recording and jack-bay scene firing (issue #24)** — the two live-path gaps
   named by `docs/architecture.md` §16.4 decision #23 (resolved: **explicit arm / record /
   disarm**). The app's live transport is now an `owb_project::ShowRuntime` (session + scene

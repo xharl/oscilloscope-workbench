@@ -144,7 +144,11 @@ impl MotionPreset {
     /// (`spin` → `spin_z`). An unknown label is `None`.
     pub fn parse(name: &str) -> Option<Self> {
         let label = name.trim().to_ascii_lowercase();
-        let label = if label == "spin" { "spin_z" } else { label.as_str() };
+        let label = if label == "spin" {
+            "spin_z"
+        } else {
+            label.as_str()
+        };
         let found = Self::labels().iter().find(|known| **known == label)?;
         Some(crate::rack::preset_for(found))
     }
