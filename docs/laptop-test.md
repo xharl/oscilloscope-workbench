@@ -139,8 +139,9 @@ modules (the deck pages beyond nine).
    `scan.samples` changes trace resolution; `order` and `budget` change the scan allocation.
 5. **Edit classes / fast seek.** Drag a signal knob (e.g. `ROTATE`): it prints immediately and
    the `MOD · SEEK` chip appears while the fast-seek frame is on screen; release/wait → the
-   exact frame replaces it and the chip clears. Edit a Look knob (`EXPOSURE`): no fast-seek,
-   one exact frame after the short coalescing window.
+   exact frame replaces it and the chip clears. Edit a Look knob (`EXPOSURE`): no fast-seek; a
+   drag coalesces for 30 ms while the knob is down, and the release renders one exact frame at
+   once.
 6. **G MIXER.** `SOURCE B` rocker `OFF │ FILE`; pick a stereo WAV bed; `A`/`B` gain knobs and
    `XFADE` change the readout (`A 1.000 · B 0.000`); `LAW` cycles `Linear · Equal pwr · Smooth`
    (the full names show in the LCD while editing). The `STREAM` source row is not offered yet —
@@ -338,8 +339,8 @@ Every image under `docs/images/` must be referenced by a doc: the set above plus
 - **One oscillation in Rack**: there is no `morph` node in the Rack graph; morph is a SEQ cue
   transition. Importing an `.osc` into an open project and opening an embedded oscillation
   from a SEQ cue module in the Rack editor are not wired.
-- **Paused look edit latency**: the 20 ms UI budget is missed in the headless measurement
-  (47.5 ms: 30 ms look coalescing + exact frame); signal-class fast-seek stays inside 40 ms.
+- **Paused look edit latency**: inside the 20 ms UI budget in the headless measurement after the
+  commit-path fix (15.1 ms median, p95 19.9 ms); signal-class fast-seek stays inside 40 ms.
 - **Render hardware** needs `ffmpeg` on `PATH` for the MP4; without it the sheet offers audio
   only. The mock harness proves the flow; the real encoder is HW6–HW9.
 - **Stage** is the window surface only: NDI/Spout and recording are later work; there are no

@@ -704,3 +704,36 @@ and stay inside 40 ms (28 ms here, 14.0–22.0 ms per drag in the 24-sample run)
 real backend, cpal output, MIDI input and a 512²-preview cadence are hardware checks for
 the laptop run; the per-frame budgets above are the front-end measurements the UI
 controls.
+
+---
+
+## GUI plate — paused look edit after the commit-path fix (Linux host, 2026-12-29)
+
+Same instrument as the 2026-12-27 section (static `app/web`, headless Chromium at 1440×880,
+mock Tauri bridge with synthetic preview frames, paused, 256² preview / 512² sim, scope look).
+Probe: one pointer drag on the plate knob (`#rackLookGrid [data-param="look.exposure"] .pl-knob`),
+stopwatch from the edit dispatch to the frame's readout update (`#mTotalMs` …) — the
+`perf/gui_profile.py::measure_paused_edit` gesture. Baseline is `baafa17`; the fix is #8 (a
+`look.*` edit coalesces only while its knob is under the pointer, and `noteParamCommit`
+flushes the queued `set_param`). Raw rows: `perf/results/gui/gui_profile.json`.
+
+| metric | budget | measured | ok |
+|---|---|---:|---|
+| paused exposure edit → frame, before (`baafa17`) | ≤ 20 ms | 37.7 ms median (n=24; 33.6–45.5) | **over** |
+| paused exposure edit → frame, after | ≤ 20 ms | **15.1 ms median** (n=48; p95 19.9; 3.6–20.6, one 43.4 ms host-load outlier) | yes |
+| paused rotate edit → frame, after | ≤ 40 ms (fast seek) | 17.0 ms median (n=8; 13.7–19.5) | yes |
+| layouts / style recalcs (4 s playback, after) | 0 / 0 per second | **0 / 0** | yes |
+
+**Reading.** Removing the 30 ms window from the committed path is most of the win: the
+unconditional `scheduleRender(30)` in `writeParam` applied to the LCD-entry, keyboard and
+pointer-up edits as well as to a drag, and the probe's pointer-up landed before the
+`requestAnimationFrame` flush of its last `pointermove`, so the row paid the 30 ms window
+plus a 0–16.7 ms rAF hop. With the window gated on `editState.knobDrag` and the commit
+flushing `paramWriteQueue`, the app-side path is ~2.5 ms to `preview_update` and ~1.5 ms from
+frame receipt to the readout; the rest of the 4–16 ms is the mock bridge's own frame-emission
+timer (`setTimeout(0)`, clamped to 4.2 ms after five nested timers in headless Chromium) and
+paint. A sample can still touch 20 ms when that timer aligns with a frame boundary (20.6 ms
+once in 48; the 43.4 ms sample ran while the host was loaded). Signal-class edits are
+untouched (17.0 ms after vs 16.7 ms before, inside 40 ms), and the steady-state DOM counters
+are unchanged (0 layouts / 0 recalcs per second). The real preview thread's composite time is
+the laptop run's number.

@@ -441,9 +441,10 @@ The docs map — every file in `docs/`:
   signal-class ids only (screen- and verb-class ids are refused) and CC 20–23 are reserved for
   the mixer; a loaded `.osc`/custom graph follows a CC on the audible play thread and the knob
   echo but the preview frame does not rebuild the custom graph — a custom graph is
-  preview-only: audible Play and the Rack render refuse it with an explicit message. The paused look-edit path is
-  over the 20 ms UI budget (47.5 ms in the headless mock: 30 ms look coalescing + exact frame);
-  signal-class edits stay inside the 40 ms fast-seek budget. `Export PNG` (E) writes the current
+  preview-only: audible Play and the Rack render refuse it with an explicit message. The paused
+  look-edit path is inside the 20 ms UI budget again (15.1 ms median, p95 19.9 ms in the headless
+  mock after the commit-path fix; the 30 ms coalescing window now applies only while a look knob
+  is dragged); signal-class edits stay inside the 40 ms fast-seek budget. `Export PNG` (E) writes the current
   frame; the **Render** sheet (R) writes a full-definition WAV and, with **Audio + video**, an
   MP4 of the same frames at 512²–4096² and 30/60/120 fps — that needs an `ffmpeg` on `PATH`
   (the sheet says so and offers audio only when it is missing), the same requirement as

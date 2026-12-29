@@ -235,9 +235,11 @@ cue's binding and the parts the Rack does not model (`camera`, `morph`, `notes`)
   from frame 0 mid-playback would stall the loop); paused, the exact frame follows the 300 ms
   idle window.
 - **Screen-class edits** (`look.*`, `look.kind`, `profile.kind`, `render.*`) never enter the
-  audio path: they are coalesced for 30 ms and then composited as **one exact frame** from the
-  current beam energy (no replay). The budget is 20 ms; the measured paused look edit in the
-  headless harness is over it (see *Profiling*).
+  audio path: they are composited as **one exact frame** from the current beam energy (no
+  replay). A `look.*` edit is coalesced for 30 ms only while its knob is under the pointer
+  (`editState.knobDrag`); a committed edit — pointer up, LCD entry, keyboard step — requests
+  the exact frame at once and flushes the queued `set_param` (issue #8). The budget is 20 ms;
+  the measured paused look edit in the headless harness is inside it (see *Profiling*).
 - **Exact replay gates**: `Export PNG`, the paused frame after playback, save and render never
   carry `fastSeek`; `exportPng()` first runs one `fastSeek: false` render when the last shown
   frame was a fast-seek frame.
@@ -755,18 +757,21 @@ look, 60 fps target, 4 s window; budgets are the plate's UI contracts (16.7 ms f
 | Bytes per frame | 262 144 (256² RGBA) | **262 144** | yes |
 | Layouts / style recalcs | 0 / 0 per second | **0.0 / 0.0** | yes |
 | TaskDuration | ≤ 10 % of a core at 60 fps | **3.44 %** (137.7 ms / 4.0 s) | yes |
-| Paused exposure edit → frame | ≤ 20 ms | **47.5 ms** (30 ms look coalescing + exact frame) | **over** |
+| Paused exposure edit → frame | ≤ 20 ms | **15.1 ms** median (n=48, p95 19.9 ms; re-measured 2026-12-29) | yes |
 | Paused rotate edit → frame | ≤ 40 ms (fast seek) | **28.0 ms** | yes |
 | Signal-class drag (`fit.margin`, 24 drags, all `fastSeek:true`) | ≤ 40 ms | medians **19.1 / 18.9 / 20.6 ms**, max **35.3 ms** | yes |
 | MIDI CC → visual | ≤ 2 frames (33 ms) | echo path verified in the harness (arc/value follow, `MOD · SEEK` clears 300 ms after the last echo); no numeric latency — no MIDI input port in the headless environment | n/a |
 | MIDI CC → audible | ≤ 1 audio block + 5 ms ramp | dry-run play thread only; hardware MIDI + audio check pending | n/a |
 
-**Reading.** The one over-budget row is the paused look edit: `writeParam` coalesces `look.*`
-for 30 ms before the exact frame, then the mock's 8 ms backend plus paint totals 47.5 ms in this
-run. Signal-class edits take the fast-seek path and stay inside 40 ms (28 ms here; 14.0–22.0 ms
-per drag in the 24-sample run). The real backend, cpal output, MIDI input and a 512²-preview
-cadence are hardware checks on the laptop run; the per-frame budgets above are the front-end
-measurements the UI controls.
+**Reading.** The paused look edit was over budget at 47.5 ms (`writeParam` coalesced `look.*`
+for 30 ms before the exact frame, then the mock's 8 ms backend plus paint); the 2026-12-29
+re-measure puts it at a **15.1 ms median** (n=48, p95 19.9 ms) after the commit-path fix — the
+window now applies only while the knob is dragged and a commit flushes the queued write
+(`perf/RESULTS.md` §*GUI plate — paused look edit after the commit-path fix*). Signal-class
+edits take the fast-seek path and stay inside 40 ms (28 ms here; 14.0–22.0 ms per drag in the
+24-sample run). The real backend, cpal output, MIDI input and a 512²-preview cadence are
+hardware checks on the laptop run; the per-frame budgets above are the front-end measurements
+the UI controls.
 
 ### Earlier profiling (2026-12-25, pre-plate desktop, for the record)
 
@@ -856,8 +861,10 @@ deleted only after every row had a new anchor.
   not rebuild the custom graph; a custom graph is preview-only (audible Play and the Rack render
   refuse it with an explicit message). Real-hardware MIDI-in latency and the `CC → audible`
   budget are not measured in the headless environment.
-- **Paused look-edit latency** is over the 20 ms UI budget (47.5 ms in the headless mock: 30 ms
-  look coalescing + exact frame). Fast-seek signal edits stay comfortably inside 40 ms.
+- **Paused look-edit latency** is inside the 20 ms UI budget after the commit-path fix (15.1 ms
+  median, p95 19.9 ms, headless mock; a sample can still touch 20 ms when the mock's
+  frame-emission timer aligns with a frame boundary). Fast-seek signal edits stay comfortably
+  inside 40 ms.
 - **Render hardware.** MP4 output needs `ffmpeg` on `PATH`; without it the sheet says so and
   offers audio only (same requirement as `owb project render --video`). The mock harness proves
   the job flow; the real ffmpeg WAV+MP4 at 1024²/2048²/4096² and 30/60/120 fps is the laptop
