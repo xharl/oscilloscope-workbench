@@ -111,6 +111,14 @@ target\release\owb.exe play hello.wav --device "Speakers (Realtek(R) Audio)" --t
   (`BufferSize::Fixed`, validated against what the device reports) and `--ring-ms <ms>` to size
   the SPSC ring (default: the device rate rounded up to a power of two — 682.7 ms at 48/96 kHz;
   the Rack play thread sizes its own ring from the frame instead, #35).
+- **The Rack negotiates the rate before it builds (issue #39).** The live play thread asks the
+  endpoint what rate it will accept (`CpalSink::negotiate_rate`) *before* it compiles a frame:
+  on an endpoint that only runs 48 kHz the 96 kHz / 1600-sample request becomes 48 kHz / 800
+  (`N = fs_device / fps`, the same 60 fps), the scan and its filters are built at the device's
+  rate, and the sink opens at that exact rate — no producer-side resampling behind the scan.
+  `rack_play_status.requestedFs` / `rateFallback` and the audio line
+  (`· 48 kHz device (96 kHz requested)`) say when the device took a fallback. Only a caller
+  whose frames are fixed at another rate (a WAV through `owb play`) still resamples.
 - **Shared mode resamples and can skew L/R** through the Windows mixer APO chain. A phase-exact
   trace wants an exclusive-mode sink or ASIO (`docs/architecture.md` §2 error budget #1 and §15);
   the cpal sink is shared-mode only and has no exclusive-mode switch (#41), so for measurement

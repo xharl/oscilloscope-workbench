@@ -28,13 +28,29 @@
 //! document saved muted starts muted).
 //!
 //! `rack_play_status` returns [`RackPlayStatus`]: `running`, `muted`, `dry`, `device`,
-//! `fs`, `n`, `fps`, `frame` (the last rendered absolute frame index), `frames` (frames
+//! `fs`, `n`, `fps`, `requestedFs` (the rate the snapshot asked for; `fs` differs from
+//! it after a device-rate fallback), `rateFallback` (true when the device runs a
+//! fallback rate), `frame` (the last rendered absolute frame index), `frames` (frames
 //! rendered since start), `bufferedMs` (device ring fill), `latencyMs` (estimated output
 //! latency: ring fill + the device's own lead from `OutputCallbackInfo`), `dropouts`
 //! (frames the sink refused), `underruns` (device underrun samples), `error` (a run that
 //! ended by itself) and the `mix` echo (`source`, `gainA` / `gainB` in dB, `xfade`, `law`,
 //! `file`, `device`, `bufferedMs`, `underruns`, `overruns`, `deviceRate`,
 //! `deviceChannels`, `deviceNote`).
+//!
+//! # Rate negotiation: settle the device rate before the frame is built
+//!
+//! `rack_play_start` asks the output device what rate it will accept for the request's
+//! `fs` ([`CpalSink::negotiate_rate`]) **before** the [`RackRunner`] builds a frame
+//! (issue #39). A 96 kHz request on a 48 kHz device is retargeted to the device's rate
+//! with the frame rate preserved — `N = round(fs_device / fps)`, the scan and any
+//! rate-derived filter built at the real rate — and the sink opens at that exact rate:
+//! the producer-side resampler is not in the live path, so the frame that reaches the
+//! DAC is the frame the budget was computed for. `status.fs` / `n` / `fps` report the
+//! stream's real geometry, `status.requestedFs` the requested rate and
+//! `status.rateFallback` says the two differ. Every `rack_play_update` snapshot is
+//! retargeted the same way, so a mid-run edit cannot move the stream back to a rate
+//! the device would have to resample.
 //!
 //! # Latency: the ring is paced on its fill, not on a wall clock
 //!
@@ -216,6 +232,15 @@ pub struct RackPlayStatus {
     pub n: u32,
     /// Frame rate of the loop (`fs / n`), frames per second.
     pub fps: f64,
+    /// The rate the latest request asked for, Hz. Equals `fs` unless the output
+    /// device took a fallback rate (issue #39): the stream is then built at the
+    /// device's rate (`fs`) with the same frame rate.
+    pub requested_fs: f64,
+    /// `true` when the output device runs at a fallback rate: the frames are built at
+    /// the device's real rate (`fs`, `N = fs_device / fps`, filters at the real rate)
+    /// instead of the requested one — no producer-side resampling. The audio line and
+    /// the status carry the note.
+    pub rate_fallback: bool,
     /// The last rendered absolute frame index (the start frame before the first frame).
     pub frame: u64,
     /// Frames rendered since the run started.
@@ -248,6 +273,8 @@ impl Default for RackPlayStatus {
             fs: 0.0,
             n: 0,
             fps: 0.0,
+            requested_fs: 0.0,
+            rate_fallback: false,
             frame: 0,
             frames: 0,
             buffered_ms: 0.0,
@@ -359,6 +386,105 @@ fn mix_echo(request: &RackRequest, values: &BTreeMap<String, f64>) -> RackPlayMi
     }
 }
 
+/// One registry id's resolved value: the entry in `values`, or the spec default when
+/// the key is absent, clamped through the spec (`owb_params::resolve`).
+fn registry_value(values: &BTreeMap<String, f64>, id: &str) -> f64 {
+    let table = owb_params::table::registry();
+    let Some(spec) = table.get(id) else {
+        return values.get(id).copied().unwrap_or(0.0);
+    };
+    let raw = values.get(id).copied().unwrap_or(spec.default);
+    owb_params::resolve(spec, raw)
+}
+
+/// Retarget a Rack snapshot to the output device's rate without changing its frame
+/// rate (issue #39).
+///
+/// The frame rate is what the run promises (`fps = fs / n`): the loop pitch and the
+/// motion timing are `fs / n`, so the budget is rescaled to
+/// `N = round(fs_device / fps)` — the scan, the frame context and any rate-derived
+/// filter then run at the rate the DAC plays instead of at the rate the webview asked
+/// for, and the sink needs no producer-side conversion. `scan.samples` is a pin: when
+/// the snapshot pins it (>= 1) the pinned budget is rescaled too, like the `samples`
+/// fallback.
+///
+/// A snapshot whose `fs` or `n` is unusable is returned unchanged — the runner's own
+/// validation refuses it with its usual message.
+fn retarget_to_rate(mut request: RackRequest, device_rate: f64) -> RackRequest {
+    let n = frame_samples(&request);
+    if n == 0
+        || !request.fs.is_finite()
+        || request.fs <= 0.0
+        || !device_rate.is_finite()
+        || device_rate <= 0.0
+    {
+        return request;
+    }
+    let fps = request.fs / f64::from(n);
+    if !(fps.is_finite() && fps > 0.0) {
+        return request;
+    }
+    let scaled = (device_rate / fps).round();
+    if !(scaled >= 1.0 && scaled <= f64::from(u32::MAX)) {
+        return request;
+    }
+    let scaled = scaled as u32;
+    if registry_value(&request.values, "scan.samples") >= 1.0 {
+        request
+            .values
+            .insert("scan.samples".to_string(), f64::from(scaled));
+    }
+    request.samples = scaled;
+    request.fs = device_rate;
+    request
+}
+
+/// Negotiate the output rate of a live Rack run **before** its frame stream is built
+/// (issue #39): ask the selected output device (without opening it) what rate it will
+/// accept for the request's `fs`, then retarget the request to that rate with the same
+/// frame rate ([`retarget_to_rate`]).
+///
+/// Returns the request to build from and the pinned device rate (`None` in dry mode:
+/// there is no device and nothing to negotiate). On a device that cannot run the
+/// requested rate this is the difference between a frame built for the device (800
+/// samples at 48 kHz, 60 fps) and a 96 kHz frame the sink resamples behind a 24 kHz
+/// anti-alias filter. The error names the device and the rate, like `open`.
+fn negotiate_run_rate(
+    request: RackRequest,
+    options: &RackPlayOptions,
+) -> Result<(RackRequest, Option<f64>), String> {
+    if options.dry {
+        return Ok((request, None));
+    }
+    if !request.fs.is_finite() || request.fs <= 0.0 {
+        return Err(format!(
+            "rack: sample rate fs must be finite and > 0, got {}",
+            request.fs
+        ));
+    }
+    let device = options
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty());
+    let label = match device {
+        Some(device) => format!("device {device:?}"),
+        None => "the default output device".to_string(),
+    };
+    let mut probe = CpalSink::new();
+    if let Some(device) = device {
+        probe = probe.with_device(device.to_string());
+    }
+    let choice = probe.negotiate_rate(request.fs).map_err(|err| {
+        format!(
+            "rack: cannot open audio output at {} Hz stereo on {label}: {err}",
+            request.fs
+        )
+    })?;
+    let rate = f64::from(choice.device);
+    Ok((retarget_to_rate(request, rate), Some(rate)))
+}
+
 // ---------------------------------------------------------------------------
 // The frame loop core (deterministic, no device, no thread)
 
@@ -370,8 +496,17 @@ pub(crate) struct RackRunner {
     request: RackRequest,
     /// Samples per frame of the current snapshot (`frame_samples`).
     n: u32,
-    /// Sample rate of the frame stream, Hz (`request.fs`).
+    /// Sample rate of the frame stream, Hz (`request.fs`; the negotiated output rate
+    /// after a rate fallback — issue #39).
     fs: f64,
+    /// The output rate a live run negotiated before its frame stream was built, Hz
+    /// (`None` in dry mode / for a device-less run). Every adopted snapshot is
+    /// retargeted to it ([`retarget_to_rate`]) so an update never moves the stream
+    /// back to a rate the device would have to resample.
+    device_rate: Option<f64>,
+    /// The rate the latest snapshot asked for, before the retarget (what
+    /// [`RackPlayStatus::requested_fs`] reports).
+    requested_fs: f64,
     /// Next absolute frame index to render.
     next_frame: u64,
     /// Last rendered absolute frame index (the start frame before the first frame).
@@ -433,7 +568,7 @@ impl RackRunner {
         from_frame: u64,
         cc: Option<CcRuntime>,
     ) -> Result<Self, String> {
-        Self::prepare_full(request, from_frame, cc, None, None)
+        Self::prepare_at(request, from_frame, cc, None, None, None)
     }
 
     /// [`RackRunner::prepare`] with a test-injected scripted capture (`source = stream`
@@ -446,15 +581,21 @@ impl RackRunner {
         capture: Option<CaptureSource>,
         live: Option<LiveFrameSlot>,
     ) -> Result<Self, String> {
-        Self::prepare_full(request, from_frame, None, capture, live)
+        Self::prepare_at(request, from_frame, None, capture, live, None)
     }
 
-    fn prepare_full(
+    /// [`RackRunner::prepare_with_capture`] pinned to a negotiated output rate
+    /// (`device_rate`): the live thread resolves the device's rate before building the
+    /// stream (issue #39) and passes it here, so the first snapshot and every later one
+    /// are retargeted to the rate the DAC plays instead of the rate the webview asked
+    /// for.
+    fn prepare_at(
         request: RackRequest,
         from_frame: u64,
         cc: Option<CcRuntime>,
         capture: Option<CaptureSource>,
         live: Option<LiveFrameSlot>,
+        device_rate: Option<f64>,
     ) -> Result<Self, String> {
         let muted = request.mix.as_ref().is_some_and(|mix| mix.mute);
         let capture_locked = capture.is_some();
@@ -462,6 +603,8 @@ impl RackRunner {
             request: request.clone(),
             n: 0,
             fs: 0.0,
+            device_rate,
+            requested_fs: 0.0,
             next_frame: from_frame,
             last_frame: from_frame,
             frames: 0,
@@ -512,6 +655,15 @@ impl RackRunner {
     }
 
     fn adopt(&mut self, request: RackRequest) -> Result<(), String> {
+        let requested_fs = request.fs;
+        // Issue #39: a live run is pinned to the output rate negotiated before its
+        // stream was built; every snapshot is retargeted to it (`N = fs_device / fps`)
+        // so an update never moves the stream back to a rate the device would have to
+        // resample.
+        let request = match self.device_rate {
+            Some(rate) => retarget_to_rate(request, rate),
+            None => request,
+        };
         let fs = request.fs;
         if !fs.is_finite() || fs <= 0.0 {
             return Err(format!(
@@ -583,6 +735,7 @@ impl RackRunner {
         let fs_changed = (self.fs - fs).abs() > 1.0e-9;
         self.n = n;
         self.fs = fs;
+        self.requested_fs = requested_fs;
         self.source = source;
         self.mix_file = mix_file;
         self.mix_device = mix_device;
@@ -703,6 +856,13 @@ impl RackRunner {
         } else {
             0.0
         }
+    }
+
+    /// `true` when the output device runs at a fallback rate: the stream is built at
+    /// `fs` (the negotiated device rate) while the snapshot asked for `requested_fs`
+    /// (issue #39). `false` in dry mode and when the device took the requested rate.
+    fn rate_fallback(&self) -> bool {
+        self.device_rate.is_some() && (self.fs - self.requested_fs).abs() > 1.0e-9
     }
 }
 
@@ -879,6 +1039,16 @@ fn open_sink(fs: f64, n: u32, options: &RackPlayOptions) -> Result<RackSink, Str
             "rack: cannot open audio output at {fs} Hz stereo on {label}: {err}"
         ));
     }
+    // The run negotiated its rate before building (issue #39): an open that still
+    // needs the producer-side converter means the device's offer changed between the
+    // negotiation and the open. Refuse loudly instead of playing a resampled frame.
+    if sink.resampled() {
+        return Err(format!(
+            "rack: the output device runs at {} Hz after {fs} Hz was negotiated (the \
+             device's rate offer changed?); start the run again",
+            sink.sample_rate()
+        ));
+    }
     // A frame that does not fit whole in the ring is refused here, naming both
     // numbers, instead of failing on frame k behind the 5 s drain watchdog.
     let need = sink.slots_for(n as usize);
@@ -963,6 +1133,8 @@ fn runner_status(
         fs: runner.fs,
         n: runner.n,
         fps: runner.fps(),
+        requested_fs: runner.requested_fs,
+        rate_fallback: runner.rate_fallback(),
         frame: runner.last_frame,
         frames: runner.frames,
         buffered_ms,
@@ -987,14 +1159,31 @@ fn rack_play_thread(
 ) {
     let from_frame = options.from_frame.unwrap_or(0);
     live.clear();
-    let mut runner =
-        match RackRunner::prepare_full(request, from_frame, cc, None, Some(live.clone())) {
-            Ok(runner) => runner,
-            Err(err) => {
-                let _ = ready.send(Err(err));
-                return;
-            }
-        };
+    // Issue #39: negotiate the output device's rate *before* building the frame
+    // stream. The frames are then scanned at the rate the device plays
+    // (`N = fs_device / fps`) and the sink opens at that exact rate — the producer-side
+    // resampler is left for a device that refuses what it reported.
+    let (request, device_rate) = match negotiate_run_rate(request, &options) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
+    let mut runner = match RackRunner::prepare_at(
+        request,
+        from_frame,
+        cc,
+        None,
+        Some(live.clone()),
+        device_rate,
+    ) {
+        Ok(runner) => runner,
+        Err(err) => {
+            let _ = ready.send(Err(err));
+            return;
+        }
+    };
     let mut sink = match open_sink(runner.fs, runner.n, &options) {
         Ok(sink) => sink,
         Err(err) => {
@@ -1706,6 +1895,108 @@ mod tests {
             .err()
             .expect("an empty text source is refused");
         assert!(err.contains("text source is empty"), "{err}");
+    }
+
+    /// Issue #39: a 96 kHz request on a 48 kHz device is retargeted before the stream
+    /// is built — fs becomes 48 kHz, the budget `N = fs_device / fps` halves with the
+    /// rate and the frame rate `fs / n` stays what the request asked for — instead of
+    /// a 96 kHz frame the sink would resample behind a 24 kHz anti-alias filter.
+    #[test]
+    fn rate_fallback_retargets_a_96k_request_to_a_48k_device() {
+        // The test request is `N` samples at `FS` Hz: `fps = FS / N`.
+        let req = request(base_values(), None);
+        assert_eq!(req.fs, FS);
+        assert_eq!(frame_samples(&req), N);
+        let fps = FS / f64::from(N);
+
+        // Dry mode has no device: nothing is negotiated and the request is untouched.
+        let (dry_req, dry_rate) = negotiate_run_rate(
+            req.clone(),
+            &RackPlayOptions {
+                dry: true,
+                ..RackPlayOptions::default()
+            },
+        )
+        .expect("dry negotiation");
+        assert_eq!(dry_rate, None);
+        assert_eq!(dry_req.fs, FS);
+        assert_eq!(frame_samples(&dry_req), N);
+
+        // 96 kHz asked for, 48 kHz device (half the rate): same fps, N = fs_device /
+        // fps = N / 2.
+        let rt = retarget_to_rate(req.clone(), 48_000.0);
+        assert_eq!(rt.fs, 48_000.0);
+        assert_eq!(frame_samples(&rt), N / 2);
+        assert!((rt.fs / f64::from(frame_samples(&rt)) - fps).abs() < 1e-9);
+
+        // A pinned scan.samples is a budget at the requested rate too: rescaled with it.
+        let mut pinned = req.clone();
+        pinned.values.insert("scan.samples".into(), f64::from(N));
+        let rt = retarget_to_rate(pinned, 48_000.0);
+        assert_eq!(rt.fs, 48_000.0);
+        assert_eq!(registry_value(&rt.values, "scan.samples"), f64::from(N / 2));
+        assert_eq!(frame_samples(&rt), N / 2);
+
+        // A device that takes the requested rate leaves the request unchanged.
+        let rt = retarget_to_rate(req, FS);
+        assert_eq!(rt.fs, FS);
+        assert_eq!(frame_samples(&rt), N);
+    }
+
+    /// The runner pinned to the negotiated 48 kHz rate builds `N / 2`-sample frames at
+    /// the request's fps — the scan's own `n` and `FrameCtx.fs` are the device's, not
+    /// 96 kHz — and the status reports the fallback (`requestedFs` `FS`,
+    /// `rateFallback` true). An update that still says 96 kHz / `N` is retargeted
+    /// again.
+    #[test]
+    fn runner_pinned_to_a_48k_device_builds_device_rate_frames_and_reports_it() {
+        let req = request(base_values(), None);
+        let fps = FS / f64::from(N);
+        let mut runner = RackRunner::prepare_at(req.clone(), 0, None, None, None, Some(48_000.0))
+            .expect("the pinned run prepares");
+        assert_eq!(runner.fs, 48_000.0);
+        assert_eq!(runner.n, N / 2);
+        assert_eq!(runner.requested_fs, FS);
+        assert!((runner.fps() - fps).abs() < 1e-9);
+        assert!(runner.rate_fallback());
+
+        let frame = runner.next_frame().expect("frame 0 renders");
+        assert_eq!(frame.n, N / 2, "the scan built the device-rate budget");
+        let status = runner_status(
+            &runner,
+            true,
+            false,
+            Some("dev".into()),
+            0.0,
+            0.0,
+            0,
+            0,
+            None,
+        );
+        assert_eq!(status.fs, 48_000.0);
+        assert_eq!(status.n, N / 2);
+        assert_eq!(status.requested_fs, FS);
+        assert!(status.rate_fallback);
+        assert!((status.fps - fps).abs() < 1e-9);
+
+        // An update still carrying 96 kHz / `N` stays at the device rate.
+        let mut edited = req;
+        edited.values.insert("xform.tx".into(), 0.25);
+        runner.update(edited).expect("the update is adopted");
+        assert_eq!(runner.fs, 48_000.0);
+        assert_eq!(runner.n, N / 2);
+        let frame = runner.next_frame().expect("frame 1 renders");
+        assert_eq!(frame.n, N / 2);
+
+        // A run at the requested rate is not a fallback.
+        let at_rate =
+            RackRunner::prepare_at(request(base_values(), None), 0, None, None, None, Some(FS))
+                .expect("the 96 kHz run prepares");
+        assert!(!at_rate.rate_fallback());
+        let status = runner_status(&at_rate, true, false, None, 0.0, 0.0, 0, 0, None);
+        assert_eq!(status.requested_fs, FS);
+        assert!(!status.rate_fallback);
+        assert_eq!(status.n, N);
     }
 
     /// The dry thread end to end: start from a frame, update mid-run, mute/un-mute, stop

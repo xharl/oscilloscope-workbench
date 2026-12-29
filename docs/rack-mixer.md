@@ -224,11 +224,13 @@ thread "owb-rack-play" (started by Play, stopped by Pause):
   5 ms `RampedGains` ramp; a change of `values` or `source` recompiles the graph, a change
   of gain/fader/law only never recompiles.
 - **Status** (`rack_play_status`, polled ~15 Hz like `live_status`):
-  `{ running, muted, device, fs, n, fps, frames, underruns, error,
+  `{ running, muted, device, fs, n, fps, requestedFs, rateFallback, frames, underruns, error,
      mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns,
             deviceRate, deviceChannels, deviceNote } }` — the capture fields are `None`/0
   without a stream; `device` is the id the capture is open on and `deviceNote` carries the D7
-  fallback or a stream error.
+  fallback or a stream error. `requestedFs` is the rate the snapshot asked for; when the output
+  device runs a fallback rate (`rateFallback`), `fs` / `n` / `fps` describe the stream built at
+  the device's rate (`N = fs_device / fps`: 800 at 48 kHz for the 96 kHz / 1600 request, #39).
 - **While paused**: no audio thread, no capture; the preview renders on its own timer as
   today and `Preview` is generator-only or file-mixed (§4).
 - **Loop**: frames run `k = 0, 1, 2, …` continuously (the Rack has no stop bar); the

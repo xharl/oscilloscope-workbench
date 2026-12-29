@@ -211,7 +211,8 @@ drops the binding (`state.rackOsc = null`).
   `#rackMixXfadeRead`, `#rackMixLawLegend` (`Linear · Equal pwr · Smooth`), the monitor mute
   key (`#rackMuteKey` + `M`), and the audio line (`#rackAudioLine`: `audio: preview only · <fps>
   fps` paused, `audio: <device> · <fps> fps · <ms> ms` playing — the `· <ms> ms` latency term
-  appears once `rack_play_status.latencyMs` is nonzero —, `muted`, or `preview only — <error>`;
+  appears once `rack_play_status.latencyMs` is nonzero, and a device that took a fallback rate
+  appends `· <fs> device (<requestedFs> requested)` (#39) —, `muted`, or `preview only — <error>`;
   the device name, underruns and any rejected-update error ride the line's title and
   `rack_play_status`). The mix block is saved with the `.osc`, applied by the Rack play thread
   and the offline Rack render, and `source = stream` is captured live (`owb-audio::capture`)
@@ -635,7 +636,7 @@ unchanged, the other 22 are additive.
 | `rack_play_update` | `{ request: RackRequest }` → `RackPlayStatus`; coalesced snapshot update while playing. |
 | `rack_play_mute` | `{ muted: boolean }` → `RackPlayStatus`; live mute via the 5 ms ramp. |
 | `rack_play_stop` | no args → `Result<RackPlayStatus, String>`; stops and joins the thread. |
-| `rack_play_status` | no args → `RackPlayStatus { running, muted, dry, device, fs, n, fps, frame, frames, bufferedMs, latencyMs, dropouts, underruns, error, mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } … }`; `bufferedMs` is the ring fill and `latencyMs` the estimate (fill + the device lead); the audio line and drawer poll it. |
+| `rack_play_status` | no args → `RackPlayStatus { running, muted, dry, device, fs, n, fps, requestedFs, rateFallback, frame, frames, bufferedMs, latencyMs, dropouts, underruns, error, mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } … }`; `bufferedMs` is the ring fill and `latencyMs` the estimate (fill + the device lead); `requestedFs` is the rate the snapshot asked for and `rateFallback` says the device runs a fallback rate (`fs` / `n` / `fps` then describe the stream built at the device's rate, #39); the audio line and drawer poll it. |
 | `set_fullscreen` | `{ fullscreen: boolean }` → `boolean` (the state set on the `main` webview window); error `main window not found` or `fullscreen: …`. |
 | `render_capabilities` | no args → `{ ffmpeg: boolean }` — whether an `ffmpeg` on `PATH` answers `-version`; checked when the Render sheet opens. |
 | `render_start` | `{ job: RenderJob }` → job id (`u64`). One `RenderJob`, tag `kind` with `deny_unknown_fields`: `{kind:'project', path, wav?, video?, png?, beat, res, fps, look, music?, mixShape?, mixMusic?}` or `{kind:'rack', request: RackRequest, frames, res, fps, look, profile, exposure?, bloom?, halo?, persistence?, wav?, video?}`. One job at a time; `fps` becomes the stream rate (`fps × samples per frame`: the document's budget, or the Rack `scan.samples`/`samples`) before the worker starts; the render runs on a cancel-flag thread. |
@@ -921,7 +922,13 @@ deleted only after every row had a new anchor.
   output device in the headless environment — laptop row HW18 reads it), underruns are still one
   counter covering startup, drain and xruns (#49), and the library's 682.7 ms default ring stays
   for the ring-paced callers (`owb play`, `owb project play`, the SEQ live transport, which keep
-  the wall-clock lead). On Windows the sink is WASAPI shared-mode only (#41).
+  the wall-clock lead). The output **rate** is settled before the frame is built (#39):
+  `rack_play_start` asks the device (`CpalSink::negotiate_rate`) and a device that only runs
+  48 kHz retargets the 96 kHz / 1600-sample request to 48 kHz / 800 (`N = fs_device / fps`, the
+  same 60 fps) before the runner compiles, so the sink opens at that exact rate and no
+  producer-side converter sits behind the scan; `rack_play_status.fs` / `n` / `fps` report the
+  device-rate stream, `requestedFs` the request and `rateFallback` the difference. On Windows the
+  sink is WASAPI shared-mode only (#41).
 - **Preview transport allows one frame in flight** and pays an ack round trip per frame, so play
   mode cannot beat `1/(render + transport + ack)` (#50). The profiling table above was measured
   against the mock bridge and does not exercise that path.
