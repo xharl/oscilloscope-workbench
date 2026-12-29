@@ -64,6 +64,14 @@ impl Keyframes {
         Self { points: collapsed }
     }
 
+    /// The keyframe points in evaluation order (sorted by `t`, equal times collapsed).
+    ///
+    /// Read access for document serialisation: a `.osc` / `.owb` motion track persists
+    /// the same points the value query runs on, so a saved track redraws the same curve.
+    pub fn points(&self) -> &[Keyframe] {
+        &self.points
+    }
+
     /// Value of the curve at `t`.
     ///
     /// Non-finite times are not comparable with the keyframes: `+-inf` clamp to the

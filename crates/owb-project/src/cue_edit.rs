@@ -15,7 +15,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::osc::{OscLook, OscMotion, Oscillation};
+use crate::motion::MotionSpec;
+use crate::osc::{OscLook, Oscillation};
 use crate::project::{Cue, Ease, Project, Scene, Transition, TransitionKind, TriggerAction};
 
 /// The index of the scene called `name`, or an error naming the scene.
@@ -308,7 +309,7 @@ impl Project {
     pub fn set_scene_motion(
         &mut self,
         name: &str,
-        motion: Option<OscMotion>,
+        motion: Option<MotionSpec>,
     ) -> Result<(), String> {
         let index = scene_index(self, name)?;
         let mut next = self.clone();
@@ -358,6 +359,7 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::osc::OscMotion;
     use crate::osc::{MotionMode, OscMix, Oscillation};
     use crate::project::{
         parse_project, to_project_json, ParamAction, ProjectSettings, Trigger, TriggerOn,
@@ -752,18 +754,16 @@ mod tests {
 
         // Motion and look overrides set and clear; invalid values are refused naming the
         // scene and the field, leaving the scene unchanged.
-        let sway = OscMotion {
+        let sway = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.2,
             phase: 0.0,
-        };
-        p.set_scene_motion("warm", Some(sway)).unwrap();
+        });
+        p.set_scene_motion("warm", Some(sway.clone())).unwrap();
         assert_eq!(p.scenes[1].motion, Some(sway));
-        let bad = OscMotion {
-            period_beats: 0.0,
-            ..sway
-        };
+        let mut bad = sway.clone();
+        bad.period_beats = 0.0;
         let err = p.set_scene_motion("warm", Some(bad)).unwrap_err();
         assert!(
             err.contains("warm") && err.contains("period_beats"),
@@ -857,12 +857,12 @@ mod tests {
         .unwrap();
         p.set_scene_motion(
             "intro",
-            Some(OscMotion {
+            Some(MotionSpec::from_legacy(OscMotion {
                 mode: MotionMode::Pulse,
                 period_beats: 2.0,
                 amp: 0.15,
                 phase: 0.0,
-            }),
+            })),
         )
         .unwrap();
         p.ensure_scene("outro", Some("c")).unwrap();

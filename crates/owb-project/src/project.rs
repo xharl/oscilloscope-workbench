@@ -71,7 +71,8 @@ use owb_control::clock::{MAX_BPM, MIN_BPM};
 use owb_graph::{Graph, Registry};
 use serde::{Deserialize, Serialize};
 
-use crate::osc::{MixSource, OscLook, OscMotion, Oscillation};
+use crate::motion::MotionSpec;
+use crate::osc::{MixSource, OscLook, Oscillation};
 use crate::session::Quantise;
 
 /// Format tag written into every `.owb` file.
@@ -225,9 +226,10 @@ pub struct Scene {
     /// Tube override for the scene's oscillation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<OscLook>,
-    /// Beat-driven motion override for the scene's oscillation.
+    /// Beat-driven motion override for the scene's oscillation ([`MotionSpec`]: a preset
+    /// block, or `preset = custom` with the scene's own tracks).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub motion: Option<OscMotion>,
+    pub motion: Option<MotionSpec>,
 }
 
 impl Scene {
@@ -1621,6 +1623,7 @@ pub fn to_project_json(project: &Project) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{MotionPreset, MotionSpec};
     use crate::engine::ProjectEngine;
     use crate::osc::{MotionMode, OscMotion};
     use owb_graph::Node;
@@ -1865,7 +1868,7 @@ mod tests {
         assert_eq!(project.cues[0].transition, Transition::cut());
         assert!(project.cues[0].transition.is_cut());
         assert_eq!(project.triggers.len(), 0);
-        assert_eq!(project.oscillations[0].motion, OscMotion::default());
+        assert_eq!(project.oscillations[0].motion, MotionSpec::default());
     }
 
     #[test]
@@ -2233,12 +2236,12 @@ mod tests {
             exposure: 2.0,
             ..OscLook::default()
         });
-        intro.motion = Some(OscMotion {
+        intro.motion = Some(MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.2,
             phase: 0.0,
-        });
+        }));
         p.scenes = vec![intro, Scene::new("silent")];
         p.cues[1] = cue("verse", 32.0, morph(4.0)).with_scene("intro");
         p.triggers.push(Trigger::new(
@@ -2271,7 +2274,7 @@ mod tests {
         assert_eq!(ids, ["look.exposure", "warp.amount"]);
         assert_eq!(intro.look.unwrap().exposure, 2.0);
         assert_eq!(intro.look.unwrap().bloom, OscLook::default().bloom);
-        assert_eq!(intro.motion.unwrap().mode, MotionMode::Sway);
+        assert_eq!(intro.motion.clone().unwrap().preset, MotionPreset::Sway);
     }
 
     #[test]
@@ -2385,12 +2388,12 @@ mod tests {
         );
 
         let mut p = scene_project();
-        p.scenes[0].motion = Some(OscMotion {
+        p.scenes[0].motion = Some(MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 0.0,
             amp: 0.1,
             phase: 0.0,
-        });
+        }));
         let err = p.validate().unwrap_err();
         assert!(
             err.contains("scene 0") && err.contains("period_beats"),

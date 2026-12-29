@@ -60,11 +60,12 @@
 //!
 //! # Serialisation
 //!
-//! `MotionSpec` serialises `preset` (canonical), `period_beats`, `amp`, `phase`, `loop`,
-//! and `tracks`; `legacy_mode` is never written back (legacy `mode` documents map to the
-//! canonical preset on read). `Keyframes` keeps its points private in
-//! `owb_control::modulate` and has no serde support, so `TrackSource::Keyframes` currently
-//! serialises an empty point list; `Lfo` and `Envelope` round-trip exactly.
+//! `MotionSpec` serialises `preset` (canonical), `period_beats`, `amp`, `phase`, `tracks`
+//! and — only when it is `false` — `loop`; `legacy_mode` is never written back (legacy
+//! `mode` documents map to the canonical preset on read). A `TrackSource` serialises as
+//! `{"kind": ...}`: `lfo` and `envelope` with their own fields, `keyframes` with the
+//! sorted `points` list read back through `Keyframes::points` (`t`, `value`, `ease`), so a
+//! keyframe track round-trips to the curve it renders.
 
 use owb_control::modulate::{Ease, Envelope, Keyframe, Keyframes, Lfo, LfoShape};
 use serde::ser::SerializeStruct;
@@ -108,6 +109,60 @@ pub enum MotionPreset {
 }
 
 /// How a track combines its source with the parameter base.
+impl MotionPreset {
+    /// The preset's registry label (`MOTION_PRESETS` spelling): `off`, `sway`, `spin_x`,
+    /// `spin_y`, `spin_z`, `tumble`, `orbit`, `bob`, `pulse`, `roll`, `flip_x`, `flip_y`,
+    /// `wobble`, `custom`.
+    ///
+    /// This is the document spelling: `motion.preset` in a `.osc` / `.owb` motion block
+    /// uses the label, and the Rack's discrete selector resolves the same names.
+    pub const fn label(self) -> &'static str {
+        match self {
+            MotionPreset::Off => "off",
+            MotionPreset::Sway => "sway",
+            MotionPreset::SpinX => "spin_x",
+            MotionPreset::SpinY => "spin_y",
+            MotionPreset::SpinZ => "spin_z",
+            MotionPreset::Tumble => "tumble",
+            MotionPreset::Orbit => "orbit",
+            MotionPreset::Bob => "bob",
+            MotionPreset::Pulse => "pulse",
+            MotionPreset::Roll => "roll",
+            MotionPreset::FlipX => "flip_x",
+            MotionPreset::FlipY => "flip_y",
+            MotionPreset::Wobble => "wobble",
+            MotionPreset::Custom => "custom",
+        }
+    }
+
+    /// Every preset label in registry order (`MOTION_PRESETS`, index 0 = `off`).
+    pub fn labels() -> &'static [&'static str] {
+        &owb_params::table::MOTION_PRESETS
+    }
+
+    /// Resolve a preset label (`spin_x`, `custom`, …) or the legacy four-mode spelling
+    /// (`spin` → `spin_z`). An unknown label is `None`.
+    pub fn parse(name: &str) -> Option<Self> {
+        let label = name.trim().to_ascii_lowercase();
+        let label = if label == "spin" { "spin_z" } else { label.as_str() };
+        let found = Self::labels().iter().find(|known| **known == label)?;
+        Some(crate::rack::preset_for(found))
+    }
+
+    /// The preset for a `motion.preset` registry value: the rounded index into
+    /// `MOTION_PRESETS`, clamped; a non-finite value is `off`.
+    pub fn from_registry_index(value: f64) -> Self {
+        let labels = Self::labels();
+        let last = labels.len() - 1;
+        let index = if value.is_finite() {
+            value.round().clamp(0.0, last as f64) as usize
+        } else {
+            0
+        };
+        crate::rack::preset_for(labels[index])
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TrackMode {
@@ -216,6 +271,12 @@ pub struct MotionSpec {
     pub legacy_mode: Option<LegacyMode>,
 }
 
+impl From<OscMotion> for MotionSpec {
+    fn from(motion: OscMotion) -> Self {
+        Self::from_legacy(motion)
+    }
+}
+
 fn default_period_beats() -> f64 {
     2.0
 }
@@ -243,12 +304,17 @@ impl Serialize for MotionSpec {
     where
         S: Serializer,
     {
-        let mut state = serializer.serialize_struct("MotionSpec", 6)?;
+        // `loop` is omitted when it is the default (true): a document that never set it
+        // keeps the canonical five-key shape.
+        let fields = if self.loop_ { 5 } else { 6 };
+        let mut state = serializer.serialize_struct("MotionSpec", fields)?;
         state.serialize_field("preset", &self.preset)?;
         state.serialize_field("period_beats", &self.period_beats)?;
         state.serialize_field("amp", &self.amp)?;
         state.serialize_field("phase", &self.phase)?;
-        state.serialize_field("loop", &self.loop_)?;
+        if !self.loop_ {
+            state.serialize_field("loop", &self.loop_)?;
+        }
         state.serialize_field("tracks", &self.tracks)?;
         state.end()
     }
@@ -1022,9 +1088,17 @@ impl Serialize for TrackSource {
                 phase: lfo.phase,
             }
             .serialize(serializer),
-            TrackSource::Keyframes(_) => KeyframesWireOut {
+            TrackSource::Keyframes(keyframes) => KeyframesWireOut {
                 kind: "keyframes",
-                points: Vec::new(),
+                points: keyframes
+                    .points()
+                    .iter()
+                    .map(|point| KeyframeWire {
+                        t: point.t,
+                        value: point.value,
+                        ease: point.ease.into(),
+                    })
+                    .collect(),
             }
             .serialize(serializer),
             TrackSource::Envelope(envelope) => EnvelopeWireOut {

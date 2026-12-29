@@ -684,6 +684,7 @@ fn build_scene_engine(project: &Project, state: &SceneState) -> Result<ProjectEn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::MotionSpec;
     use crate::osc::{MotionMode, OscLook, OscMorph, OscMorphTarget, OscMotion, Oscillation};
     use crate::project::{
         ParamAction, ParamCurve, ProjectSettings, Scene, Trigger, TriggerAction, TriggerOn,
@@ -711,13 +712,13 @@ mod tests {
         Oscillation::new(name, graph(text, tx))
     }
 
-    fn sway(period_beats: f64, amp: f64, phase: f64) -> OscMotion {
-        OscMotion {
+    fn sway(period_beats: f64, amp: f64, phase: f64) -> MotionSpec {
+        MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats,
             amp,
             phase,
-        }
+        })
     }
 
     fn note_on(note: u8) -> MidiMsg {
