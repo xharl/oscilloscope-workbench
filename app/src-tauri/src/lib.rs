@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::net::UdpSocket;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -2495,9 +2495,8 @@ impl Engine {
             return None;
         }
         let cc = self.cc.as_ref()?;
-        if cc.bindings().is_empty() {
-            return None;
-        }
+        // The map is the bound CCs' resolved values plus the live OSC param writes
+        // (issue #33); empty means nothing has moved yet, so the request is unchanged.
         let overrides = cc.overrides();
         if overrides.is_empty() {
             return None;
@@ -3891,6 +3890,12 @@ pub struct LiveStatus {
     /// OSC datagrams the session acted on.
     pub osc_messages: u64,
     pub last_message: Option<String>,
+    /// `/owb/param/<group>/<name>` writes applied to the registry automation lane (also
+    /// counted in `osc_messages`), issue #33.
+    pub osc_params: u64,
+    /// `/owb/param/...` datagrams ignored — an unknown id, a non-numeric or wrong-arity
+    /// argument, or the reply-less query form: counted, never fatal.
+    pub osc_ignored: u64,
     /// Device underruns since the run started (0 in dry mode).
     pub underruns: u64,
     /// The jack bay is armed: a row fired from it lands on the run's quantise (`live_arm`).
@@ -3936,6 +3941,8 @@ impl Default for LiveStatus {
             silent_frames: 0,
             osc_messages: 0,
             last_message: None,
+            osc_params: 0,
+            osc_ignored: 0,
             underruns: 0,
             armed: false,
             recording: false,
@@ -4083,6 +4090,11 @@ struct LiveRunner {
     osc_port: u16,
     osc_messages: u64,
     last_message: Option<String>,
+    osc_params: u64,
+    osc_ignored: u64,
+    /// The app's controller runtime: live OSC parameter writes are mirrored into its
+    /// override map (the Rack preview/play and preview header `cc` echo path, issue #33).
+    cc: Option<CcRuntime>,
     frames: u64,
     silent: u64,
     /// The last beat/tempo the session reported (kept across a stop, for the panel).
@@ -4256,6 +4268,9 @@ impl LiveRunner {
             osc_port: 0,
             osc_messages: 0,
             last_message: None,
+            osc_params: 0,
+            osc_ignored: 0,
+            cc: None,
             frames: 0,
             silent: 0,
             last_beat: 0.0,
@@ -4295,6 +4310,9 @@ impl LiveRunner {
         cc: Option<&CcRuntime>,
     ) -> Result<Self, String> {
         let mut runner = Self::prepare(path, options)?;
+        // The controller runtime is shared with the preview/play threads so a live OSC
+        // parameter write reaches the Rack surfaces and the preview header echo (issue #33).
+        runner.cc = cc.cloned();
         if runner.clock == ClockKind::Midi {
             if let Some(cc) = cc {
                 if let Some(pump) = cc.shared_clock_pump(options.midi_port.as_deref()) {
@@ -4525,11 +4543,19 @@ impl LiveRunner {
         Ok(frame)
     }
 
-    /// Feed every datagram the listener holds to `Session::on_osc` at `now_secs`.
+    /// Feed every datagram the listener holds to `ShowRuntime::on_osc` at `now_secs`.
     ///
     /// Bounded per turn (a flood must not starve the frame clock); a malformed
     /// datagram, an unknown address and an argument the verb refuses are all
     /// counted out by `on_osc` itself and simply not tallied here.
+    ///
+    /// Issue #33: a `/owb/param/<group>/<name>` write is the registry route. `to_param`
+    /// clamps the value through the spec; `ShowRuntime::on_osc` writes it into the session's
+    /// automation lane (`Layer::Automation`) so the next frame renders it, and the clamped
+    /// value is mirrored into the app's controller runtime so the Rack preview, the Rack
+    /// play thread and the preview header `cc` echo follow it (the same route a CC binding
+    /// takes). The write counts in `osc_params` (and `osc_messages`); a malformed or
+    /// unknown route is ignored and counted in `osc_ignored`, never fatal.
     fn drain_osc(&mut self, now_secs: f64) {
         let Some(socket) = self.osc.as_ref() else {
             return;
@@ -4545,6 +4571,28 @@ impl LiveRunner {
                 continue;
             };
             let address = msg.address.clone();
+            if let Some(route) = osc::to_param(&msg) {
+                match route {
+                    Ok(osc::ParamRoute::Set(param)) => {
+                        if self.show.on_osc(&msg, now_secs, self.quantise) {
+                            self.osc_messages += 1;
+                            self.osc_params += 1;
+                            self.last_message = Some(address);
+                            if let Some(cc) = self.cc.as_ref() {
+                                cc.set_live_param(param.param.id, param.value);
+                            }
+                        } else {
+                            // A trigger row bound to the same path refused it (or the
+                            // session refused the write): not applied, so not counted as one.
+                            self.osc_ignored += 1;
+                        }
+                    }
+                    // The query form has no reply path and a malformed route is one of the
+                    // `ParamError` cases: ignored and counted, never fatal.
+                    Ok(osc::ParamRoute::Query(_)) | Err(_) => self.osc_ignored += 1,
+                }
+                continue;
+            }
             if self.show.on_osc(&msg, now_secs, self.quantise) {
                 self.osc_messages += 1;
                 self.last_message = Some(address);
@@ -4621,6 +4669,8 @@ impl LiveRunner {
             silent_frames: self.silent,
             osc_messages: self.osc_messages,
             last_message: self.last_message.clone(),
+            osc_params: self.osc_params,
+            osc_ignored: self.osc_ignored,
             underruns: self.underruns,
             armed: self.armed,
             recording: self.recording,
@@ -4921,6 +4971,11 @@ fn live_thread(
     }
     if let Some(mut sink) = sink {
         sink.close();
+    }
+    // The run's live OSC parameter writes were live control, not document state: release
+    // them so the Rack surfaces fall back to the authored values now that the run ended.
+    if let Some(cc) = runner.cc.as_ref() {
+        cc.clear_live_params();
     }
     let now = if dry {
         k as f64 * dt
@@ -5786,9 +5841,10 @@ pub struct MidiLearnStatus {
     pub input_error: Option<String>,
 }
 
-/// Change-detection state behind [`CcRuntime::is_moving`].
+/// Change-detection state behind [`CcRuntime::is_moving`]: the pair is the CC tap's
+/// sequence and the live-OSC write counter, so either input marks the stream as moving.
 struct CcActivity {
-    seq: u64,
+    seq: (u64, u64),
     last_change: Option<Instant>,
 }
 
@@ -5809,9 +5865,17 @@ struct CcRuntimeInner {
     bindings: Mutex<Arc<Vec<CcBinding>>>,
     learn: Mutex<CcLearnSlot>,
     activity: Mutex<CcActivity>,
-    /// Last resolved value echoed per bound id: the frame header only carries ids whose
-    /// CC value changed since the previous echo.
+    /// Last resolved value echoed per overridden id: the frame header only carries ids
+    /// whose value changed since the previous echo.
     last_echo: Mutex<BTreeMap<String, f64>>,
+    /// Latest live OSC parameter write per registry id (`/owb/param/<group>/<name>`, issue
+    /// #33): clamped by the route parser, merged into [`CcRuntime::overrides`] so the Rack
+    /// preview, the Rack play thread and the preview header `cc` echo follow it. Live
+    /// control only — never stored in the document — and cleared when a live run ends.
+    live_params: Mutex<BTreeMap<String, f64>>,
+    /// Bumped on every live OSC parameter write/clear so the preview watcher (`cc_watch_loop`)
+    /// and [`CcRuntime::is_moving`] notice it while the preview is paused.
+    live_seq: AtomicU64,
     /// The current Rack preview snapshot, kept so the CC watcher can ask for one more
     /// frame while the preview is paused.
     preview: Mutex<Option<preview::PreviewRequest>>,
@@ -5863,10 +5927,12 @@ impl CcRuntime {
                     result: None,
                 }),
                 activity: Mutex::new(CcActivity {
-                    seq: 0,
+                    seq: (0, 0),
                     last_change: None,
                 }),
                 last_echo: Mutex::new(BTreeMap::new()),
+                live_params: Mutex::new(BTreeMap::new()),
+                live_seq: AtomicU64::new(0),
                 preview: Mutex::new(None),
                 input: Mutex::new(None),
                 input_error: Mutex::new(None),
@@ -5905,19 +5971,97 @@ impl CcRuntime {
         }
     }
 
-    /// Resolved CC overrides for the bound ids whose controller has been seen:
-    /// `id → value` (`owb_project::apply_cc_overrides` over an empty map — the tap is
-    /// the only input, the caller merges these onto its own registry values).
+    /// Resolved overrides for the ids the controllers hold: `id → value` — the bound CC
+    /// ids whose controller has been seen (`owb_project::apply_cc_overrides` over an empty
+    /// map — the tap is the only input) plus the latest live OSC parameter writes
+    /// (`set_live_param`, issue #33; the OSC write wins on the same id). The caller merges
+    /// these onto its own registry values.
     pub fn overrides(&self) -> BTreeMap<String, f64> {
         let bindings = self.bindings();
         let mut values = BTreeMap::new();
         if !bindings.is_empty() {
             apply_cc_overrides(&mut values, bindings.as_slice(), &self.inner.tap);
         }
+        // Live OSC writes ride the same override map: the Automation lane is shared by CC
+        // and OSC (docs/live-design.md §4), so the Rack preview graph rebuild, the Rack
+        // play thread and the preview header echo all see one map.
+        for (id, value) in self.live_params() {
+            values.insert(id, value);
+        }
         values
     }
 
-    fn note_activity(&self, seq: u64, now: Instant) {
+    /// The live OSC parameter writes (`id → clamped value`), a copy of the latest write
+    /// per id.
+    pub fn live_params(&self) -> BTreeMap<String, f64> {
+        match self.inner.live_params.lock() {
+            Ok(live) => live.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Record one live OSC parameter write (`/owb/param/<group>/<name>`, issue #33): the
+    /// value the route parser already clamped becomes an override on the same path a CC
+    /// binding takes — the Rack preview graph rebuild, the Rack play thread and the preview
+    /// header `cc` echo read [`CcRuntime::overrides`]. Live control only: never written to
+    /// the document, and cleared when the live run ends ([`CcRuntime::clear_live_params`]).
+    pub fn set_live_param(&self, id: &str, value: f64) {
+        {
+            let mut live = match self.inner.live_params.lock() {
+                Ok(live) => live,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            live.insert(id.to_string(), value);
+        }
+        self.inner.live_seq.fetch_add(1, Ordering::Relaxed);
+        self.note_activity(self.activity_key(), Instant::now());
+    }
+
+    /// Drop every live OSC parameter write (a live run stopped or a new one started) and
+    /// wake the preview watcher so a paused Rack frame returns to the document values.
+    pub fn clear_live_params(&self) {
+        let had_any = {
+            let mut live = match self.inner.live_params.lock() {
+                Ok(live) => live,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let had_any = !live.is_empty();
+            live.clear();
+            had_any
+        };
+        if had_any {
+            self.inner.live_seq.fetch_add(1, Ordering::Relaxed);
+            self.note_activity(self.activity_key(), Instant::now());
+        }
+    }
+
+    /// `true` when any override source is configured — a non-empty CC binding list or a
+    /// live OSC write. The cheap gate before the per-frame preview header parse.
+    pub fn has_overrides(&self) -> bool {
+        if !self.bindings().is_empty() {
+            return true;
+        }
+        match self.inner.live_params.lock() {
+            Ok(live) => !live.is_empty(),
+            Err(poisoned) => !poisoned.into_inner().is_empty(),
+        }
+    }
+
+    /// The live-OSC write counter (paired with the CC tap sequence by the preview watcher).
+    pub fn live_sequence(&self) -> u64 {
+        self.inner.live_seq.load(Ordering::Relaxed)
+    }
+
+    /// The activity key: the CC tap's sequence paired with the live-OSC write counter, so
+    /// a MIDI CC or an OSC param write both count as controller movement.
+    fn activity_key(&self) -> (u64, u64) {
+        (
+            self.inner.tap.sequence(),
+            self.inner.live_seq.load(Ordering::Relaxed),
+        )
+    }
+
+    fn note_activity(&self, seq: (u64, u64), now: Instant) {
         let mut act = match self.inner.activity.lock() {
             Ok(act) => act,
             Err(poisoned) => poisoned.into_inner(),
@@ -5928,10 +6072,11 @@ impl CcRuntime {
         }
     }
 
-    /// `true` while control changes were seen within `window` — the T8 "moving" state
-    /// of a CC stream (fast seek while it moves, exact replay once it stops).
+    /// `true` while control changes (a MIDI CC or a live OSC param write) were seen within
+    /// `window` — the T8 "moving" state (fast seek while it moves, exact replay once it
+    /// stops).
     pub fn is_moving(&self, window: Duration) -> bool {
-        let seq = self.inner.tap.sequence();
+        let seq = self.activity_key();
         let now = Instant::now();
         self.note_activity(seq, now);
         match self.inner.activity.lock() {
@@ -5948,35 +6093,32 @@ impl CcRuntime {
         }
     }
 
-    /// The echo entries for the next preview frame header: one per bound id whose
-    /// resolved CC value changed since the previous echo. Empty when no CC moved, so
-    /// the steady-state header stays the same size.
+    /// The echo entries for the next preview frame header: one per overridden id (a
+    /// bound CC whose controller moved, or a live OSC param write) whose value changed
+    /// since the previous echo. Empty when nothing moved, so the steady-state header stays
+    /// the same size; an id that is no longer overridden is dropped from the echo memory.
     pub fn take_echo(&self) -> Vec<preview::CcEcho> {
         let overrides = self.overrides();
         if overrides.is_empty() {
+            self.forget_echo();
             return Vec::new();
         }
-        let bound: HashSet<String> = self
-            .bindings()
-            .iter()
-            .map(|binding| binding.param_id.clone())
-            .collect();
         let mut out = Vec::new();
         let mut last = match self.inner.last_echo.lock() {
             Ok(last) => last,
             Err(poisoned) => poisoned.into_inner(),
         };
-        for (id, value) in overrides {
-            if !bound.contains(&id) {
-                continue;
-            }
-            let changed = last.get(&id).map(|prev| *prev != value).unwrap_or(true);
+        for (id, value) in &overrides {
+            let changed = last.get(id).map(|prev| *prev != *value).unwrap_or(true);
             if changed {
-                last.insert(id.clone(), value);
-                out.push(preview::CcEcho { id, value });
+                last.insert(id.clone(), *value);
+                out.push(preview::CcEcho {
+                    id: id.clone(),
+                    value: *value,
+                });
             }
         }
-        last.retain(|id, _| bound.contains(id));
+        last.retain(|id, _| overrides.contains_key(id));
         out
     }
 
@@ -6039,7 +6181,7 @@ impl CcRuntime {
     /// armed learn. Called by the MIDI-IN reader thread (and by the tests).
     fn on_cc(&self) {
         let seq = self.inner.tap.sequence();
-        self.note_activity(seq, Instant::now());
+        self.note_activity(self.activity_key(), Instant::now());
         self.try_complete_learn(seq);
     }
 
@@ -6284,11 +6426,12 @@ fn latest_cc_at(tap: &CcTap, seq: u64) -> Option<u8> {
     None
 }
 
-/// Rewrite one raw preview payload's header: the `cc` echo entries for changed bound
-/// ids and — while a binding drives a mixer id — the `gains` echo of the overridden
-/// values. Non-Rack frames and payloads with nothing to add are returned untouched.
+/// Rewrite one raw preview payload's header: the `cc` echo entries for changed
+/// overridden ids (a bound CC or a live OSC param write, issue #33) and — while an
+/// override drives a mixer id — the `gains` echo of the overridden values. Non-Rack
+/// frames and payloads with nothing to add are returned untouched.
 fn patch_preview_header(bytes: Vec<u8>, cc: &CcRuntime) -> Vec<u8> {
-    if bytes.len() < 4 || cc.bindings().is_empty() {
+    if bytes.len() < 4 || !cc.has_overrides() {
         return bytes;
     }
     let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
@@ -6383,20 +6526,21 @@ fn preview_channel_with_cc(
     })
 }
 
-/// Keep a paused preview following the CC stream: when a control change moved (or
-/// 300 ms after the stream stopped, for the exact replay) ask the preview thread for
-/// one more frame of the current Rack snapshot. Playing previews tick on their own.
+/// Keep a paused preview following the controller stream: when a control change or a
+/// live OSC param write moved (or 300 ms after the stream stopped, for the exact replay)
+/// ask the preview thread for one more frame of the current Rack snapshot. Playing
+/// previews tick on their own.
 fn cc_watch_loop(cc: CcRuntime, preview: preview::PreviewHandle) {
-    let mut last_seq = 0u64;
+    let mut last_key = (0u64, 0u64);
     let mut was_moving = false;
     loop {
         std::thread::sleep(Duration::from_millis(16));
-        let seq = cc.tap().sequence();
+        let key = (cc.tap().sequence(), cc.live_sequence());
         let moving = cc.is_moving(Duration::from_millis(300));
-        let fire = seq != last_seq || (was_moving && !moving);
-        last_seq = seq;
+        let fire = key != last_key || (was_moving && !moving);
+        last_key = key;
         was_moving = moving;
-        if !fire || cc.bindings().is_empty() {
+        if !fire || !cc.has_overrides() {
             continue;
         }
         let Some(snap) = cc.preview_snapshot() else {
@@ -10086,6 +10230,112 @@ mod tests {
         );
     }
 
+    /// #33: a `/owb/param/<group>/<name>` write over UDP reaches a dry live run: the value
+    /// clamps through the registry spec, the next frame at the same beat renders it, the
+    /// write counts as a param write next to `osc_messages`/`last_message`, and the clamped
+    /// value is mirrored into the app's controller runtime (the Rack preview / echo route).
+    /// An out-of-range value clamps; an unknown id and a non-numeric argument are ignored
+    /// and counted, never fatal.
+    #[test]
+    fn issue_33_osc_param_write_drives_the_dry_live_frame_and_echoes() {
+        let path = live_path();
+        let options = LiveOptions {
+            dry: true,
+            quantise: Some("now".to_string()),
+            ..LiveOptions::default()
+        };
+        let cc = CcRuntime::new();
+        let mut runner =
+            LiveRunner::open_with_cc(&path, &options, Some(&cc)).expect("the showcase starts dry");
+        let port = runner.listen(0).expect("the OSC listener binds loopback");
+        assert_ne!(port, 0);
+        let client = UdpSocket::bind("127.0.0.1:0").expect("a loopback OSC client");
+        runner.start_transport();
+
+        // One beat, turned twice: the playhead does not advance between the two turns, so
+        // the only difference between the frames is the OSC write.
+        let dt = runner.dt;
+        runner.advance(dt);
+        let before = runner
+            .turn(dt)
+            .expect("frame")
+            .expect("a started internal transport has a beat");
+
+        osc_send(
+            &client,
+            port,
+            "/owb/param/xform/rz",
+            vec![osc::OscArg::F32(0.25)],
+        );
+        let after = runner.turn(dt).expect("frame").expect("a beat");
+        let status = runner.snapshot(dt, true, None);
+        assert_eq!(status.osc_params, 1, "one param write applied");
+        assert_eq!(status.osc_messages, 1, "counted next to the verbs");
+        assert_eq!(status.last_message.as_deref(), Some("/owb/param/xform/rz"));
+        assert_eq!(
+            runner.show.param_value("xform.rz"),
+            Some(0.25),
+            "the write lands in the session's automation lane"
+        );
+        assert_ne!(
+            before.xy, after.xy,
+            "the parameter write renders into the next frame"
+        );
+        // The same clamped value is mirrored into the app's controller runtime: the
+        // override map the Rack preview/play and the preview header echo read.
+        assert_eq!(cc.overrides().get("xform.rz"), Some(&0.25));
+        assert_eq!(
+            cc.take_echo(),
+            vec![preview::CcEcho {
+                id: "xform.rz".to_string(),
+                value: 0.25
+            }],
+            "the frame header echo carries the write so a knob arc follows"
+        );
+
+        // Out of range clamps through the spec (xform.rz is -3600..=3600 degrees).
+        osc_send(
+            &client,
+            port,
+            "/owb/param/xform/rz",
+            vec![osc::OscArg::F32(99_999.0)],
+        );
+        runner.turn(dt).expect("frame");
+        assert_eq!(runner.show.param_value("xform.rz"), Some(3600.0));
+
+        // Unknown id and a non-numeric argument: ignored and counted, never fatal — the
+        // run keeps playing and no parameter changes.
+        osc_send(
+            &client,
+            port,
+            "/owb/param/xform/nope",
+            vec![osc::OscArg::F32(1.0)],
+        );
+        osc_send(
+            &client,
+            port,
+            "/owb/param/xform/tx",
+            vec![osc::OscArg::Str("loud".to_string())],
+        );
+        let frame = runner.turn(dt).expect("frame");
+        assert!(
+            frame.is_some(),
+            "the transport still renders after ignored writes"
+        );
+        let status = runner.snapshot(dt, true, None);
+        assert_eq!(status.osc_params, 2, "only the two applied writes count");
+        assert_eq!(
+            status.osc_ignored, 2,
+            "the unknown id and the string argument"
+        );
+        assert!(status.error.is_none());
+        assert_eq!(
+            runner.show.param_value("xform.tx"),
+            Some(0.0),
+            "an ignored route writes nothing"
+        );
+    }
+
     /// #31: a start without a device is refused synchronously, naming the device and
     /// pointing at the dry alternative — before any stream is opened, so no hardware
     /// is needed to prove the message (the CLI's "--dry" hint, in GUI words).
@@ -11298,6 +11548,94 @@ mod tests {
         let echo = body["cc"].as_array().expect("cc entries");
         assert_eq!(echo.len(), 1);
         assert_eq!(echo[0]["id"], "xform.tx");
+    }
+
+    /// #33: a live OSC param write is echoed in the Rack preview header `cc` list and
+    /// rebuilds the preview graph — the same override route a CC binding takes — with no
+    /// CC binding configured at all; clearing it releases the override.
+    #[test]
+    fn osc_live_param_rebuilds_the_rack_preview_and_echoes_without_cc_bindings() {
+        let cc = CcRuntime::new();
+        cc.set_live_param("xform.tx", 0.25);
+        assert_eq!(cc.overrides().get("xform.tx"), Some(&0.25));
+        assert!(cc.has_overrides(), "a live OSC write is an override source");
+        assert!(cc.bindings().is_empty());
+        let mut engine = Engine::new();
+        engine.cc = Some(cc.clone());
+        let base_values: BTreeMap<String, f64> = params::default_values().into_iter().collect();
+        let source = RackSource::Text {
+            text: "OWB".to_string(),
+            height: 1.0,
+        };
+        let mut req = req(test_graph("text", "HI"));
+        req.cc_apply = true;
+        req.cc_values = Some(base_values.clone());
+        req.cc_source = Some(source.clone());
+        req.cc_mix = None;
+
+        let out = engine
+            .cc_override_request(&req)
+            .expect("the OSC override rebuilds the Rack graph");
+        let mut overridden = base_values.clone();
+        overridden.insert("xform.tx".to_string(), 0.25);
+        let want = owb_project::rack::rack_graph(&owb_project::rack::RackRequest {
+            source: source.clone(),
+            values: overridden,
+            frame: 0,
+            samples: req.samples,
+            fs: req.stream_fs,
+            bpm: req.bpm.unwrap_or(120.0),
+            mix: None,
+            tap_modulators: Vec::new(),
+            motion_tracks: None,
+        })
+        .expect("the rack graph builds")
+        .to_json()
+        .expect("graph JSON");
+        assert_eq!(out.graph, want, "the preview graph carries the OSC value");
+        assert!(out.fast_seek, "a live OSC write fast-seeks for 300 ms");
+
+        // The frame header echoes the overridden id once, then stays quiet.
+        let header = serde_json::json!({
+            "v": 1,
+            "surface": "rack",
+            "frame": 0,
+            "gains": [1.0, 1.0, 0.0, 0.0],
+            "mute": false,
+            "cc": [],
+        });
+        let raw = |header: &serde_json::Value| {
+            let json = serde_json::to_vec(header).expect("header JSON");
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&json);
+            bytes.push(0);
+            bytes
+        };
+        let parse = |bytes: &[u8]| -> serde_json::Value {
+            let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            serde_json::from_slice(&bytes[4..4 + len]).expect("patched header parses")
+        };
+        let first = parse(&patch_preview_header(raw(&header), &cc));
+        assert_eq!(first["cc"][0]["id"], "xform.tx");
+        assert_eq!(first["cc"][0]["value"], 0.25);
+        let raw2 = raw(&first);
+        assert_eq!(
+            patch_preview_header(raw2.clone(), &cc),
+            raw2,
+            "a second frame with no new write passes through untouched"
+        );
+
+        // A new value echoes again; clearing the live write releases the override.
+        cc.set_live_param("xform.tx", 0.5);
+        let reecho = parse(&patch_preview_header(raw(&header), &cc));
+        assert_eq!(reecho["cc"][0]["value"], 0.5);
+        cc.clear_live_params();
+        assert!(
+            engine.cc_override_request(&req).is_none(),
+            "clearing the live write returns the preview to the document values"
+        );
+        assert!(!cc.has_overrides());
     }
 
     /// The preview render tick applies the CC bindings to the request's registry

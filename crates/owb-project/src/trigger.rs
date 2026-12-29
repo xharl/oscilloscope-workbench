@@ -336,6 +336,34 @@ impl TriggerEngine {
         self.params.reset_layer(Layer::Track);
     }
 
+    /// Write `value` into the shared store's [`Layer::Automation`] row for `id` — the
+    /// host automation / CC / OSC live stream lane.
+    ///
+    /// The id is checked against the registry first, the same guard
+    /// [`TriggerEngine::set_track_param`] uses; the raw value is stored unclamped — the
+    /// resolver clamps and filters at read time (`ParamStore::resolved`), so a
+    /// non-finite write resolves to the spec default without touching a lower layer.
+    ///
+    /// [`Layer::Automation`] sits above [`Layer::Track`] and below [`Layer::Trigger`] /
+    /// [`Layer::Manual`] (`Base < Track < Automation < Trigger < Manual`), so an OSC
+    /// write outranks a latched modulator and a trigger row or manual edit outranks it.
+    ///
+    /// # Errors
+    ///
+    /// `Err` when `id` is not in the registry.
+    pub fn set_automation_param(&mut self, id: &str, value: f64) -> Result<(), String> {
+        if self.params.registry().get(id).is_none() {
+            return Err(format!("unknown parameter id {id:?}"));
+        }
+        self.params.set(Layer::Automation, id, value)
+    }
+
+    /// Release every [`Layer::Automation`] write at once (the CC / OSC live lane); the
+    /// next lower layer resolves for each id again.
+    pub fn clear_automation_params(&mut self) {
+        self.params.reset_layer(Layer::Automation);
+    }
+
     /// Install the handler a `scene` row hands its resolved scene to.
     pub fn set_scene_hook(&mut self, hook: impl SceneHook + Send + 'static) {
         self.hook = Some(Box::new(hook));

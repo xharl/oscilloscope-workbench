@@ -307,9 +307,11 @@ rewrites it unchanged.
   with the validation message. A cancel or a refused CC restores the LCD idle readout and its
   idle timer, and a silent cancel (re-target) still disarms the backend arm
   (`midi_learn {id: null}`). `midi_bindings` mirrors the document's list to the backend CC
-  runtime; each frame header echoes only changed bound ids (`cc: [{id, value}]`), the knob arc
+  runtime; each frame header echoes only changed overridden ids (`cc: [{id, value}]`) — a bound
+  CC whose controller moved, or a live OSC `/owb/param` write (issue #33; the OSC value rides the
+  same override map and needs no binding) — the knob arc
   and value follow the echo without writing the registry, and the moving edit uses fast-seek
-  while CCs arrive with one exact replay 300 ms after the last one. Settings → **MIDI IN**
+  while CCs or OSC writes arrive with one exact replay 300 ms after the last one. Settings → **MIDI IN**
   enables the input and selects the port (`midi_ports`; `settings.json` `midiInEnabled` /
   `midiInPort`). CC 20–23 are reserved for the mixer; a custom `.osc`/graph follows a CC on the
   audible thread and knob echo, not the preview frame rebuilder.
@@ -682,7 +684,7 @@ unchanged, the other 27 are additive.
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
 | `live_stop` | no args → the last `LiveStatus` after stopping/joining the run. |
-| `live_status` | no args → `LiveStatus { running, dry, clock, quantise, bpm, device, music, mixShape, mixMusic, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
+| `live_status` | no args → `LiveStatus { running, dry, clock, quantise, bpm, device, music, mixShape, mixMusic, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, oscParams, oscIgnored, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
 | `live_arm` | `{ armed }` → the `LiveStatus` at the time of the call. Arms/disarms the jack bay on the running transport; the run adopts it on its next frame. Error when no run is listening. |
 | `live_record` | `{ armed }` → the status at the time of the call. Arms/disarms the take recorder; disarming publishes the take for `live_take`. Error when no run is listening. |
 | `live_fire` | `{ row }` → the status at the time of the call. Fires trigger row `row` on the run's quantise; a disarmed bay or a row past the end is reported in `lastFire`, not as an error (a live desk must not lose the run over a mis-click). |
@@ -736,12 +738,22 @@ saved `audioOutputDevice` setting when left on `default output`.
   `Start`/`Continue`/`Stop`/`Clock` drive the follower (24 ppqn, lock after 24 ticks) and
   note/CC presses fire the trigger map at `quantise`, as `owb project play --clock midi`.
 - **OSC.** `oscPort` binds a non-blocking UDP socket on 127.0.0.1 (loopback only). Each turn
-  drains up to 64 datagrams, decodes with `owb_control::osc::decode` and feeds `Session::on_osc`:
+  drains up to 64 datagrams, decodes with `owb_control::osc::decode` and feeds `ShowRuntime::on_osc`:
   `/owb/session/next|prev|hold|resume` (no arg), `/owb/session/goto` (cue index, out of range
   ignored), `/owb/session/transport` (`0` stop, `1` start, `2` continue; bare = start),
-  `/owb/session/tempo` (bpm 20–300, inert under MIDI clock). `oscMessages` counts the datagrams
-  acted on and `lastMessage` names the last one. There is no `/owb/session/quantise` (the
-  quantise is fixed at `live_start`).
+  `/owb/session/tempo` (bpm 20–300, inert under MIDI clock), and the registry route
+  `/owb/param/<group>/<name>` (slashes in the path are dots in the id: `/owb/param/xform/rz`
+  writes `xform.rz`). A param write takes one `f`/`i`/`d` value, clamps it through the registry
+  spec (`owb_control::osc::to_param` → `ParamSpec::resolve`), writes it into the session's
+  automation lane (`Layer::Automation`) so the **next frame** renders it, and mirrors the clamped
+  value into the app's controller runtime — the same override map a MIDI CC binding fills — so
+  the Rack preview graph rebuild, the Rack play thread and the preview header `cc` echo follow it
+  (a knob arc moves without a CC binding). The live override is cleared when the run stops; it is
+  never stored in the `.owb`. `oscMessages` counts the datagrams acted on (verbs and applied param
+  writes), `oscParams` the applied param writes, `lastMessage` names the last one, and
+  `oscIgnored` counts `/owb/param/...` datagrams that were ignored — an unknown id, a non-numeric
+  or wrong-arity argument, or the reply-less query form — never fatal. There is no
+  `/owb/session/quantise` (the quantise is fixed at `live_start`).
 - **Dry mode.** With `dry` there is no device and no MIDI input: the thread steps the internal
   clock by exactly `dt` per frame, samples frame `k` at the frame start (beat
   `k·dt·bpm/60`; `owb project render`/`play --dry` sample the frame centre), OSC still works,

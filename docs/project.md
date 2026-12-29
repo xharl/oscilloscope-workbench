@@ -647,12 +647,15 @@ owb show <file.owb> --dry [--clock internal|midi] [--bpm <tempo>] [--length <bar
 | `/owb/session/hold` | `Session::hold(quantise)` |
 | `/owb/session/resume` | `Session::resume(quantise)` |
 | `/owb/session/scene/<name>` | `Session::scene(name, quantise)` — the `scene` trigger action; unknown scene returns `SessionRouteError::UnknownScene { name }`, missing name `SessionRouteError::MissingSceneName` |
+| `/owb/param/<group>/<name>` | `Session::set_automation_param(id, value)` — the registry route (`to_param`; slashes in the path are dots in the id, `/owb/param/xform/rz` → `xform.rz`), value clamped through the spec and applied on the next `frame_now`; the query form and malformed routes (`ParamError`) are ignored (`false`) |
 
 `Session::on_osc` dispatches these (and the existing `/owb/session/goto`, `/transport`,
 `/tempo` addresses) onto the same session methods and trigger engine as MIDI, so the MIDI
 and OSC surfaces cannot drift apart; the `bool` form returns `false` for a rejected
 message and `try_on_osc` returns the structured error. A project trigger row may itself
 bind an OSC address (`{"on":{"osc":"/owb/session/next"}}`), in which case the row wins and
-the verb is not dispatched twice. The legacy `/owb/scene/<name>`, `/owb/cue/<name>`,
-`/owb/transport` and `/owb/param/<group>/<name>` mappings of `to_event` / `to_param`
-remain unchanged.
+the verb (or the `/owb/param` write) is not dispatched twice. The `/owb/param/<group>/<name>`
+write lands in the parameter store's `Layer::Automation` row (the CC / OSC lane), so the
+next `frame_now` folds it into the engine; it is live control, never written to the
+document. The legacy `/owb/scene/<name>`, `/owb/cue/<name>`, `/owb/transport` and
+`/owb/param/<group>/<name>` mappings of `to_event` / `to_param` remain unchanged.
