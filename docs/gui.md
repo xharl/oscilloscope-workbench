@@ -25,7 +25,7 @@ Front-end files:
 | `app/web/rack.css` | Rack layout: nameplate, panels A–G, flow strip, CRT, transport, G MIXER, MIDI sub-marks. |
 | `app/web/show.css` | SEQ layout: cue field, scene panels, triggers, live config, sequence deck. |
 | `app/web/stage.css` | Stage: full-viewport ground, bezel, glass, HUD, hints, error badge. |
-| `app/web/dialogs.css` | Sheets (Render, Settings, trigger map, key map), developer drawer, shared error banner. |
+| `app/web/dialogs.css` | Sheets (Render, Settings, Motion Tracks, trigger map, key map), developer drawer, shared error banner. |
 | `app/web/app.js` | The controller: engine bridge, preview worker wiring, state, surfaces, sheets, live/MIDI, Rack play, export/render. |
 | `app/web/preview-worker.js` | The preview canvas worker: one `OffscreenCanvas` per target (`rack`, `project`, `stage`), newest-wins draw once per animation frame. |
 
@@ -181,10 +181,11 @@ drops the binding (`state.rackOsc = null`).
   `cam.mode/yaw/pitch/dist/fov/ortho_h` — every row enabled and consumed by the built graph.
   `xform.tz`/`sz` are inert under `ortho` (expected); `warp.kind` has no `none` — `amount = 0`
   is the identity; `warp.axis` is ignored by `spherize`.
-- **Panel C — MOTION** (`#rackPanelC`). `#rackMotionPreset` (`off`, `pulse`, `sway`, `spin_z`,
-  `breathe`, `sway_spin`), `#rackMotionGrid` (`motion.amp`, `motion.period_beats`,
-  `motion.phase`) disabled while the preset is `off` (`#rackMotionNote` says why), the
-  `Tracks…` key (`#rackMotionTracks`, opens the Motion Tracks sheet — below) and the
+- **Panel C — MOTION** (`#rackPanelC`). `#rackMotionPreset` (the 14 `MOTION_PRESETS` entries:
+  `off`, `sway`, `spin_x`, `spin_y`, `spin_z`, `tumble`, `orbit`, `bob`, `pulse`, `roll`,
+  `flip_x`, `flip_y`, `wobble`, `custom`), `#rackMotionGrid` (`motion.amp`,
+  `motion.period_beats`, `motion.phase`) disabled while the preset is `off` (`#rackMotionNote`
+  says why), the `Tracks…` key (`#rackMotionTracks`, opens the Motion Tracks sheet — below) and the
   loop row (`#rackLoopKey`, `motion.loop` 1–600 frames). The preset expands into tracks
   (`MOTION_PRESETS` → `preset_tracks`) evaluated at the frame's beat; `custom` evaluates
   the oscillation's own `motion.tracks` (`state.motionTracks`, sent as
@@ -219,7 +220,11 @@ drops the binding (`state.rackOsc = null`).
   `rack_play_status`). The mix block is saved with the `.osc`, applied by the Rack play thread
   and the offline Rack render, and `source = stream` is captured live (`owb-audio::capture`)
   with the playing preview drawing the play thread's last mixed frame (`liveFrames` on the
-  preview snapshot → `Engine::preview_live_frame`).
+  preview snapshot → `Engine::preview_live_frame`). The oscillation's `tap_modulators`
+  (issue #25) ride on the request (`RackRequest.tapModulators`) and are latched by the play
+  thread from channel B — they are authored in the `.osc`/`.owb`, there is no Rack control for
+  them — and a `file` bed with a non-empty list turns `liveFrames` on too: only the play
+  thread's frames carry the latched values.
 - **CRT** (`#rackCrtSlot`): the bezel, `#scopeScreen` (`.screen-empty` with the `.boot-ring`
   spinner until the first frame sets `.has-frame`), `#scopeCanvas` (raw RGBA preview), the
   paused PNG path `#scopeImg`, OSD spans (`#osdChannel`, `#osdRes`, `#osdFrame`, `#osdProfile`,
@@ -274,7 +279,13 @@ drops the binding (`state.rackOsc = null`).
   (`rack_play_start {request, options}`; `rack_play_update` on snapshot coalescing,
   `rack_play_mute`, `rack_play_stop`, poll `rack_play_status` at ~15 Hz). The thread renders the
   same `RackRequest` through the simulator and writes to the cpal sink (ALSA/WASAPI) through a
-  5 ms `RampedGains` per-sample ramp, so gain and mute changes do not click. `M`/`MUTE` toggles
+  5 ms `RampedGains` per-sample ramp, so gain and mute changes do not click. The thread also
+  taps **channel B pre-mix** — the bed slice for `file`, one frame of captured input for
+  `stream`, never the post-mix frame — through `owb-react::Tap` at `fs / n` frames per second;
+  every completed tap frame latches the document's `Oscillation.tap_modulators` into the
+  registry (`Layer::Track`, under the CC layer) before that frame's graph and mixer gains are
+  built, so a modulated parameter changes once per tap frame and never mid-frame. An empty
+  modulator list or `source = off` leaves the tap idle and the frame unchanged. `M`/`MUTE` toggles
   the thread mute (seeded from the document `mix.mute`; the badge shows `MUTED`). A refused
   start never blocks the preview: the audio line reads `audio: preview only — <error>`. With a
   custom `.osc`/graph loaded, audible Play refuses with `custom graph — preview only` and the
@@ -635,10 +646,10 @@ unchanged, the other 27 are additive.
 | `get_params` | no args → `map id → f64` (resolved current values; defaults until `set_param`/a document write). |
 | `set_param` | `{ id, value }` → clamped value. Unknown id is an error and changes nothing; a non-finite value resolves to the spec default; `xform.*` writes go through to the live transform/document; a screen-class id never reaches the audio. |
 | `reset_params` | no args → the fresh `get_params` map after every id is back at its spec default, the transform at identity and the cached plan dropped. The Rack `RESET` key. |
-| `rack_graph` | `{ req: RackRequest { source, values, frame, samples?, fs?, bpm?, mix?, motionTracks? } }` → graph JSON (`owb_project::rack::rack_graph`, pure — no worker round-trip). Chain: `source → reflect → fit → xform → warp → project → scan`, every registry value written by id, `motion.*` preset tracks evaluated at the frame's beat (`motion.preset = custom` evaluates `motionTracks` — the oscillation's own `MotionSpec.tracks` — and ignores the preset bundles). `source` is `{kind:'text', text, height?}` or `{kind:'import', nodeKind, path}`; `samples`/`fs`/`bpm` default 1600/96000/120. Only malformed requests error (empty text/path, non-finite `height`/`fs`/`bpm`, non-positive rates). |
+| `rack_graph` | `{ req: RackRequest { source, values, frame, samples?, fs?, bpm?, mix?, tapModulators?, motionTracks? } }` → graph JSON (`owb_project::rack::rack_graph`, pure — no worker round-trip). Chain: `source → reflect → fit → xform → warp → project → scan`, every registry value written by id, `motion.*` preset tracks evaluated at the frame's beat (`motion.preset = custom` evaluates `motionTracks` — the oscillation's own `MotionSpec.tracks` — and ignores the preset bundles). `tapModulators` is the oscillation's `tap_modulators` list: the graph builder ignores it (the play thread latches them and the request is validated — one `{target, feature, amount, offset}` row per modulator). `source` is `{kind:'text', text, height?}` or `{kind:'import', nodeKind, path}`; `samples`/`fs`/`bpm` default 1600/96000/120. Only malformed requests error (empty text/path, non-finite `height`/`fs`/`bpm`, non-positive rates, an invalid tap modulator). |
 | `get_settings` | no args → `AppSettings { audioOutputDevice: string \\| null, midiInEnabled, midiInPort: string \\| null, previewRes, previewFps, replayTailFrames, replaySettleMs }` from `<app config dir>/settings.json`; missing/malformed file → defaults (`audioOutputDevice:null`, MIDI off, `previewRes:512`, `previewFps:10`, `replayTailFrames:96`, `replaySettleMs:300`; a malformed file is kept as `settings.json.bak`). |
 | `save_settings` | `{ settings }` → `()`; normalizes (`previewRes` 128–1024, `previewFps` 1–60, non-finite fps → 10, `replayTailFrames` 0–600, `replaySettleMs` 0–5000), writes atomically (temp sibling + rename), and applies the MIDI-IN enable/port to the CC runtime and the **Replay tail** cap to the render worker. |
-| `render` | `{ req: RenderRequest { graph, frame, profile, resolution, look, streamFs, samples, exposure?, bloom?, halo?, persistence?, animate?, loopFrames?, reset?, debug?, preview?, previewResolution?, fastSeek?, seedParams?, motionPreset?, motionAmp?, motionPeriodBeats?, motionPhase?, motionTracks?, bpm?, music?, mixShape?, mixMusic?, mixFrame? } }` → JSON `RenderResponse` (PNG base64 data URL + `mime`, width/height/RGB flag, `resolution` composite raster, `simResolution`, frame info, timings `totalMs`/`renderMs`/`evalMs`/`crtMs`/`encodeMs`/`advanceMs`, `imageBytes`, pipeline order, energy stats, optional `DebugData { n, xy, z, seamJump }`). Used for the paused debug trace (`debug:true`) and any PNG-path preview; `seedParams:true` only for custom/loaded graphs. |
+| `render` | `{ req: RenderRequest { graph, frame, profile, resolution, look, streamFs, samples, exposure?, bloom?, halo?, persistence?, animate?, loopFrames?, reset?, debug?, preview?, previewResolution?, fastSeek?, seedParams?, motionPreset?, motionAmp?, motionPeriodBeats?, motionPhase?, motionTracks?, bpm?, music?, mixShape?, mixMusic?, mixFrame?, ccApply?, ccValues?, ccSource?, ccMix? } }` → JSON `RenderResponse` (PNG base64 data URL + `mime`, width/height/RGB flag, `resolution` composite raster, `simResolution`, frame info, timings `totalMs`/`renderMs`/`evalMs`/`crtMs`/`encodeMs`/`advanceMs`, `imageBytes`, pipeline order, energy stats, optional `DebugData { n, xy, z, seamJump }`). Used for the paused debug trace (`debug:true`) and any PNG-path preview; `seedParams:true` only for custom/loaded graphs. |
 | `render_raw` | `{ req: RenderRequest }` → binary `tauri::ipc::Response`: `[u32 LE meta_len][meta JSON][RGB8]`; the raw preview payload (`preview` RGB8 only; oracle rejects preview). |
 | `save_rendered_png` | `{ path, frame? }` → `()`. Writes the last rendered frame as PNG; refuses a stale `frame` naming both frames; the job runs at the head of the worker queue. The app passes the shown project frame index on SEQ/Stage and the Rack frame on Rack; `project_frame_raw` records project frames in the same export slots. |
 | `profile_note` | `{ line }` → `()`; appends a JSONL line when `OWB_GUI_PROFILE_LOG` is set, otherwise a no-op. |
@@ -648,8 +659,8 @@ unchanged, the other 27 are additive.
 | `load_project` | `{ path }` → the file's raw text. The Rack OPEN path uses it for a bare graph JSON custom graph (`nodes`/`edges`); `.osc` files go to `osc_open` and `.owb` files to `project_open`. Errors name the path. |
 | `save_project` | `{ path, graph }` → `()`. Parses, compiles against the registry, checks import files, then writes pretty JSON atomically; refuses a graph that cannot compile or whose imports are missing; refuses an `.owb` extension at the UI. |
 | `osc_open` | `{ path }` → `OscOpen { oscillation: Oscillation, mix: OscMix \| null, graph: Graph }`: parse a `.osc` (format tag + field validation), returning the oscillation, its mixer block and graph for the Rack. |
-| `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, mix, cc bindings, look). |
-| `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes, ccBindings, camera, morph, notes }], triggers, automation: [{ sample, id, value }] }`. Validates/compiles and checks imports. |
+| `osc_save` | `{ path, oscillation }` → `()`; validates via `to_osc_json` and writes atomically (a `.osc` document with graph, motion, look, mix, cc bindings, tap modulators). |
+| `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ name, profile, motion, motionPeriodBeats, motionAmp, motionPhase, motionTracks, exposure, bloom, halo, slowFrac, slowTauMs, mix, graphJson, nodes, ccBindings, tapModulators, camera, morph, notes }], scenes, triggers, automation: [{ sample, id, value }] }`. Validates/compiles and checks imports. `motionTracks` is the `custom` preset's own track list; `tapModulators` the oscillation's audio-tap modulators (the Rack adopts both on bind and writes them back with `oscSet`); `camera`/`morph`/`notes` are passed through untouched. |
 | `graph_read_params` | `{ graph }` → `RackSeed { values: {id: value}, source: { mode: "text"\|"file", text, nodeKind } }`: read a graph document back into registry values through `owb_project::rack::graph_values` (`owb_project::targets::read` for every id the graph has a slot for — ids with no node in this document are omitted — plus `warp.kind` from the first warp node's kind) + its source node. The inverse of `rack_graph`; the Rack uses it to adopt the SEQ-selected oscillation. The document must parse but is not compiled. |
 | `graph_patch_params` | `{ graph, source: RackSource, values: {id: value} }` → the patched graph as JSON (`owb_project::rack::patch_rack_graph`): the Rack's write-back into a bound graph **in place** — the source node takes `source`'s kind and text, the first warp node's kind follows `warp.kind`, and every registry id with a target in the graph is written through `targets::write` (a slot already at the value is left alone); the nodes the Rack's chain does not build (`hatch`, `resample`, `select-group`, `morph`) and their edges stay. Pure (no worker round-trip), like `rack_graph`. |
 | `motion_preset_tracks` | `{ preset, amp, periodBeats, phase }` → `MotionTrack[]` — the track bundle `owb_project::motion::preset_tracks` expands a preset into: the Motion Tracks sheet's read-only list and its `Copy to custom` source. `custom` and `off` expand to `[]`; legacy `spin` resolves like `spin_z`; an unknown label is an error. Pure (no worker round-trip). |
@@ -661,14 +672,14 @@ unchanged, the other 27 are additive.
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
 | `live_stop` | no args → the last `LiveStatus` after stopping/joining the run. |
-| `live_status` | no args → `LiveStatus { running, clock, quantise, bpm, device, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
+| `live_status` | no args → `LiveStatus { running, dry, clock, quantise, bpm, device, music, mixShape, mixMusic, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
 | `live_arm` | `{ armed }` → the `LiveStatus` at the time of the call. Arms/disarms the jack bay on the running transport; the run adopts it on its next frame. Error when no run is listening. |
 | `live_record` | `{ armed }` → the status at the time of the call. Arms/disarms the take recorder; disarming publishes the take for `live_take`. Error when no run is listening. |
 | `live_fire` | `{ row }` → the status at the time of the call. Fires trigger row `row` on the run's quantise; a disarmed bay or a row past the end is reported in `lastFire`, not as an error (a live desk must not lose the run over a mis-click). |
 | `live_take` | no args → `AutoMove { sample, id, value }[]`: the last finished take (empty until a `live_record` disarm publishes one). |
 | `live_ports` | no args → host MIDI input port names (`[]` when none). |
 | `live_devices` | no args → `LiveDevice { id, name, isDefault }[]` (output devices). |
-| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, previewRes, simRes, values, hasB, mute, rack?, path?, project? }`. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
+| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, rack?, path?, project? }`. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
 | `preview_update` | `{ req: PreviewRequest }` → `()` (Rust `cc_preview_update`, renamed). Replaces the preview snapshot and remembers the Rack snapshot for the CC watcher; no channel argument. |
 | `preview_stop` | no args → `Result<(), String>`; stops the preview thread. |
 | `preview_ack` | `{ frame }` → `()`; acknowledges the drawn frame so the preview pacing releases the next frame. |
@@ -730,6 +741,13 @@ saved `audioOutputDevice` setting when left on `default output`.
   a turn like the OSC surface. A `Fire` is refused while the bay is disarmed (`lastFire` says
   `row N: bay is disarmed`); a row past the end or one the session refuses is reported the same
   way and never stops the run. A fire lands on the run's `quantise`, like `next`/`prev`.
+- **Audio tap (issue #25).** With a music bed set (`options.music`), every turn pushes frame
+  `k`'s bed slice (`k·n .. k·n+n`, stereo) through one `owb_react::TapPump::for_frames(96000, n)`
+  **before** `frame_now`, so the document's `tap_modulators` latch once per video frame
+  (`Layer::Track`) and the bed's per-band onsets fire the project's `audio` trigger rows on the
+  same clock; the tap reads the pre-mix music input, never the post-mix frame. Without a bed the
+  pump is not created and the tap is idle. The GUI live run's music input is the `--music` WAV
+  bed only — a capture stream as channel B stays Rack-only.
 - **Control recording (issue #24).** Recording is explicit — arm (`live_record true`), play,
   disarm (`live_record false`), as `docs/architecture.md` §16.4 resolved: a live CC binding
   stays live control until recorded. While armed, every turn reads the ids this document's
@@ -898,18 +916,18 @@ for the current UI.
 
 ### What has been run
 
-- **CI / workspace.** The last full gate ran `cargo test --workspace` with **1,323 passed, 0
-  failed** (all crates, including `owb-project` mix/CC/scene tests, `project_transport` and the
-  CLI `project_render` showcase tests), `owb selftest` **ALL PASS (9/9)**, and `cargo metadata
-  --locked` clean. The GUI crate's own suite (126 `#[test]` functions in
-  `app/src-tauri/src/*.rs` at this tree) runs
-  in the `windows` and `app-linux` CI jobs (`cd app/src-tauri && cargo test --no-fail-fast`);
-  those jobs' `test result:` lines are the authority for the GUI suite.
+- **CI / workspace.** CI on `main` at `65716fa` (run 52592464145, 2026-12-29) is green: the
+  `test` job's suites total **1,548 passed, 0 failed** (30 test binaries, including the
+  `owb-project` mix/CC/scene/tap tests, `project_transport` and the CLI `project_render`
+  showcase tests), `owb selftest` **ALL PASS (9/9)**, and the `app-linux` and `windows` jobs
+  ran the GUI crate's own **148** `#[test]` functions in `app/src-tauri/src/*.rs` (the
+  `windows` job's suites total 1,505 passed). Those jobs' `test result:` lines are the
+  authority for the GUI suite.
 - **Static checks** (this tree): `node --check app/web/app.js`, `plate.js`, `preview-worker.js`
-  exit 0; selector audit over `index.html` + `app.js`: **321 ids, 0 duplicate, 0 missing**
-  (`$('#…')`/`$$('#…')`/`setText('#…')` selectors all resolve; the only hex-like false positives
-  are colours such as `#d7fff0`); 349 functions, 0 dead functions/constants; `styles.css`
-  absent and unreferenced in code; the old demo directory name appears nowhere in code or docs.
+  exit 0; selector audit over `index.html` + `app.js`: **354 `id=` attributes, 0 duplicate, 0
+  missing** (all 299 `$('#…')` selectors resolve; `param-*`/`wbParam-*` rows are built from
+  the registry at runtime); `styles.css` absent and unreferenced in code; the old demo directory
+  name appears nowhere in code or docs.
 - **Headless Chromium harness (mock bridge, 1440×880).** Six captures in `docs/images/`
   (`rack`, `sequencer`, `stage`, `render`, `settings`, `drawer`); boot probe `topbar:false`,
   `statusbar:false`, five stylesheets, body/scroll == viewport, `bodyBg rgb(27, 30, 29)`;
@@ -969,6 +987,13 @@ deleted only after every row had a new anchor.
   (~40 ms ring, not sample-locked to a DAW — dropouts are counted in `#rackMixStreamStat`);
   real-device operation is the laptop checklist (HW16–HW17). Offline renders still refuse
   `stream` (`rack render: a stream cannot be rendered — choose a file or turn channel B off`).
+- **Audio-tap modulators have no Rack control.** `Oscillation.tap_modulators` is authored in the
+  `.osc` / `.owb` (the Rack adopts the list from the document and carries it on
+  `RackRequest.tapModulators`), and it only does anything while channel B carries signal: the
+  `file` bed slice or a `stream` capture read. Without channel B the play thread's tap is idle
+  and the frame is the plain graph. The latch is one tap frame per video frame, so a modulator
+  moves at `fs / n` Hz (60 Hz at the defaults), not per sample; the GUI live run taps the
+  `--music` bed only (see *Live playback*).
 - **MIDI CC limits.** Bindings are signal-class ids only; screen/verb ids are refused, CC 20–23
   are reserved for the mixer, and the mapping is `0..=127 → [min,max]`. A loaded `.osc`/custom
   graph follows a CC on the audible play thread and the knob echo, but the preview frame does
@@ -1023,9 +1048,10 @@ deleted only after every row had a new anchor.
   on the laptop (§11 of `docs/laptop-test.md`).
 - **SEQ editing** covers cue add/remove/reorder/kind/ease/length, scene signal overrides, scene
   Look, preview-only Look overrides, trigger map with pass-through rows, bpm/loop and live
-  config. Importing an `.osc` into an open project and opening an embedded oscillation from a
-  cue module in the Rack editor are not wired; the cue oscillation's graph/tube/motion facts are
-  read-only in the drawer.
+  config, plus `+ OSC` (the Rack's instrument as a new oscillation) and `IMPORT .osc` (an
+  `.osc` file into the open project), each with a cue that plays it. Opening an embedded
+  oscillation from a cue module in the Rack editor is not wired; the cue oscillation's
+  graph/tube/motion facts are read-only in the drawer.
 - **SEQ/Stage preview look** is the photoreal CRT composite; the grayscale oracle raster stays
   an editor-only look (no `look` switch on the project preview).
 - **SEQ deck thumbnails** (issue #22) are rendered on demand for the visible nine-cue page at the

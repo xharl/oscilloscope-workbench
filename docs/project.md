@@ -44,21 +44,34 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   "name": "intro",
   "profile": "ideal-dc",
   "graph": { "...": "owb-graph Graph JSON (source → fit → transform → scan)" },
-  "motion": { "mode": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0 },
+  "motion": { "preset": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0, "tracks": [] },
   "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06, "slow_frac": 0.04, "slow_tau_ms": 50.0 },
   "mix":   { "source": "file", "path": "bed.wav", "law": "smooth",
              "gain_a": 0.0, "gain_b": -1.9, "xfade": 0.25, "mute": false },
   "cc_bindings": [ { "cc": 74, "param_id": "xform.tx" } ],
+  "tap_modulators": [ { "target": "warp.amount", "feature": "low", "amount": 0.6, "offset": 0.1 } ],
+  "camera": { "mode": "persp", "dist": 5.0, "yaw": 0.3, "pitch": 0.2, "fov": 50.0, "ortho_h": 1.0 },
+  "morph":  { "target": { "kind": "oscillation", "name": "logo" }, "mode": "auto", "t": 0.0 },
   "notes": "optional text"
 }
 ```
 
 - `graph` is the existing graph JSON (same as the editor's Project tab). The scan node owns
   `n` (samples per frame) and its order/budget/blanking.
-- `motion` replaces the editor's frame-index sway/spin/pulse: the same transform modulation, but
-  **phase is a function of the beat** (`phase = local_beat / period_beats + phase0`) instead of the
-  frame index, so a project's animation is beat-synchronised. `mode: "off"` is allowed; the field is
-  optional (absent = off).
+- `motion` is a `MotionSpec`: `preset` (the `MOTION_PRESETS` index list — `off`, `sway`, `spin_x`,
+  `spin_y`, `spin_z`, `tumble`, `orbit`, `bob`, `pulse`, `roll`, `flip_x`, `flip_y`, `wobble`,
+  `custom`), the preset's numbers (`period_beats`, `amp`, `phase`), an optional `loop` (written
+  only when `false`; it is the preview/loop length in frames) and `tracks` — the `custom`
+  preset's own list of `{ target, source, amount, offset, period_beats, phase, mode }` rows
+  (`source` = `{ "kind": "keyframes" | "lfo" | "envelope", … }`, `mode` = `add` | `set`, `target`
+  an `xform.*` registry id). The same transform modulation as the old sway/spin/pulse, but
+  **phase is a function of the beat** (`phase = local_beat / period_beats + phase0`) instead of
+  the frame index, so a project's animation is beat-synchronised. A legacy `{"mode": "...",
+  "period_beats": …, "amp": …, "phase": …}` block still parses (its `mode` resolves to the
+  matching preset, `spin` → `spin_z`); absent = the default spec (preset `off`, empty `tracks`).
+  A document whose `tracks` is empty and whose `loop` is the default writes the five-key shape.
+  See [`docs/gui.md`](gui.md) §Motion Tracks sheet for the GUI editor and
+  [`docs/live-design.md`](live-design.md) §4.2.1 for the track model.
 - `look` is the tube (the editor's "Tube" inspector); absent = `CrtLook::default()`.
 - `mix` is the oscillation's output stage (`docs/mix.md` § "Rack mixer — the oscillation
   document block"): channel A is the generator, channel B is a stereo WAV bed
@@ -87,6 +100,29 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   → max, `64` ≈ mid; a stepped selector rounds to the nearest index) and resolves through
   `owb_params::resolve`; only ids whose value changed are reported and `values` is left
   untouched when a CC has not been seen.
+- `tap_modulators` (issue #25) is the oscillation's audio-tap modulator list: `{ "target": "<registry
+  id>", "feature": "level" | "low" | "mid" | "high" | "flux", "amount": 1.0, "offset": 0.0 }` rows
+  (`amount` defaults to `1.0`, `offset` to `0.0`; unknown fields are refused). Each row maps one
+  tap feature of the live music input onto the parameter's native range: `t = clamp(offset +
+  amount · feature, 0, 1)`, `value = min + t · (max − min)`, latched into the parameter store's
+  `Layer::Track` **once per tap frame** (one tap frame per video frame) — the Rack play thread
+  latches from channel B (bed slice or capture read, pre-mix) and a live run from its `--music`
+  bed ([`docs/live.md`](live.md) §tap). **Absent = no modulators**, so an existing `.osc` writes
+  no key and round-trips byte-identical.
+- `camera` is the oscillation-level default `project` node (`{ "mode": "ortho" | "persp", "dist",
+  "yaw", "pitch", "fov", "ortho_h", "target_x", "target_y", "target_z" }`; defaults `ortho`,
+  `dist 5.0`, `fov 50.0`, `ortho_h 1.0`, the angles and target 0). Absent (or the identity
+  camera) leaves the graph untouched; a graph that already carries its own `project` node keeps
+  that camera — the document's default is appended before the scan only when the graph has none.
+- `morph` is the oscillation-local morph ([`docs/live-design.md`](live-design.md) §4.3):
+  `{ "target": …, "mode": …, "t": …, "sweep"?: … }`. `target` is `{ "kind": "variant", "fit"?:
+  {…}, "xform"?: {…}, "warp"?: {…}, "cam"?: {…} }` (shape B is the same source through a second
+  parameter set) or `{ "kind": "oscillation", "name": "<embedded oscillation>" }` (shape B is
+  that oscillation's pre-scan geometry; `Project::validate` refuses a name that is missing or is
+  the oscillation itself). `"mode"` is `"auto" | "pair" | "single"` (default `auto`), `"t"` in
+  `0..=1` (default `0`) and an optional `"sweep": { "from", "to", "ease" }` drives `t` across the
+  playing cue's span (`from`/`to` in `0..=1`, `ease` `linear | in | out | in_out`; when present
+  the static `t` is ignored). Absent = no local morph.
 - `profile` names a `ScopeProfile` (`ideal-dc`, `ac-soundcard-15.9hz`, `tek-2205-like`,
   `vectrex-like`, `dso-xy-like`); absent = `ideal-dc`.
 - Everything needed to recreate the oscillation is inside the file: no external references.
@@ -127,15 +163,18 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   "automation": [
     { "sample": 0, "id": "warp.amount", "value": 0.25 },
     { "sample": 48000, "id": "warp.amount", "value": 0.75 }
+  ],
+  "tap_modulators": [
+    { "target": "fit.margin", "feature": "flux", "amount": 0.5, "offset": 0.2 }
   ]
 }
 ```
 
 - **oscillations are embedded** (array, referenced by `name`); importing an `.osc` copies it in.
   Names are unique; every cue's `oscillation` must resolve; the project is self-contained.
-  Each inline oscillation carries the same optional `mix` block and `cc_bindings` array
-  as a standalone `.osc` (§1): one struct, both files, a project with no mixer writes no
-  `mix` key, and a project without bindings writes no `cc_bindings` key.
+  Each inline oscillation carries the same optional blocks as a standalone `.osc` (§1): `mix`,
+  `cc_bindings`, `tap_modulators`, `camera`, `morph` — one struct, both files, and a project that
+  sets none of them writes none of those keys.
 - **timing**: cues are contiguous, `length_beats` in beats, in the meter the UI displays as
   bars/beats (`meter: [4,4]` → 4 beats per bar). Cue *i* starts at `Σ_{j<i} length_beats`.
   `loop: true` wraps from the end of the last cue back to cue 0 (its transition applies); `false`
@@ -158,6 +197,13 @@ file's look), `owb project render <file.owb>` (the timeline to WAV / PNG at a be
   id and `value` finite (a verb id, an unknown id, a non-finite value or an out-of-order track
   is a document error, named by the writer). A project with no take writes **no** `automation`
   key, so an older `.owb` round-trips unchanged and renders bit-identically.
+- **tap_modulators** (issue #25): the show-level audio-tap modulators, the same row shape as the
+  oscillation's list (§1) — registry ids driven by the live music tap. The live runs (`owb
+  project play`, the GUI live session, `owb show`) install them on the `Session` and latch them
+  once per tap frame into `Layer::Track`; `Session::new` reads them from the document, so the
+  mapping survives save/load instead of living in a runtime. The Rack's own modulators are the
+  `.osc`'s `Oscillation.tap_modulators`; a project with neither writes no key. Details and the
+  acceptance table: [`docs/live.md`](live.md) §tap.
 - **validation errors** name the offending cue/oscillation/scene/trigger/automation move (load must fail
   cleanly, never panic).
 
@@ -241,8 +287,11 @@ sequential-friendly (called once per frame in increasing beat order by a live lo
 arbitrary beats by a seek — both must give the same frame for the same beat; any state that
 cannot be re-derived from the beat must be rebuilt on a backwards seek).
 
-Out of scope for v1 (explicitly): Ableton Link, recording/replay inside a project, per-cue OSC
-triggers beyond existing `/owb/` mapping, audio output.
+Out of scope for the engine (explicitly): Ableton Link (the optional `ablink` peer in
+[`docs/link.md`](link.md) is not wired to a transport or to `Session`), per-cue OSC triggers
+beyond the existing `/owb/` mapping, and MIDI-note play (the CLAP instrument is retired).
+Recording inside a project is the `automation` track (§2); audio output and the live loops
+belong to the hosts (`owb project play`, `owb show`, the app's Go live).
 
 **Cost note — dense geometry in morphs.** A cross-cue `morph` transition or a local
 `Oscillation.morph` resamples and aligns both sides per evaluated beat, so the cost scales
@@ -275,6 +324,12 @@ engine side provides everything in §2–§4.
 - **Timeline strip**: the SEQ deck shows up to nine cue modules (width ∝ `length_beats`,
   transition glyph and label, index, length, name) with a ruler, beat scrubber, carriage and
   loop marker; click selects + seeks, `Digit1`–`Digit9` jump to a cue (paging beyond nine).
+  Each module's glass tile is the cue's **first settled frame** rendered as a thumbnail
+  (`project_thumbnail`, issue #22): a `cut` cue's settled beat is its start beat, a `blend` /
+  `morph` cue's is the first frame past its transition window (its literal first frame is the
+  outgoing cue at amount 0). Thumbnails are per-visible-page, one request at a time, deferred
+  while the transport plays or a cue edit is in flight, and cached on a fingerprint of the
+  frame's inputs.
 - **Transport row**: `#wbRewind`, `#wbPrev`, `#wbPlay`, `#wbNext`, BPM field (`#wbBpm`,
   clamped 20–300), loop switch, quantise key, beat/BPM readouts; `Space`, `L`, `G` live.
 - **Cue field**: kind `cut|blend|morph`, ease `linear|in|out|in_out`, `BEATS`, `LEN`
@@ -284,12 +339,25 @@ engine side provides everything in §2–§4.
   and preview-only Look rows (`look.exposure/bloom/halo/persistence`) for the selected cue.
 - **Trigger map**: the jack bay summarises up to six rows; the trigger sheet (`EDIT`) edits
   `On / Value / Action / Target`, adds rows, keeps rows it cannot edit as read-only
-  pass-throughs verbatim and saves the map with `project_save`.
+  pass-throughs verbatim and saves the map with `project_save`. The bay's `ARM` key gates its
+  own fire buttons (`live_arm`): with the bay armed and a live run listening, a clickable
+  `scene` row posts `live_fire { row }` and the row lands on the run's quantise; a mapped
+  controller note/CC still fires its row either way.
 - **Live config**: dry, clock `internal|midi`, MIDI port + refresh, OSC port, quantise
   `now|beat|bar`, output device, live readout; **Go live / Stop** (`live_start`/`live_stop`).
+  The take recorder (`live_record`, issue #24) is explicit arm / disarm: while armed the run
+  records one `AutoMove` per changed, trigger-written `param` id on the 96 kHz grid; disarming
+  publishes the take (`live_take`) and the host can write it into the document with one
+  `project_save` `automationSet` op. The take holds `param` moves only — scene switches and cue
+  jumps are not recorded.
+- **Audio-tap modulators**: the document's `tap_modulators` (oscillation and show level) have
+  no SEQ control; they are authored in the `.osc`/`.owb` and take effect on the live runs and
+  the Rack play thread ([`docs/live.md`](live.md) §tap).
 - **Files**: Open/Save `.owb`, Render sheet for WAV/MP4/PNG outputs; standalone `.osc`
-  open/save lives on the Rack (`osc_open`/`osc_save`). Importing an `.osc` into an open
-  project or opening an embedded oscillation from a cue module in the Rack editor is not wired.
+  open/save lives on the Rack (`osc_open`/`osc_save`). `+ OSC` snapshots the Rack's instrument
+  and `IMPORT .osc` imports a file into the open project, each with a cue that plays it
+  (`oscAdd` + `cueAdd`). Opening an embedded oscillation from a cue module in the Rack editor
+  is not wired.
 - **Stage**: `#wbStage` / `F` enters Stage from SEQ; `Esc` returns.
 
 ## 6. Scenes and the trigger table
@@ -517,6 +585,14 @@ the clock, quantisation, hold/resume and the playhead offset.
   returns `PositionInfo`; `beat_now(now)` advances the clock and applies due actions.
 - `current_scene`, `current_scene_state`, `is_fading`, `scene_generation`,
   `scene_start_beat`, `param_value`, `requested_scene` expose the show state.
+- `fire_row(row, quantise)` fires a trigger row by hand on the caller's quantise (the jack bay's
+  path) and `scene(name, quantise)` launches a scene directly (the OSC
+  `/owb/session/scene/<name>` path) — both land on the same rail a MIDI/OSC event takes.
+- Tap modulators belong to the session (`Project::tap_modulators` installed by `Session::new`,
+  issue #25); `ShowRuntime` delegates `tap_modulators` / `set_tap_modulators` / `latch_tap`, so
+  the host that drives the tap latches the document's rows once per tap frame **before**
+  `frame_now` and the latched `Layer::Track` values are what the frame renders
+  ([`docs/live.md`](live.md) §tap).
 - `control_log()` / `control_log_jsonl()` return the trigger engine's deterministic control
   log; the same event stream and clock steps always give the same beats, frames and log
   bytes (live == replay). No wall clock, no RNG, no I/O.
@@ -526,7 +602,8 @@ the clock, quantisation, hold/resume and the playhead offset.
 ```
 owb show <file.owb> --dry [--clock internal|midi] [--bpm <tempo>] [--length <bars>]
          [--wav <file.wav>] [--out <file.png>] [--control <file.jsonl>]
-         [--events <file>] [--fs <hz>] [--res <px>] [--look <scope|oracle>]
+         [--events <file>] [--tap <file.wav>] [--fs <hz>] [--res <px>]
+         [--look <scope|oracle>] [--param <id>=<value>]...
 ```
 
 - `--dry` is required: the command renders to files and never opens an audio device.
@@ -538,6 +615,13 @@ owb show <file.owb> --dry [--clock internal|midi] [--bpm <tempo>] [--length <bar
   note-on (`#` comment, velocity defaults to 100; beats non-decreasing, notes `0..=127`,
   velocity `1..=127`). The notes go through `ShowRuntime::on_midi`, so trigger rows fire
   and scene/param actions land on their quantise points.
+- `--tap <file.wav>` replays a stereo WAV as the live music input: the frames are pumped through
+  the session's tap one video frame per frame (before the frame renders), so the document's
+  `tap_modulators` latch and the `audio` trigger rows fire from the WAV's own band flux; the
+  control log gains one `source: "tap"` line per delivered tap frame.
+- `--param <id>=<value>` (repeatable) overrides a registry value for the run, clamped through
+  the spec and logged as a `param` line; `motion.preset=<index>` selects a preset, `motion.loop`
+  is refused (exit 2) as in `render` ([`docs/live.md`](live.md) §CLI `--param id=value`).
 - `--length <bars>` bounds the render in bars of `meter[0]` beats (default: enough bars to
   cover one pass of the timeline); the frame grid is `n = samples_per_frame()` at `--fs`
   Hz (default 96000).
