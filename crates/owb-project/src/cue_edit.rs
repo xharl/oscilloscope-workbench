@@ -207,6 +207,30 @@ impl Project {
         Ok(self.oscillations.len() - 1)
     }
 
+    /// Replace the oscillation named `oscillation.name` in place (SEQ → Rack → SEQ: the
+    /// Rack's edits written back into the cue's oscillation) and return its index.
+    ///
+    /// Same rules as [`Project::add_oscillation`] — the whole document is re-validated
+    /// and nothing changes on error — except that the name must already exist: an
+    /// unknown name is refused (use `add_oscillation` for a new one), and the slot,
+    /// the cues pointing at it and any scene that names it keep pointing at it.
+    pub fn set_oscillation(&mut self, oscillation: Oscillation) -> Result<usize, String> {
+        let Some(index) = self
+            .oscillations
+            .iter()
+            .position(|o| o.name == oscillation.name)
+        else {
+            return Err(format!(
+                "oscillation {:?}: this project has no oscillation by that name",
+                oscillation.name
+            ));
+        };
+        let mut next = self.clone();
+        next.oscillations[index] = oscillation;
+        commit(self, next)?;
+        Ok(index)
+    }
+
     // ---------------------------------------------------------------------- scenes
 
     /// A scene name derived from `base` that the project does not use yet.

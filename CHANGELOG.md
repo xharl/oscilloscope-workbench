@@ -6,6 +6,17 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **SEQ ↔ Rack: the selected cue's oscillation is the Rack's instrument.** Switching to the
+  Rack from SEQ loads the selected cue's oscillation there — its source (text or file), every
+  registry value its graph carries (`graph_read_params`, the inverse of `rack_graph` through
+  `owb_project::targets::read`), its profile / look / motion / mix and its MIDI CC bindings —
+  as the Rack's own param-built instrument, so every knob edits it. Rack edits (knobs, source,
+  mixer) mark the binding dirty; switching back to SEQ rebuilds the oscillation the way
+  `+ OSC` does (`buildOscillation`, under the bound name, keeping `camera`/`morph`/`notes`) and
+  sends one `{op:'oscSet', oscillation}` batch that replaces it in place — `Project::set_oscillation`,
+  which validates like `oscAdd` and refuses an unknown name, so the cue keeps pointing at it and
+  the deck re-renders the edit. Opening a `.osc` or a bare graph JSON on the Rack drops the
+  binding.
 - **SEQ opens on an untitled empty `.owb` document** (`project_new`) — the deck no longer
   greys the cue field out when no file is open: SEQ calls `project_new`, which installs an
   in-memory draft (`path` empty, `name: "untitled"`, bpm 120, no cues, no oscillations), so

@@ -93,6 +93,9 @@
     rackKey: '',        // JSON key of the Rack graph request the graph was built for
     rackDirty: true,    // force the next `refreshRackGraph()` to rebuild
     rackError: null,    // last `rack_graph` failure message; cleared by a matching success
+    // SEQ ↔ Rack binding: the oscillation the Rack is editing (`{ name, dirty }`), set
+    // when the Rack adopts the SEQ-selected cue's oscillation and written back on SEQ.
+    rackOsc: null,
     rackUiError: null,  // { msg, panel } currently shown as a red chip on a Rack panel head
     // Static Rack graph for the preview transport (motion preset off; the engine
     // applies the motion tracks per frame from the request's motion fields).
@@ -2508,6 +2511,9 @@
   function markRackChange(opts = {}) {
     if (!state.booted) return; // the registry seed runs before the first graph
     state.rackDirty = true;
+    // A Rack edit on the oscillation bound from SEQ is a document edit: SEQ's re-entry
+    // writes it back (`flushRackOscToSeq`).
+    if (state.rackOsc) state.rackOsc.dirty = true;
     // The mixer ids never touch the graph: a gain/fader/law edit must not discard a
     // loaded custom graph the way a source/shape edit does.
     const mixOnly = typeof opts.id === 'string' && opts.id.startsWith('mix.');
@@ -4205,6 +4211,9 @@
       // CC edits are moving edits too: fastSeek while the CC stream is live.
       const movingEdit = Boolean(opts.moving || opts.source === 'cc');
       noteParamEdit(spec.id, { moving: movingEdit });
+      // Any parameter the oscillation carries marks the SEQ↔Rack binding dirty (profile,
+      // look, motion, mix, the graph ids); `render.*` is not part of an oscillation.
+      if (state.rackOsc && !String(spec.id).startsWith('render.')) state.rackOsc.dirty = true;
       if (spec.id === 'render.preview_fps') {
         // Playback rate only: reschedule the running transports, no frame render.
         rescheduleTransports();
@@ -6207,6 +6216,7 @@
     updateTransport();
     state.customGraph = null;
     state.rackDirty = true;
+    if (state.rackOsc) state.rackOsc.dirty = true;
     setProjectMode();
     // give the project a source-derived name when it is still untitled
     if (state.projectName === 'untitled.owbproj') {
@@ -6390,10 +6400,152 @@
     }
   }
 
+  // ── SEQ ↔ Rack: the selected cue's oscillation is the Rack's instrument ──
+  // The cue field selects an oscillation (`resolvedOscillation`): entering the Rack loads
+  // it there — its source, every registry value its graph carries (`graph_read_params`),
+  // its profile/look/motion/mix/CC bindings — and Rack edits are written back into it with
+  // an `oscSet` op when SEQ is entered again. `state.rackOsc` is that binding:
+  // `{ name, dirty }`, `null` when the Rack is not editing a project oscillation.
+  function seqCueOsc() {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues || !doc.cues.length) return null;
+    const i = Math.max(0, Math.min(doc.cues.length - 1, Number(wbp().cue) || 0));
+    const cue = doc.cues[i];
+    if (!cue) return null;
+    const name = cue.resolvedOscillation || cue.oscillation || '';
+    if (!name) return null;
+    return (doc.oscillations || []).find((o) => o.name === name) || null;
+  }
+
+  // The ProjectDoc oscillation summary in the shape `applyOscParams` reads (the `.osc`
+  // document shape: `{ profile, look{exposure,bloom,halo,slow_frac}, motion{mode,…} }`).
+  function seqOscParamsView(osc) {
+    return {
+      profile: osc.profile,
+      look: {
+        exposure: osc.exposure,
+        bloom: osc.bloom,
+        halo: osc.halo,
+        slow_frac: osc.slowFrac,
+      },
+      motion: {
+        mode: osc.motion,
+        period_beats: osc.motionPeriodBeats,
+        amp: osc.motionAmp,
+        phase: osc.motionPhase,
+      },
+    };
+  }
+
+  // Adopt the SEQ-selected oscillation as the Rack's instrument. Returns true when the
+  // Rack was rebound (a no-op when it is already bound to the same oscillation).
+  async function bindRackToSeqOsc() {
+    const doc = wbp().doc;
+    const osc = seqCueOsc();
+    if (!doc || !osc) {
+      state.rackOsc = null;
+      return false;
+    }
+    if (state.rackOsc && state.rackOsc.name === osc.name) return false;
+    let graph = null;
+    try {
+      graph = JSON.parse(osc.graphJson || 'null');
+    } catch (err) {
+      graph = null;
+    }
+    if (!graph || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
+      showError(`Oscillation "${osc.name}" has an unreadable graph`);
+      state.rackOsc = null;
+      return false;
+    }
+    // Every registry value the graph carries + its source node (the inverse of the
+    // Rack's own `rack_graph`). A failed read still loads the oscillation's fields.
+    let seed = null;
+    try {
+      seed = await invoke('graph_read_params', { graph: osc.graphJson });
+    } catch (err) {
+      console.warn('graph_read_params', err);
+    }
+    stopRackTransportForLoad();
+    if (seed && seed.source && seed.source.mode) {
+      if (seed.source.mode === 'file' && seed.source.text) {
+        setFileInfo(seed.source.text);
+        state.sourceMode = 'file';
+      } else {
+        state.sourceMode = 'text';
+        state.text = seed.source.text || '';
+      }
+    }
+    syncSourceUi();
+    if (seed && seed.values) {
+      for (const [id, value] of Object.entries(seed.values)) {
+        await setParamSilent(id, value);
+      }
+    }
+    await applyOscParams(seqOscParamsView(osc), osc.mix || null);
+    const mix = osc.mix || null;
+    state.mix = {
+      source: mix && (mix.source === 'file' || mix.source === 'stream') ? mix.source : 'none',
+      path: mix && mix.path ? oscResolveBed(mix.path, doc.path || '') : '',
+      device: (mix && mix.device) || '',
+      mute: Boolean(mix && mix.mute),
+    };
+    state.ccBindings = normalizeCcBindings(osc.ccBindings || []);
+    ccUi.echo = {};
+    syncCcMarks();
+    renderCcBindings();
+    syncBackendCcBindings();
+    // The Rack's own graph is the param-built instrument, not a frozen custom graph: every
+    // knob keeps editing it (the oscillation's graph is reproduced by `rack_graph`).
+    state.customGraph = null;
+    state.rackError = null;
+    state.frame = 0;
+    state.rackDirty = true;
+    state.projectName = `${osc.name}.osc`;
+    state.projectPath = '';
+    state.rackOsc = { name: osc.name, dirty: false };
+    setProjectMode();
+    syncMixUi();
+    updateTransport();
+    hideError();
+    logUi(`Rack ← ${osc.name}`);
+    await refreshParamValuesFromBackend();
+    syncMixUi();
+    return true;
+  }
+
+  // Write the Rack's edits back into the bound oscillation (entering SEQ): one validated
+  // `oscSet` batch, built the way `+ OSC` builds an oscillation, under the oscillation's
+  // own name, keeping the parts the Rack does not model (`camera`, `morph`, `notes`).
+  async function flushRackOscToSeq() {
+    const bound = state.rackOsc;
+    const doc = wbp().doc;
+    if (!bound || !bound.dirty || !doc) return false;
+    const oscInfo = (doc.oscillations || []).find((o) => o.name === bound.name);
+    if (!oscInfo || !doc.cues || !doc.cues.length) return false;
+    let osc;
+    try {
+      osc = await buildOscillation(doc.path || '');
+    } catch (err) {
+      wbShowError(errText(err));
+      return false;
+    }
+    osc.name = bound.name;
+    if (oscInfo.camera != null) osc.camera = oscInfo.camera;
+    if (oscInfo.morph != null) osc.morph = oscInfo.morph;
+    if (oscInfo.notes != null) osc.notes = oscInfo.notes;
+    bound.dirty = false;
+    queueSeqEdit('osc:sync', () => [{ op: 'oscSet', oscillation: osc }], { cueIndex: wbp().cue });
+    await waitSeqEdits();
+    return true;
+  }
+
   async function openOsc(path) {
     if (state.workbench && !confirmDiscard()) return;
     if (state.workbench) discardSeqDoc();
     stopRackTransportForLoad();
+    // A picked `.osc` is the Rack's own document, not an edit of a project oscillation.
+    state.rackOsc = null;
     const res = await invoke('osc_open', { path });
     const osc = (res && res.oscillation) || {};
     const mix = (res && res.mix) || osc.mix || null;
@@ -6460,6 +6612,8 @@
       if (state.workbench && !confirmDiscard()) return;
       if (state.workbench) discardSeqDoc();
       stopRackTransportForLoad();
+      // A picked graph JSON is the Rack's own document, not an edit of a project oscillation.
+      state.rackOsc = null;
       const text = await invoke('load_project', { path });
       let parsed;
       try {
@@ -6707,16 +6861,24 @@
       // Do not keep the editor's playback loop rendering behind the workbench.
       if (state.playing) stopPlay(false);
       if (liveActive()) wbLiveStop(false);
-      if (wbp().doc) {
-        updateSeqDoc();
-        renderProjectFrame(true);
-      } else {
-        // No document yet: show the empty deck, stop the Rack preview thread, and open
-        // the default untitled draft (`project_new`) so the cue field is live.
-        updateSeqDoc();
-        stopPreview();
-        ensureWbDraft();
+      const showDeck = () => {
+        if (wbp().doc) {
+          updateSeqDoc();
+          renderProjectFrame(true);
+        } else {
+          // No document yet: show the empty deck, stop the Rack preview thread, and open
+          // the default untitled draft (`project_new`) so the cue field is live.
+          updateSeqDoc();
+          stopPreview();
+          ensureWbDraft();
+        }
+      };
+      // Rack edits for the bound oscillation are written back into the document first,
+      // so the deck (and its frame) shows them.
+      if (state.rackOsc && state.rackOsc.dirty) {
+        return flushRackOscToSeq().then(showDeck);
       }
+      showDeck();
     } else {
       if (wbp().playing) wbStop(false);
       if (liveActive()) wbLiveStop(false);
@@ -6727,7 +6889,10 @@
       editState.fastSeekShown = false;
       updateRackSeekTag();
       setProjectMode();
-      return renderNow();
+      // The SEQ-selected oscillation becomes the Rack's instrument (source + every
+      // registry value its graph carries + profile/look/motion/mix/CC); render after it
+      // loads.
+      return bindRackToSeqOsc().then(() => renderNow());
     }
   }
 
@@ -8639,6 +8804,8 @@
   // (`ensureWbDraft`): both start with no frame on the screen.
   function adoptWbDoc(doc) {
     wbp().doc = doc;
+    // A new document: whatever oscillation the Rack was bound to belongs to the old one.
+    state.rackOsc = null;
     wbp().beat = 0;
     wbp().cue = 0;
     wbp().page = 0;
