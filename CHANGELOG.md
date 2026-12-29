@@ -86,6 +86,20 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **Live Rack audio was paced by a wall clock, not by the DAC (issue #35)** — the play thread
+  held its producer `LEAD_S = 0.1` (a 100 ms cushion) ahead of the device and the sink kept its
+  library-default ring (682.7 ms of stereo at 48/96 kHz), so a knob change was adopted up to
+  ~100 ms ahead of the output while `rack_play_status.bufferedMs` reported a fill nothing used.
+  The live sink is now sized from the frame (`rack_ring_ms`: 4 frames, floored at 4096 frames —
+  66.7 ms at 60 fps / 96 kHz) and the loop paces on the ring **fill** (`fill_target_slots`:
+  2 frames, or one device callback block when larger), so `bufferedMs` reads 1–2 frames and a
+  control change is audible within one or two frames. `RackPlayStatus.latencyMs` (audio line
+  `· <ms> ms`) reports ring fill + the device's own lead, which `CpalSink` now records from the
+  previously discarded `OutputCallbackInfo` (`playback − callback`) along with the callback's
+  block size (`block_frames()`); the callback telemetry and the ring-sizing policy
+  (`ring_slots`, `default_ring_slots`) are unit-tested, and the "half a second" ring comments are
+  corrected to 682.7 / 743.0 ms. `owb play`, `owb project play` and the SEQ live transport keep
+  their ring-paced / lead-paced models unchanged (#49 owns the fuller latency telemetry).
 - **SEQ's nameplate LCD and `RACK │ SEQ` rocker sat a keycap off the Rack's, and the live
   config drop-downs clipped their option text** — the Rack header key cluster is
   `rocker · OPEN · SAVE · RENDER · STAGE · RESET · DEV` (7 slots) while SEQ had 6 (no

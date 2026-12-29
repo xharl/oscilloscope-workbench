@@ -333,6 +333,7 @@ Every image under `docs/images/` must be referenced by a doc: the set above plus
 | HW15 | Console | no uncaught JS error, no failed Tauri command during HW1–HW14 | | | |
 | HW16 | Rack `STREAM`: `SOURCE B` → `STREAM`, pick an input/loopback device, play | `#rackMixStreamStat` shows rate/channels/buffered ms, dropouts stay low; mixing another source into the device is audible in channel B; the scope shows the captured trace while playing | | |
 | HW17 | Rack `STREAM`: unplug the device mid-run / reopen a `.osc` naming a missing device | play thread reports the error in the `#rackAudioLine` title or `#mixStreamStat` note; a missing saved device falls back to the default input with `saved device not found — using default input`; no crash | | |
+| HW18 | Rack audible play latency (#35): play, then move a gain/fader knob | `rack_play_status.bufferedMs` sits at 1–2 frames (≈ 17–33 ms at 60 fps / 96 kHz, not the 682.7 ms ring capacity); `latencyMs` ≈ fill + device buffer (> 0, tens of ms) and the audio line shows `· <ms> ms`; the knob change is heard within a frame or two (no ~0.1 s lag); `underruns` stays flat after startup; with `n = 4096` the ring is 170.7 ms of capacity and the readout says so | | |
 
 ## 9. What is NOT expected to work yet — do not file these
 

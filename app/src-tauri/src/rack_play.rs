@@ -29,10 +29,22 @@
 //!
 //! `rack_play_status` returns [`RackPlayStatus`]: `running`, `muted`, `dry`, `device`,
 //! `fs`, `n`, `fps`, `frame` (the last rendered absolute frame index), `frames` (frames
-//! rendered since start), `bufferedMs` (device ring fill), `dropouts` (frames the sink
-//! refused), `underruns` (device underrun samples), `error` (a run that ended by itself)
-//! and the `mix` echo (`source`, `gainA` / `gainB` in dB, `xfade`, `law`, `file`, `device`,
-//! `bufferedMs`, `underruns`, `overruns`, `deviceRate`, `deviceChannels`, `deviceNote`).
+//! rendered since start), `bufferedMs` (device ring fill), `latencyMs` (estimated output
+//! latency: ring fill + the device's own lead from `OutputCallbackInfo`), `dropouts`
+//! (frames the sink refused), `underruns` (device underrun samples), `error` (a run that
+//! ended by itself) and the `mix` echo (`source`, `gainA` / `gainB` in dB, `xfade`, `law`,
+//! `file`, `device`, `bufferedMs`, `underruns`, `overruns`, `deviceRate`,
+//! `deviceChannels`, `deviceNote`).
+//!
+//! # Latency: the ring is paced on its fill, not on a wall clock
+//!
+//! The live sink is sized from the frame ([`rack_ring_ms`], ~4 frames of capacity) and
+//! the loop paces the producer on the ring **fill**: it waits until `queued + need`
+//! fits under [`fill_target_slots`] (2 frames, or one device callback block when that is
+//! larger) and lets the DAC's drain be the clock. A control change is adopted at the next
+//! frame the producer renders, which sits at most the fill target ahead of the DAC —
+//! `fill + device buffer` (tens of ms), not the ring capacity. The dry sink has no clock
+//! and keeps the wall-clock grid.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -59,9 +71,15 @@ use crate::CcRuntime;
 
 /// Gain ramp length for a live gain/law/mute change, milliseconds (`RampedGains`).
 const RAMP_MS: f64 = 5.0;
-/// Cushion the real device is prefilled with before the deadline pacing starts (the live
-/// transport's `--lead-ms` default): a render hiccup cannot drain the ring to silence.
-const LEAD_S: f64 = 0.1;
+/// Ring fill the live loop keeps ahead of the DAC, in frames: the knob -> audible budget
+/// (fill + device buffer + the frame's own quantization). Issue #35.
+const RACK_FILL_FRAMES: f64 = 2.0;
+/// Ring capacity in frames of the run: the fill target + the frame in flight + one frame
+/// of slack. Capacity is a cap on a runaway producer, not the latency.
+const RACK_RING_FRAMES: f64 = 4.0;
+/// Ring capacity floor in frames: a device whose callback block is one 2048-frame ALSA
+/// period still fits its block plus a frame.
+const RACK_RING_MIN_FRAMES: f64 = 4096.0;
 /// Longest `rack_play_start` waits for the thread to prepare the run and open the device.
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest one frame write waits for ring room before the device is declared wedged.
@@ -204,6 +222,10 @@ pub struct RackPlayStatus {
     pub frames: u64,
     /// Device ring fill in milliseconds (`0` in dry mode).
     pub buffered_ms: f64,
+    /// Estimated output latency in milliseconds: the ring fill plus the device's own
+    /// lead (`OutputCallbackInfo` `playback - callback`; `0` when the backend reports
+    /// no timestamp or before the first callback). `0` in dry mode.
+    pub latency_ms: f64,
     /// Frames the output sink refused because the ring was full (`0` in dry mode).
     pub dropouts: u64,
     /// Device underrun samples since the run started (`0` in dry mode).
@@ -229,6 +251,7 @@ impl Default for RackPlayStatus {
             frame: 0,
             frames: 0,
             buffered_ms: 0.0,
+            latency_ms: 0.0,
             dropouts: 0,
             underruns: 0,
             error: None,
@@ -724,6 +747,16 @@ impl RackSink {
         }
     }
 
+    /// Estimated output latency in milliseconds: the ring fill plus the device's own
+    /// lead (`playback - callback`). `0` in dry mode, or when the backend reports no
+    /// device timestamp.
+    fn latency_ms(&self) -> f64 {
+        match self {
+            RackSink::Dry(_) => 0.0,
+            RackSink::Live(sink) => self.buffered_ms() + sink.device_latency_ms(),
+        }
+    }
+
     fn underruns(&self) -> u64 {
         match self {
             RackSink::Dry(_) => 0,
@@ -745,13 +778,35 @@ enum RackPushError {
     Failed(String),
 }
 
+/// Ring capacity request in milliseconds for a run of `n`-sample frames at `fs`:
+/// [`RACK_RING_FRAMES`] frames of audio, floored at [`RACK_RING_MIN_FRAMES`] — the
+/// capacity is a cap on a runaway producer, not the latency (the fill target is).
+fn rack_ring_ms(n: u32, fs: f64) -> f64 {
+    let frames = (RACK_RING_FRAMES * f64::from(n)).max(RACK_RING_MIN_FRAMES);
+    frames / fs * 1000.0
+}
+
+/// Ring fill target in ring slots for one frame (`need` = `slots_for(n)`, the frame's
+/// upper bound in slots): [`RACK_FILL_FRAMES`] frames of fill, never below one device
+/// callback block (`block_slots` = `block_frames() * 2` — a target under the block
+/// drains the ring to zero mid-block) and never below the frame itself, so the wait
+/// terminates.
+fn fill_target_slots(need: usize, block_slots: usize) -> usize {
+    ((RACK_FILL_FRAMES * need as f64).round() as usize)
+        .max(block_slots)
+        .max(need)
+}
+
 /// Queue one frame on the sink: the null sink takes it directly; the device sink waits
-/// for ring room instead of failing when the producer runs ahead of the callback (the
-/// live transport's rule), giving up only on a stop or a device that stopped draining.
+/// until the frame fits under the fill target instead of failing when the producer runs
+/// ahead of the callback, giving up only on a stop or a device that stopped draining.
+/// The DAC's drain is the clock: the fill stays at `target_slots`, so a control change
+/// is adopted within the fill (issue #35).
 fn push_rack_frame(
     sink: &mut RackSink,
     frame: &Frame,
     stop: &AtomicBool,
+    target_slots: usize,
 ) -> Result<(), RackPushError> {
     match sink {
         RackSink::Dry(sink) => sink
@@ -759,14 +814,15 @@ fn push_rack_frame(
             .map_err(|err| RackPushError::Failed(format!("rack: cannot write the frame: {err}"))),
         RackSink::Live(sink) => {
             let need = sink.slots_for(frame.n as usize);
-            if need > sink.ring_capacity_samples() {
+            let cap = sink.ring_capacity_samples();
+            if need > cap {
                 return Err(RackPushError::Failed(format!(
-                    "rack: one frame needs {need} ring slots but the ring holds {}",
-                    sink.ring_capacity_samples()
+                    "rack: one frame needs {need} ring slots but the ring holds {cap}"
                 )));
             }
+            let target = target_slots.clamp(need, cap);
             let deadline = Instant::now() + RING_WAIT;
-            while sink.queued_samples() + need > sink.ring_capacity_samples() {
+            while sink.queued_samples() + need > target {
                 if stop.load(Ordering::Relaxed) {
                     return Err(RackPushError::Stopped);
                 }
@@ -775,11 +831,16 @@ fn push_rack_frame(
                         "rack: the audio device stopped draining (queued {} of {} samples); \
                          last error: {:?}",
                         sink.queued_samples(),
-                        sink.ring_capacity_samples(),
+                        cap,
                         sink.last_error()
                     )));
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                // Sleep for the excess over the target, capped at 2 ms: the wait is the
+                // clock, so a sub-millisecond frame still gets a fine-grained poll.
+                let excess = (sink.queued_samples() + need - target) as f64;
+                let rate = f64::from(sink.sample_rate()).max(1.0);
+                let sleep = Duration::from_secs_f64((excess / (2.0 * rate)).min(0.002));
+                std::thread::sleep(sleep.max(Duration::from_micros(200)));
             }
             sink.write(frame).map_err(|err| {
                 RackPushError::Failed(format!("rack: cannot write to the device: {err}"))
@@ -789,16 +850,17 @@ fn push_rack_frame(
 }
 
 /// Open the run's sink: `NullSink` in dry mode, else the configured (or default) cpal
-/// output at the stream's sample rate in stereo. The error names the device, the way the
-/// live transport's refusal does.
-fn open_sink(fs: f64, options: &RackPlayOptions) -> Result<RackSink, String> {
+/// output at the stream's sample rate in stereo, with a ring sized from the frame
+/// ([`rack_ring_ms`]). The error names the device, the way the live transport's refusal
+/// does; a frame that cannot fit whole in the ring is a start refusal naming both numbers.
+fn open_sink(fs: f64, n: u32, options: &RackPlayOptions) -> Result<RackSink, String> {
     if options.dry {
         let mut sink = NullSink::default();
         sink.open(fs, 2)
             .map_err(|err| format!("rack: cannot open the null sink: {err}"))?;
         return Ok(RackSink::Dry(sink));
     }
-    let mut sink = CpalSink::new();
+    let mut sink = CpalSink::new().with_ring_ms(rack_ring_ms(n, fs));
     if let Some(device) = options
         .device
         .as_deref()
@@ -815,6 +877,16 @@ fn open_sink(fs: f64, options: &RackPlayOptions) -> Result<RackSink, String> {
             .unwrap_or_else(|| "the default output device".to_string());
         return Err(format!(
             "rack: cannot open audio output at {fs} Hz stereo on {label}: {err}"
+        ));
+    }
+    // A frame that does not fit whole in the ring is refused here, naming both
+    // numbers, instead of failing on frame k behind the 5 s drain watchdog.
+    let need = sink.slots_for(n as usize);
+    if need > sink.ring_capacity_samples() {
+        return Err(format!(
+            "rack: one frame of {n} samples needs {need} ring slots but the ring holds {} \
+             (lower the frame size)",
+            sink.ring_capacity_samples()
         ));
     }
     Ok(RackSink::Live(sink))
@@ -858,6 +930,7 @@ fn runner_status(
     dry: bool,
     device: Option<String>,
     buffered_ms: f64,
+    latency_ms: f64,
     dropouts: u64,
     underruns: u64,
     error: Option<String>,
@@ -893,6 +966,7 @@ fn runner_status(
         frame: runner.last_frame,
         frames: runner.frames,
         buffered_ms,
+        latency_ms,
         dropouts,
         underruns,
         error,
@@ -921,7 +995,7 @@ fn rack_play_thread(
                 return;
             }
         };
-    let mut sink = match open_sink(runner.fs, &options) {
+    let mut sink = match open_sink(runner.fs, runner.n, &options) {
         Ok(sink) => sink,
         Err(err) => {
             let _ = ready.send(Err(err));
@@ -930,7 +1004,7 @@ fn rack_play_thread(
     };
     let dry = options.dry;
     let device = sink.device_label();
-    let startup = runner_status(&runner, true, dry, device.clone(), 0.0, 0, 0, None);
+    let startup = runner_status(&runner, true, dry, device.clone(), 0.0, 0.0, 0, 0, None);
     publish_status(&shared, startup.clone());
     if ready.send(Ok(startup)).is_err() {
         // The command that asked for this run is gone: do not play on, and leave a
@@ -942,6 +1016,7 @@ fn rack_play_thread(
             dry,
             device,
             0.0,
+            0.0,
             0,
             0,
             Some("rack: start canceled".to_string()),
@@ -950,14 +1025,10 @@ fn rack_play_thread(
         return;
     }
 
-    // The frame grid: frame n (0-based from the start) is due at max(0, n - lead) . dt.
-    // The lead prefills the device ring; the ring wait paces a slower device.
+    // The wall-clock grid, dry mode only (the null sink has no clock): frame k is due at
+    // k . dt after the start. The live sink is paced by the DAC through the ring fill
+    // target in `push_rack_frame`, so no sleep on a clock is involved there.
     let mut dt = f64::from(runner.n) / runner.fs;
-    let mut lead_frames: u64 = if dry {
-        0
-    } else {
-        (LEAD_S / dt).round().max(0.0) as u64
-    };
     let mut start = Instant::now();
     let mut k = from_frame;
     let mut written = 0u64;
@@ -978,17 +1049,14 @@ fn rack_play_thread(
             match runner.update(request) {
                 Ok(()) => {
                     update_error = None;
-                    // The frame length / rate may have changed: pace the new grid and
-                    // rebase the origin so the frames already written keep their time.
+                    // The frame length / rate may have changed: the dry grid follows it
+                    // (rebase the origin so the frames already written keep their time);
+                    // the live ring's need/target are re-derived from the runner every
+                    // frame, so a resolution change paces itself.
                     let new_dt = f64::from(runner.n) / runner.fs;
                     if (new_dt - dt).abs() > f64::EPSILON {
                         dt = new_dt;
-                        lead_frames = if dry {
-                            0
-                        } else {
-                            (LEAD_S / dt).round().max(0.0) as u64
-                        };
-                        let due = (written as f64 - 1.0 - lead_frames as f64).max(0.0);
+                        let due = (written as f64 - 1.0).max(0.0);
                         start = Instant::now() - Duration::from_secs_f64(due * dt);
                     }
                 }
@@ -1003,7 +1071,16 @@ fn rack_play_thread(
                 break;
             }
         };
-        match push_rack_frame(&mut sink, &frame, &shared.stop) {
+        // The live sink's fill target: 2 frames, or one device callback block once the
+        // callback has reported one (0 before the first callback).
+        let target_slots = match &sink {
+            RackSink::Dry(_) => 0,
+            RackSink::Live(s) => fill_target_slots(
+                s.slots_for(runner.n as usize),
+                s.block_frames() as usize * 2,
+            ),
+        };
+        match push_rack_frame(&mut sink, &frame, &shared.stop, target_slots) {
             Ok(()) => {}
             Err(RackPushError::Stopped) => break,
             Err(RackPushError::Failed(err)) => {
@@ -1019,28 +1096,33 @@ fn rack_play_thread(
             dry,
             device.clone(),
             sink.buffered_ms(),
+            sink.latency_ms(),
             sink.dropouts(),
             sink.underruns(),
             update_error.clone(),
         );
         status.muted = shared.muted.load(Ordering::Relaxed);
         publish_status(&shared, status);
-        // Pace to the frame rate (the ring alone would let the lead grow to the buffer).
-        let due = written as f64 - 1.0 - lead_frames as f64;
-        if due > 0.0 {
-            let target = start + Duration::from_secs_f64(due * dt);
-            let now = Instant::now();
-            if target > now {
-                std::thread::sleep(target - now);
+        // Dry mode keeps the wall-clock grid; the live sink was paced inside
+        // `push_rack_frame` by the ring filling to its target.
+        if dry {
+            let due = written as f64 - 1.0;
+            if due > 0.0 {
+                let target = start + Duration::from_secs_f64(due * dt);
+                let now = Instant::now();
+                if target > now {
+                    std::thread::sleep(target - now);
+                }
             }
         }
     }
     let buffered = sink.buffered_ms();
+    let latency = sink.latency_ms();
     let dropouts = sink.dropouts();
     let underruns = sink.underruns();
     sink.close();
     let mut final_status = runner_status(
-        &runner, false, dry, device, buffered, dropouts, underruns, error,
+        &runner, false, dry, device, buffered, latency, dropouts, underruns, error,
     );
     final_status.muted = shared.muted.load(Ordering::Relaxed);
     publish_status(&shared, final_status);
@@ -1783,7 +1865,7 @@ mod tests {
         values.insert("mix.law".into(), 1.0);
         let req = request(values, Some(file_mix(&bed_file.text(), true)));
         let runner = RackRunner::prepare(req.clone(), 0).expect("prepare");
-        let status = runner_status(&runner, true, true, None, 0.0, 0, 0, None);
+        let status = runner_status(&runner, true, true, None, 0.0, 0.0, 0, 0, None);
         assert!(status.muted);
         let echo = status.mix.clone();
         let law = match echo.law.as_str() {
@@ -1899,7 +1981,7 @@ mod tests {
             f1.xy.iter().all(|v| *v == 0.0),
             "a starved stream with B only is silence"
         );
-        let status = runner_status(&runner, true, true, None, 0.0, 0, 0, None);
+        let status = runner_status(&runner, true, true, None, 0.0, 0.0, 0, 0, None);
         assert_eq!(status.mix.source, "stream");
         assert_eq!(status.mix.device_rate, Some(96_000));
         assert_eq!(status.mix.device_channels, Some(2));
@@ -1975,7 +2057,7 @@ mod tests {
         let req_none = request(values, None);
         runner.update(req_none).expect("the update is adopted");
         assert_eq!(runner.source, MixSource::None);
-        let status = runner_status(&runner, true, true, None, 0.0, 0, 0, None);
+        let status = runner_status(&runner, true, true, None, 0.0, 0.0, 0, 0, None);
         assert_eq!(status.mix.source, "none");
         assert_eq!(status.mix.underruns, 0, "no capture is open any more");
         assert!(status.mix.device_rate.is_none());
@@ -2064,5 +2146,58 @@ mod tests {
         assert_eq!(latest.xy, vec![0.5, 0.6, 0.7, 0.8]);
         slot.clear();
         assert!(slot.latest().is_none());
+    }
+
+    /// The live ring is sized from the frame, not the 682.7 ms library default: 4
+    /// frames of capacity (floored at 4096 frames for a 2048-frame device period),
+    /// so a frame always fits twice over and the capacity can never be the latency.
+    #[test]
+    fn rack_ring_ms_fits_a_frame_and_the_fill() {
+        for fs in [44_100.0, 48_000.0, 96_000.0] {
+            for n in [512u32, 1024, 1600, 4096] {
+                let ms = rack_ring_ms(n, fs);
+                let frames = ms / 1000.0 * fs;
+                let want = (4.0 * f64::from(n)).max(4096.0);
+                assert!(
+                    (frames - want).abs() < 1e-6,
+                    "n {n} fs {fs}: {frames} frames, want {want}"
+                );
+                // two whole frames of the run always fit (write is all-or-nothing)
+                assert!(frames >= 2.0 * f64::from(n), "n {n} fs {fs}: {frames} frames");
+                // and the ring is a few frames at most, never the 682.7 ms default
+                assert!(ms < 400.0, "n {n} fs {fs}: {ms} ms");
+            }
+        }
+        // the 60 fps / 96 kHz case: 1600 samples -> 66.7 ms of ring, not 682.7;
+        // a small frame hits the 4096-frame floor (42.7 ms at 96 kHz).
+        assert!((rack_ring_ms(1600, 96_000.0) - 66.67).abs() < 0.01);
+        assert!((rack_ring_ms(512, 96_000.0) - 42.67).abs() < 0.01);
+    }
+
+    /// The fill target is 2 frames of the run, raised to one device callback block
+    /// when the block is larger, and never below the frame itself (the wait must
+    /// terminate: a target under `need` is unreachable). Both arguments are ring
+    /// slots: `need = slots_for(n)`, `block_slots = block_frames() * 2`.
+    #[test]
+    fn fill_target_is_two_frames_or_one_block() {
+        // need = slots_for(n) = 2n without a rate fallback
+        assert_eq!(fill_target_slots(3200, 0), 6400); // 2 frames of 1600 samples
+        assert_eq!(fill_target_slots(3200, 1024), 6400); // a 512-frame block -> 1024 slots
+        assert_eq!(fill_target_slots(3200, 4096), 6400); // a 2048-frame block -> 4096 slots
+        assert_eq!(fill_target_slots(1024, 4096), 4096); // a 2048-frame block beats 2 frames
+        assert_eq!(fill_target_slots(1024, 0), 2048); // 2 frames of 256 samples
+        assert_eq!(fill_target_slots(50, 10), 100);
+        assert!(fill_target_slots(1, 0) >= 1);
+    }
+
+    /// The dry sink has no device term and no fill: both figures read 0.
+    #[test]
+    fn dry_sink_reports_zero_latency() {
+        let mut sink = RackSink::Dry(NullSink::default());
+        if let RackSink::Dry(s) = &mut sink {
+            s.open(96_000.0, 2).expect("null sink opens");
+        }
+        assert_eq!(sink.buffered_ms(), 0.0);
+        assert_eq!(sink.latency_ms(), 0.0);
     }
 }
