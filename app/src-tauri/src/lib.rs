@@ -5383,6 +5383,28 @@ fn rack_graph(req: owb_project::rack::RackRequest) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The track bundle of a motion preset (`owb_project::motion::preset_tracks`) — the
+/// Motion Tracks sheet opens on a preset as a read-only list of exactly the tracks the
+/// engine evaluates, and **Copy to custom** materialises them as the oscillation's own
+/// `tracks`. `custom` has no bundle of its own (the sheet edits the document's tracks);
+/// the legacy `spin` spelling resolves like `spin_z`.
+#[tauri::command]
+fn motion_preset_tracks(
+    preset: String,
+    amp: f64,
+    period_beats: f64,
+    phase: f64,
+) -> Result<Vec<owb_project::MotionTrack>, String> {
+    let parsed = MotionPreset::parse(&preset)
+        .ok_or_else(|| format!("unknown motion preset {preset:?}"))?;
+    Ok(owb_project::motion::preset_tracks(
+        parsed,
+        amp,
+        period_beats,
+        phase,
+    ))
+}
+
 /// The app settings from `<app config dir>/settings.json`; defaults when the file is
 /// missing or malformed. `Err` when the config directory cannot be resolved.
 #[tauri::command]
@@ -6656,6 +6678,7 @@ pub fn run() {
             project_new,
             graph_read_params,
             graph_patch_params,
+            motion_preset_tracks,
             project_save,
             project_transport,
             project_render,
@@ -10940,6 +10963,27 @@ mod tests {
             flat.debug.unwrap().xy.iter().all(|v| v.abs() < 1e-9),
             "zero mix gains must silence the trace (the flat centre trace)"
         );
+    }
+
+    /// The Motion Tracks sheet's `Copy to custom`: the preset bundle it lists is the one
+    /// the engine evaluates (`preset_tracks`), `custom` has none, and an unknown or legacy
+    /// name is refused or resolved rather than silently guessed.
+    #[test]
+    fn motion_preset_tracks_command_returns_the_preset_bundle() {
+        let sway = motion_preset_tracks("sway".into(), 0.1, 2.0, 0.0).unwrap();
+        assert_eq!(sway.len(), 3, "sway = rz + ty + sy: {sway:?}");
+        assert_eq!(sway[0].target, "xform.rz");
+        assert!((sway[0].amount - 9.0).abs() < 1e-12, "90 deg x amp");
+        assert_eq!(sway[0].period_beats, 2.0);
+        // The bundle equals what the Rack graph evaluates for the same spec.
+        let custom = motion_preset_tracks("custom".into(), 0.1, 2.0, 0.0).unwrap();
+        assert!(custom.is_empty(), "custom has no bundle: the document owns the tracks");
+        // Legacy `spin` resolves exactly like `spin_z`.
+        let spin = motion_preset_tracks("spin".into(), 0.1, 2.0, 0.0).unwrap();
+        let spin_z = motion_preset_tracks("spin_z".into(), 0.1, 2.0, 0.0).unwrap();
+        assert!(!spin.is_empty());
+        assert_eq!(spin, spin_z);
+        assert!(motion_preset_tracks("sideways".into(), 0.1, 2.0, 0.0).is_err());
     }
 
     /// `osc_save` writes a validated `.osc` document and `osc_open` returns the same

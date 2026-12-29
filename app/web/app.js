@@ -113,6 +113,10 @@
     previewGraphKey: '',
     previewGraphError: null,
     motion: { loop: 120 },
+    // Custom motion tracks of the Rack's oscillation (`MotionSpec.tracks`, the `custom`
+    // preset's own bundle). The Motion Tracks sheet edits this list; a non-custom preset
+    // ignores it and expands its own bundle in the backend.
+    motionTracks: [],
     loop: true,          // Rack transport loop (L / LOOP key)
     registryCounts: { signal: 0, screen: 0 },
     // Derived from the registry params (`look.kind`, `profile.kind`, `render.raster`,
@@ -628,6 +632,9 @@
       bpm: 120,
       mix: rackMixBlock(),
       tapModulators: tapModulatorsPayload(),
+      // The `custom` preset's own tracks travel with the request (`RackRequest.motion_tracks`);
+      // every other preset expands its bundle from `motion.preset` in the backend.
+      ...(oscPresetName() === 'custom' ? { motionTracks: state.motionTracks } : {}),
     };
   }
 
@@ -837,6 +844,8 @@
         req.motionAmp = numberOrUndefined(state.paramValues['motion.amp']);
         req.motionPeriodBeats = numberOrUndefined(state.paramValues['motion.period_beats']);
         req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
+        // `custom` evaluates the oscillation's own tracks per frame (issue #26).
+        if (oscPresetName() === 'custom') req.motionTracks = state.motionTracks;
         req.bpm = 120;
       }
       const mixFields = mixPreviewFields();
@@ -1782,6 +1791,7 @@
         req.motionAmp = numberOrUndefined(state.paramValues['motion.amp']);
         req.motionPeriodBeats = numberOrUndefined(state.paramValues['motion.period_beats']);
         req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
+        if (oscPresetName() === 'custom') req.motionTracks = state.motionTracks;
         req.bpm = 120;
       }
       const resp = await invoke('render', { req });
@@ -6567,14 +6577,8 @@
     return String(spec.discrete[discreteIndex(spec, state.paramValues['motion.preset'])] || 'off');
   }
 
-  // The oscillation motion model knows four modes; the 14 Rack presets collapse onto
-  // them (spin_* → spin, off → off, pulse → pulse, the rest sway).
-  function oscMotionMode(preset) {
-    if (preset === 'off') return 'off';
-    if (preset === 'pulse') return 'pulse';
-    if (preset.startsWith('spin')) return 'spin';
-    return 'sway';
-  }
+  // The document's motion block is the canonical `MotionSpec` (`preset` + numbers +
+  // `tracks`); the legacy four-mode collapse lives in the backend now.
 
   function oscSaveDefaultName() {
     const base = state.projectName && state.projectName !== 'untitled.owbproj'
@@ -6596,10 +6600,13 @@
       profile: renderProfileName(),
       graph,
       motion: {
-        mode: oscMotionMode(oscPresetName()),
+        preset: oscPresetName(),
         period_beats: paramNumber('motion.period_beats', 2),
         amp: paramNumber('motion.amp', 0.1),
         phase: paramNumber('motion.phase', 0),
+        // The `custom` preset's own tracks (`MotionSpec.tracks`): written as they are and
+        // re-read identical on open (`docs/live.md` Motion).
+        tracks: state.motionTracks,
       },
       look: {
         exposure: paramNumber('look.exposure', 3.6),
@@ -6660,11 +6667,16 @@
     const motion = osc.motion || {};
     const presetSpec = paramSpecs.get('motion.preset');
     if (presetSpec && presetSpec.discrete) {
-      const mode = String(motion.mode || 'off');
-      const want = mode === 'spin' ? 'spin_x' : mode;
+      // The document's `motion.preset` is canonical; a legacy `{ mode }` block (or an
+      // older `seqOscParamsView`) maps through the legacy spellings (`spin` = `spin_z`).
+      const raw = String(motion.preset || motion.mode || 'off');
+      const want = raw === 'spin' ? 'spin_z' : raw;
       const idx = presetSpec.discrete.indexOf(want);
       if (idx >= 0) await setParamSilent('motion.preset', idx);
     }
+    state.motionTracks = Array.isArray(motion.tracks)
+      ? JSON.parse(JSON.stringify(motion.tracks))
+      : [];
     for (const [id, v] of [
       ['motion.period_beats', motion.period_beats],
       ['motion.amp', motion.amp],
@@ -6708,7 +6720,7 @@
   }
 
   // The ProjectDoc oscillation summary in the shape `applyOscParams` reads (the `.osc`
-  // document shape: `{ profile, look{exposure,bloom,halo,slow_frac}, motion{mode,…} }`).
+  // document shape: `{ profile, look{exposure,bloom,halo,slow_frac}, motion{preset,…} }`).
   function seqOscParamsView(osc) {
     return {
       profile: osc.profile,
@@ -6719,10 +6731,11 @@
         slow_frac: osc.slowFrac,
       },
       motion: {
-        mode: osc.motion,
+        preset: osc.motion,
         period_beats: osc.motionPeriodBeats,
         amp: osc.motionAmp,
         phase: osc.motionPhase,
+        tracks: osc.motionTracks || [],
       },
     };
   }
