@@ -129,6 +129,10 @@ pub fn linear_srgb(xy: Xy) -> [f64; 3] {
 }
 
 /// sRGB opto-electronic transfer (IEC 61966-2-1): linear → encoded, clamped to [0, 1].
+///
+/// The power segment uses [`crate::detmath::pow`] rather than `f64::powf`: the 8-bit
+/// lookup table built from this function must be byte-identical across the Linux and
+/// Windows builds the repo gates on (issue #46), and libm `pow` may differ by an ulp.
 pub fn srgb_encode(v: f64) -> f64 {
     // NaN has no meaningful encoding; map it to 0 so the transfer stays total.
     let v = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) };
@@ -136,7 +140,7 @@ pub fn srgb_encode(v: f64) -> f64 {
         // Linear toe, continuous with the power segment at 0.0031308 → 0.04045.
         12.92 * v
     } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+        1.055 * crate::detmath::pow(v, 1.0 / 2.4) - 0.055
     }
 }
 

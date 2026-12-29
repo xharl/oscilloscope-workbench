@@ -685,15 +685,18 @@ pub(crate) type TonemapLut = [f32; TONEMAP_LUT_N + 1];
 
 /// `1 − e^{−L}` at `L = i / 2048` for `i = 0..=65536`, in f32 — built once (issue #48).
 ///
-/// Same shape as [`srgb_lut`]: one 256 KB table, `LUT[i]` and `LUT[i+1]` share a cache line, so
-/// the interpolated read below is one miss at worst. Hot loops hoist it and call [`tonemap_in`].
+/// The exponential is [`crate::detmath::exp`], not libm: the table must be byte-identical
+/// on every platform the repo gates on (issue #46), and the pin test
+/// `issue_46_tonemap_lut_is_byte_pinned` asserts its hash. Same shape as [`srgb_lut`]: one
+/// 256 KB table, `LUT[i]` and `LUT[i+1]` share a cache line, so the interpolated read below
+/// is one miss at worst. Hot loops hoist it and call [`tonemap_in`].
 pub(crate) fn tonemap_lut() -> &'static TonemapLut {
     use std::sync::OnceLock;
     static LUT: OnceLock<Box<TonemapLut>> = OnceLock::new();
     LUT.get_or_init(|| {
         let mut t = Box::new([0.0f32; TONEMAP_LUT_N + 1]);
         for (i, v) in t.iter_mut().enumerate() {
-            *v = (1.0 - (-(i as f64 / TONEMAP_SCALE)).exp()) as f32;
+            *v = (1.0 - crate::detmath::exp(-(i as f64 / TONEMAP_SCALE))) as f32;
         }
         t
     })
@@ -754,6 +757,10 @@ pub(crate) fn tonemap(l: f64) -> f32 {
 const SRGB_LUT_N: usize = 65536;
 
 /// `round(255 · srgb_encode(i / (N−1)))` for every table step, built once.
+///
+/// [`srgb_encode`] takes its power segment from [`crate::detmath`] (no libm `pow`), so the
+/// table is byte-identical on every platform (issue #46; pinned by
+/// `issue_46_srgb_lut_is_byte_pinned`).
 fn srgb_lut() -> &'static [u8; SRGB_LUT_N] {
     use std::sync::OnceLock;
     static LUT: OnceLock<Box<[u8; SRGB_LUT_N]>> = OnceLock::new();
@@ -2095,6 +2102,52 @@ mod tests {
             let want = (1.0 - (-l).exp()) as f32;
             assert_eq!(tonemap(l), want, "L = {l}");
         }
+    }
+
+    // ---- platform-pinned lookup tables (issue #46) -----------------------------------------
+
+    /// FNV-1a 64 of `bytes`: a dependency-free content pin for a lookup table.
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Both tables are built from [`crate::detmath`] (IEEE basic ops, no libm), so this hash
+    /// is the same on the Ubuntu and Windows runners the repo gates on. A libm-built table
+    /// would make the 8-bit golden rasters platform-dependent at a rounding boundary; the
+    /// pin catches any change to the table (a different `exp`/`pow`, a step count, a
+    /// constant) here instead of as an unexplained golden diff on another OS.
+    #[test]
+    fn issue_46_tonemap_lut_is_byte_pinned() {
+        let t = tonemap_lut();
+        assert_eq!(t[0], 0.0, "L = 0 maps to 0");
+        assert_eq!(t[TONEMAP_LUT_N], 1.0, "L = 32 saturates to 1.0");
+        let mut bytes = Vec::with_capacity(t.len() * 4);
+        for v in t.iter() {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            fnv1a64(&bytes),
+            0x389f_5f15_1c1e_a817,
+            "the tone-map table changed: re-check the golden rasters before re-pinning"
+        );
+    }
+
+    /// Same pin for the 8-bit sRGB encode table (`round(255 · srgb_encode(i/65535))`).
+    #[test]
+    fn issue_46_srgb_lut_is_byte_pinned() {
+        let t = srgb_lut();
+        assert_eq!(t[0], 0, "linear 0 encodes to byte 0");
+        assert_eq!(t[SRGB_LUT_N - 1], 255, "linear 1 encodes to byte 255");
+        assert_eq!(
+            fnv1a64(t),
+            0x8c01_7252_713a_a969,
+            "the sRGB encode table changed: re-check the golden rasters before re-pinning"
+        );
     }
 
     // ---- reuse of the composite planes (issue #51) -----------------------------------------

@@ -209,6 +209,24 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **Exported MP4s are tagged limited-range BT.709 and the lookup tables are platform-pinned
+  (issue #46)** — `pipeline::VideoPipe` streamed full-range RGB24/gray into
+  `libx264 -pix_fmt yuv420p` with no colour metadata, so swscale converted with its default
+  BT.601 matrix and `ffprobe` on the output read `color_space` / `color_primaries` /
+  `color_transfer = unknown`: every player guessed, and a saturated P31 green is where a
+  601/709 mismatch shows. The pipe now converts explicitly
+  (`-vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p`), tags the stream
+  (`-x264-params colorprim=bt709:transfer=bt709:colormatrix=bt709`, `-color_range tv`) and
+  keeps the container byte-reproducible (`-fflags +bitexact`, `-flags:v +bitexact`,
+  `-map_metadata -1`, a pinned `-threads 4` — x264's default derives from the host's core
+  count and changes the bitstream). The gray oracle raster keeps its previous full→limited
+  mapping; the photoreal RGB path is the one whose matrix changes (601 → 709). The tone-map
+  and sRGB encode tables were built from libm `exp`/`pow`, which may differ by an ulp across
+  platforms at an 8-bit rounding boundary; they now come from `owb-sim::detmath` (Cody–Waite
+  `exp`, atanh-series `ln`, `pow = exp(y·ln x)` over IEEE basic arithmetic only) and are
+  pinned by an FNV-1a 64 hash of their bytes (`issue_46_tonemap_lut_is_byte_pinned`,
+  `issue_46_srgb_lut_is_byte_pinned`) — both tables are bit-identical to the previous
+  libm-built tables on Linux. `docs/architecture.md` §10.7 updated.
 - **A knob edit on the Rack rewrote the bound oscillation's stored look and materialised a
   mixer block (issue #66)** — the SEQ → Rack → SEQ write-back rebuilt the oscillation through
   `buildOscillation`, which hard-coded `look.slow_tau_ms: 50` (the `OscLook` default — the field
