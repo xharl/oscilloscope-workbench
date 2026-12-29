@@ -6,6 +6,23 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **SEQ cue thumbnails in the deck rail (issue #22)** — every cue module's glass tile
+  (`.sd-m-glass`) now carries a real rendered frame instead of the dark placeholder: the cue's
+  first **settled** frame at the render raster, rendered single-exposure through the full CRT
+  composite (the cue's look, the project's first-cue profile) by the new `project_thumbnail`
+  command, and byte-identical to `owb project render --out --beat <startBeat + transitionBeats>`
+  at the same `--res`. The settled beat (`Project::cue_settled_beat`, mirroring the CLI's
+  `plan.beat_of(plan.frame_of(...))`) is `startBeat` for a `cut` cue and the first frame past
+  the transition window for a `blend` / `morph` cue — a cue's literal first frame is the
+  outgoing cue at amount 0. The render runs on the engine worker on a throwaway tube (the
+  preview tube, the phosphor history and the PNG-export slots are swapped out and restored; the
+  engine transport is pinned to the document's bpm for the render, so a `project_transport`
+  preview override neither leaks in nor is lost). The frontend caches thumbnails by a
+  fingerprint of everything the frame depends on (raster, document tempo, sample budget and
+  path, the first cue's profile, the cue, its oscillation, its scene), renders only the visible
+  nine-cue page, one request at a time, and defers while the SEQ transport plays, a live run
+  owns the transport or a cue/deck edit is unsaved — an edited cue invalidates only its own
+  tile. No new SEQ control.
 - **Rack mixer stream input (issue #11)** — channel B can be a live audio input: new
   `owb-audio::capture` (`CaptureSource::open(device, fs)`: cpal input stream → ~40 ms stereo
   ring at the device rate, 1 ch duplicated / 2 ch straight / >2 ch first two, integer formats
@@ -52,6 +69,14 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Changed
 
+- **The replay window is a setting (issue #22)** — Settings → PLAYBACK gains **Replay tail**
+  (0–600 frames, default 96, persisted as `replayTailFrames`): the cap on the Rack's fast-seek
+  replay window, which still comes from the tube's time constants (`ceil(ln 48 · τ · fps)`, 12
+  frames at the default look); `0` never sends `fastSeek`, so every edit replays exactly from
+  frame 0. **Exact settle** (0–2000 ms, default 300, `replaySettleMs`) is the idle delay before
+  the exact frame replaces the fast-seek frame. The default values reproduce the previous
+  behaviour byte for byte; the cap reaches the engine through a `ReplayPolicy` worker job applied
+  at boot (`settings.json`) and on Save. `docs/gui.md` states the resulting policy.
 - **One shared HTTP/JPEG preview server for `owb view` and `owb scope` (issue #19)** — the
   duplicated latest-frame slot, request parser, three routes (`/`, `/stream.mjpg`,
   `/frame.jpg`), accept loop and JPEG encoder now live once in `crates/owb-cli/src/cmd/mjpeg.rs`

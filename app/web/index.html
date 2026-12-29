@@ -798,6 +798,17 @@
           <input type="range" id="settingsPreviewFps" min="1" max="60" step="1" value="10" />
           <output class="val" id="settingsPreviewFpsValue">10</output>
         </div>
+        <div class="field-row">
+          <label class="mini-label" for="settingsReplayTail">Replay tail</label>
+          <input type="number" id="settingsReplayTail" min="0" max="600" step="1" value="96"
+            title="Fast-seek replay window cap, frames — 0 = exact replay (no fast-seek); a slow cue's window is capped here" />
+        </div>
+        <div class="row gap">
+          <label class="mini-label" for="settingsReplaySettle">Exact settle</label>
+          <input type="range" id="settingsReplaySettle" min="0" max="2000" step="50" value="300" />
+          <output class="val" id="settingsReplaySettleValue">300</output>
+        </div>
+        <p class="insp-note subtle">Replay tail caps how far back a moving signal edit replays (0 = exact frame only); Exact settle is the idle ms before the exact frame replaces the fast-seek frame.</p>
       </section>
       <section class="settings-section" aria-labelledby="settingsScreenHeading">
         <div class="section-head">

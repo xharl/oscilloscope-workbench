@@ -1221,6 +1221,67 @@ impl Project {
         self.cues.iter().map(|cue| cue.length_beats).sum()
     }
 
+    /// The render-grid beat a cue's first **settled** frame is taken at (issue #22): the
+    /// midpoint of the frame containing `startBeat + transitionBeats`.
+    ///
+    /// A cue's transition window is its first beats ([`Project::locate`] keeps `outgoing`
+    /// while `beat_in_cue < span`), so a `blend` / `morph` cue's literal first frame is the
+    /// outgoing cue at amount 0; the first frame that shows the cue itself is the settled
+    /// one. A `cut` cue's span is zero, so its settled beat is its start beat.
+    ///
+    /// The arithmetic mirrors `owb project render --out --beat`: the grid runs at
+    /// `n / fs · bpm / 60` beats per frame, the target beat belongs to
+    /// `floor(target / bpf)` (clamped to the last frame of [`total_beats`](Self::total_beats),
+    /// with the CLI's whole-frame snap), and a frame is rendered at the midpoint of its
+    /// span — so the result is the beat `plan.beat_of(plan.frame_of(start + span))` gives.
+    /// A transition spanning the whole cue (`transitionBeats == lengthBeats`) has no
+    /// settled beat inside it: the target is held half a frame inside the cue's end.
+    pub fn cue_settled_beat(
+        &self,
+        cue_index: usize,
+        n: u32,
+        fs: f64,
+        bpm: f64,
+    ) -> Result<f64, String> {
+        let cue = self
+            .cues
+            .get(cue_index)
+            .ok_or_else(|| format!("project has no cue {cue_index}"))?;
+        let bpf = f64::from(n) / fs * (bpm / 60.0);
+        if !(bpf.is_finite() && bpf > 0.0) {
+            return Err(format!("cue {cue_index}: beats per frame is {bpf}"));
+        }
+        let total = self.total_beats();
+        if !(total.is_finite() && total > 0.0) {
+            return Err(format!("project {:?} has no beats", self.name));
+        }
+        let start = self.cue_start_beats(cue_index);
+        let end = start + cue.length_beats;
+        let span = cue.transition.span_beats().max(0.0);
+        let mut target = start + span;
+        if target >= end {
+            target = (end - 0.5 * bpf).max(start);
+        }
+        // The grid's frame count, with the CLI's whole-frame snap (`whole_frames`).
+        let ratio = total / bpf;
+        let nearest = ratio.round();
+        let frames = if (ratio - nearest).abs() <= 1e-9 * ratio.max(1.0) {
+            nearest as u64
+        } else {
+            ratio.ceil() as u64
+        }
+        .max(1);
+        let raw = (target / bpf).floor();
+        let frame = if !raw.is_finite() || raw <= 0.0 {
+            0
+        } else {
+            (raw as u64).min(frames - 1)
+        };
+        let f0 = frame as f64 * bpf;
+        let f1 = ((frame + 1) as f64 * bpf).min(total);
+        Ok(if f1 > f0 { 0.5 * (f0 + f1) } else { f0 })
+    }
+
     /// Where `beat` falls, wrapping when `loop` is on and holding the last cue otherwise.
     ///
     /// Local beats are measured from the **wrapped** timeline, so `frame_at(b + total)` is
@@ -1429,6 +1490,46 @@ mod tests {
 
     fn osc(name: &str) -> Oscillation {
         Oscillation::new(name, graph(name, 128.0))
+    }
+
+    #[test]
+    fn cue_settled_beat_follows_the_render_grid() {
+        // 1600 samples at 96 kHz, 120 bpm: one frame is 1/30 beat.
+        let mut p = Project::new("settled");
+        p.oscillations = vec![osc("a"), osc("b"), osc("c")];
+        p.cues = vec![
+            cue("a", 4.0, Transition::cut()),
+            cue("b", 8.0, blend(2.0)),
+            cue("c", 4.0, morph(4.0)),
+        ];
+        let n = 1600;
+        let fs = 96_000.0;
+        let bpm = 120.0;
+        let bpf = 1.0 / 30.0;
+        // A cut cue's settled beat is its start beat: frame 0's midpoint.
+        let a = p.cue_settled_beat(0, n, fs, bpm).expect("cue 0");
+        assert!((a - 0.5 * bpf).abs() < 1e-12, "cut settled beat {a}");
+        // A blend cue: start 4 + span 2 = beat 6 -> frame 180 -> its midpoint.
+        let b = p.cue_settled_beat(1, n, fs, bpm).expect("cue 1");
+        assert!((b - 180.5 * bpf).abs() < 1e-12, "blend settled beat {b}");
+        // A transition spanning the whole cue holds the target inside the cue: the last
+        // frame of the set (frame 479) at beat 16.
+        let c = p.cue_settled_beat(2, n, fs, bpm).expect("cue 2");
+        assert!((c - 479.5 * bpf).abs() < 1e-12, "full-span beat {c}");
+        assert_eq!(
+            p.locate(c).cue_index,
+            2,
+            "the settled beat stays inside its own cue"
+        );
+        // A non-grid transition span still lands on the frame containing it.
+        let mut q = p.clone();
+        q.cues[1] = cue("b", 8.0, blend(2.02));
+        let q1 = q.cue_settled_beat(1, n, fs, bpm).expect("cue 1");
+        assert!((q1 - 180.5 * bpf).abs() < 1e-12, "off-grid span beat {q1}");
+        assert!((q1 - 6.0).abs() < 0.02, "the frame containing 6.02: {q1}");
+        // Past the last cue is an error, not a panic.
+        assert!(p.cue_settled_beat(3, n, fs, bpm).is_err());
+        assert!(p.cue_settled_beat(0, n, 0.0, bpm).is_err());
     }
 
     fn cue(name: &str, len: f64, transition: Transition) -> Cue {

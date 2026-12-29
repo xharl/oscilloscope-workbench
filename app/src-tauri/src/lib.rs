@@ -100,9 +100,14 @@ const FAST_SEEK_DECAY: f64 = 48.0;
 /// persistence, and the GUI's default slider). A heavier slow tail carries the dropped
 /// history proportionally further, so the window grows with `ln(slow_frac / this)`.
 const FAST_SEEK_REF_FRAC: f64 = 0.04;
-/// Longest replay window the fast path will ever keep, in frames: a 96-frame window is
+/// Default longest replay window the fast path keeps, in frames: a 96-frame window is
 /// 1.6 s at 60 fps, longer than any phosphor tail that still shows.
-const MAX_SEEK_TAIL: u64 = 96;
+const DEFAULT_SEEK_TAIL: u64 = 96;
+/// Upper bound of the Settings **Replay tail (frames)** value (issue #22): 600 frames is
+/// 10 s at 60 fps. The cap itself is `Engine::seek_tail_max` (default
+/// [`DEFAULT_SEEK_TAIL`]); a heavier phosphor tail can ask for a longer window and the
+/// user can raise or lower the cap in Settings.
+const MAX_SEEK_TAIL: u64 = 600;
 
 /// Y-axis reflection `(x, y, z) -> (x, -y, z)`: turns Y-up generators (Hershey
 /// text, CAD/G-code) into the frame's screen-down coordinates. The built-in
@@ -223,6 +228,10 @@ pub struct Engine {
     live_sim: Option<owb_sim::ScopeSim>,
     live_sim_key: Option<crate::preview::LiveSimKey>,
     live_rgb: Vec<u8>,
+    /// Fast-seek replay window cap in frames (issue #22, Settings **Replay tail**):
+    /// `None` = [`DEFAULT_SEEK_TAIL`]; set through `Job::ReplayPolicy` from the saved
+    /// settings. Applies only where `fast_seek` is already on; the exact path is unchanged.
+    seek_tail_max: Option<u64>,
 }
 
 /// The music bed for a preview render: loaded at `LIVE_FS` (the rate the live runner
@@ -1150,7 +1159,7 @@ fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), S
 }
 
 /// One beat of the timeline, rendered (`project_render`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectRenderRequest {
     /// Where in the timeline, in beats: `Project::locate` picks the cue (and wraps
@@ -1245,6 +1254,51 @@ pub struct ProjectFrameMeta {
     /// document mixer (a request-carried show bed is applied instead and the header uses
     /// its own pairs).
     pub gains: Option<[f32; 4]>,
+}
+
+/// One cue's deck-rail thumbnail request (`project_thumbnail`, issue #22).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectThumbnailRequest {
+    /// Index of the cue in the open document.
+    pub cue_index: usize,
+    /// Full render raster, i.e. the `--res` of `owb project render` (clamped
+    /// [`MIN_RES`]..=[`MAX_RES`]).
+    #[serde(default = "default_res")]
+    pub resolution: u32,
+}
+
+/// One cue's rendered deck-rail thumbnail (issue #22): the PNG of the cue's first settled
+/// frame, byte-identical — at the same raster — to `owb project render --out --beat
+/// <first settled beat>`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectThumbnail {
+    pub cue_index: usize,
+    /// The render-grid beat the frame was taken at: the midpoint of the frame containing
+    /// the cue's first settled beat (`startBeat + transitionBeats`), the beat that
+    /// `--out --beat <first settled beat>` renders.
+    pub beat: f64,
+    pub frame_index: u64,
+    pub width: u32,
+    pub height: u32,
+    pub profile: String,
+    pub total_ms: f64,
+    /// Base64 PNG; the deck tile's `<img src="data:image/png;base64,...">`.
+    pub png_base64: String,
+}
+
+/// The preview state a thumbnail render swaps out and restores (issue #22): the open
+/// document's tube and the export slots `save_rendered_png` reads.
+struct PreviewState {
+    sim: Option<ScopeSim>,
+    key: Option<ProjectTubeKey>,
+    deposited_beat: Option<f64>,
+    image: Vec<u8>,
+    is_rgb: bool,
+    res: u32,
+    frame: Option<u64>,
+    downsampled: bool,
 }
 
 /// What a trigger does to the playhead (`project_trigger`, the #31 wiring point).
@@ -2130,8 +2184,9 @@ impl Engine {
     /// Everything older than `τ · ln 48` has decayed to ≤ 1/48 of the standing image; that
     /// residual is what the opt-in frame shows as a faint ghost of the dropped figure,
     /// measured at ≤ 4 LSB per channel (≤ 1 LSB for a static figure and at `τ · ln 255`).
-    /// The window is clamped to `1..=MAX_SEEK_TAIL`, and a replay that was going to be
-    /// shorter stays shorter.
+    /// The window is clamped to `1..=max_tail` (the Settings **Replay tail** cap,
+    /// default [`DEFAULT_SEEK_TAIL`], at most [`MAX_SEEK_TAIL`]), and a replay that was
+    /// going to be shorter stays shorter.
     ///
     /// This form sizes the window from the request's sample budget; the render path uses
     /// [`Engine::seek_tail_n`] with the sample count the replayed frames really carry (#67).
@@ -2140,7 +2195,20 @@ impl Engine {
     #[cfg(test)]
     fn seek_tail(req: &RenderRequest, profile: &ScopeProfile, look: &str, res: u32) -> u64 {
         let n = f64::from(req.samples.clamp(1, MAX_SAMPLES));
-        Self::seek_tail_n(req, profile, look, res, n)
+        Self::seek_tail_n(req, profile, look, res, n, DEFAULT_SEEK_TAIL)
+    }
+
+    /// The configured fast-seek window cap in frames: the Settings value, or
+    /// [`DEFAULT_SEEK_TAIL`] when nothing has set it (issue #22).
+    fn seek_tail_cap(&self) -> u64 {
+        self.seek_tail_max.unwrap_or(DEFAULT_SEEK_TAIL)
+    }
+
+    /// Apply the Settings **Replay tail (frames)** value (issue #22): `0` is kept as an
+    /// explicit "exact only" marker the frontend honours by never sending `fastSeek`; any
+    /// other value is the cap of the look-derived tail window, clamped to `1..=MAX_SEEK_TAIL`.
+    pub fn set_seek_tail(&mut self, frames: u32) {
+        self.seek_tail_max = Some(u64::from(frames.clamp(1, MAX_SEEK_TAIL as u32)));
     }
 
     /// `seek_tail` with the frame rate taken from the sample count the replayed frames
@@ -2157,6 +2225,7 @@ impl Engine {
         look: &str,
         res: u32,
         n: f64,
+        max_tail: u64,
     ) -> u64 {
         let (tau_s, slow_frac) = if look == "scope" {
             let l = Self::make_look(req, res);
@@ -2189,7 +2258,7 @@ impl Engine {
         if !frames.is_finite() || frames <= 0.0 {
             return 1;
         }
-        (frames as u64).clamp(1, MAX_SEEK_TAIL)
+        (frames as u64).clamp(1, max_tail.clamp(1, MAX_SEEK_TAIL))
     }
 
     /// The sample count the frames of a replay really carry (issue #67): `f.n` of the last
@@ -2589,10 +2658,13 @@ impl Engine {
         // deposited. On any `Err` the simulator key is dropped so the next request resets
         // the tube and replays from 0 instead of double-exposing a partial history.
         let start = self.last_frame.map(|k| k + 1).unwrap_or(0);
+        let seek_cap = self.seek_tail_cap();
         let replayed = {
             let plan = self.plan.as_mut().ok_or("no compiled plan")?;
             let sim = self.sim.as_mut().ok_or("no simulator")?;
-            Self::replay_and_eval(plan, sim, req, &profile, look, res, samples, start)
+            Self::replay_and_eval(
+                plan, sim, req, &profile, look, res, samples, start, seek_cap,
+            )
         };
         let (frame, seek_frames, advance_ms, eval_ms) = match replayed {
             Ok(out) => out,
@@ -2831,6 +2903,7 @@ impl Engine {
         res: u32,
         samples: u32,
         start: u64,
+        seek_cap: u64,
     ) -> Result<(Frame, u64, f64, f64), String> {
         // Issue #46, opt-in only: when a replay is needed anyway, begin it at the
         // oldest frame whose phosphor trace is still visible instead of frame 0. The
@@ -2844,10 +2917,9 @@ impl Engine {
         // (`f.n`, which the graph may pin), not from `req.samples`.
         let seek_start = if req.fast_seek && !req.reset && start < req.frame {
             let frame_n = Self::replayed_frame_n(plan, req, samples);
-            start.max(
-                req.frame
-                    .saturating_sub(Self::seek_tail_n(req, profile, look, res, frame_n)),
-            )
+            start.max(req.frame.saturating_sub(Self::seek_tail_n(
+                req, profile, look, res, frame_n, seek_cap,
+            )))
         } else {
             start
         };
@@ -3467,6 +3539,137 @@ impl Engine {
             },
         };
         Ok((image, meta))
+    }
+
+    /// Render one cue's deck-rail thumbnail (issue #22): the full render of the cue's
+    /// first settled frame — the cue's look, the project's first-cue profile, the
+    /// full-raster CRT composite, single exposure (`reset: true`) — PNG-encoded.
+    ///
+    /// The sampled beat is the cue's first **settled** frame, `startBeat +
+    /// transitionBeats`: for a `cut` that is the cue's start beat (its literal first
+    /// frame); for a `blend` / `morph` the literal first frame is the outgoing cue at
+    /// amount 0 (`Project::locate` keeps `outgoing` while `beat_in_cue < span`), so the
+    /// first frame that shows the cue itself is the settled one. The beat is quantized
+    /// to the render grid exactly as `owb project render --out --beat` does
+    /// ([`owb_project::Project::cue_settled_beat`]), so the PNG equals that command's
+    /// frame byte for byte at the same raster.
+    ///
+    /// The thumbnail renders on a throwaway tube: the preview's tube (`sim` / `key` /
+    /// `deposited_beat`) and the export slots `save_rendered_png` reads are swapped out
+    /// around the render, and the engine transport is pinned to the document's own
+    /// bpm/looping, so a `project_transport` preview override never leaks into a
+    /// thumbnail and a preview frame is left exactly as it was.
+    pub fn project_thumbnail(
+        &mut self,
+        req: &ProjectThumbnailRequest,
+    ) -> Result<ProjectThumbnail, String> {
+        let total_start = Instant::now();
+        let res = req.resolution.clamp(MIN_RES, MAX_RES);
+        let (doc_bpm, doc_looping, profile_name, n, previous_transport) = {
+            let session = self
+                .project
+                .as_ref()
+                .ok_or("no project open: open a .owb document first")?;
+            let profile_name = session
+                .project
+                .cues
+                .first()
+                .and_then(|first| session.project.cue_oscillation(first))
+                .map(|osc| osc.profile.clone())
+                .ok_or_else(|| {
+                    format!(
+                        "project {:?} has no playable cue (no cues, or a cue naming no oscillation)",
+                        session.project.name
+                    )
+                })?;
+            let transport = session.engine.project();
+            (
+                session.project.bpm,
+                session.project.looping,
+                profile_name,
+                session.engine.samples_per_frame(),
+                (transport.bpm, transport.looping),
+            )
+        };
+        let fs = ScopeProfile::by_name(&profile_name)
+            .ok_or_else(|| format!("unknown profile {profile_name:?}"))?
+            .fs;
+        let beat = {
+            let session = self
+                .project
+                .as_ref()
+                .ok_or("no project open: open a .owb document first")?;
+            session
+                .project
+                .cue_settled_beat(req.cue_index, n, fs, doc_bpm)?
+        };
+        if let Some(session) = self.project.as_mut() {
+            session.engine.set_transport(doc_bpm, doc_looping)?;
+        }
+        let saved = self.take_preview_state();
+        let frame_req = ProjectRenderRequest {
+            beat,
+            resolution: res,
+            reset: true,
+            ..Default::default()
+        };
+        let rendered = self.project_frame_image(&frame_req);
+        self.restore_preview_state(saved);
+        if let Some(session) = self.project.as_mut() {
+            let _ = session
+                .engine
+                .set_transport(previous_transport.0, previous_transport.1);
+        }
+        let (image, meta) = rendered?;
+        let png = encode_png_rgb(meta.width, &image)?;
+        Ok(ProjectThumbnail {
+            cue_index: req.cue_index,
+            beat: meta.beat,
+            frame_index: meta.frame_index,
+            width: meta.width,
+            height: meta.height,
+            profile: meta.profile,
+            total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+            png_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+        })
+    }
+
+    /// Swap the open document's preview tube and the Rack export slots out of the engine
+    /// so a thumbnail render on a throwaway tube cannot disturb them (issue #22).
+    fn take_preview_state(&mut self) -> PreviewState {
+        let (sim, key, deposited_beat) = match self.project.as_mut() {
+            Some(session) => (
+                session.sim.take(),
+                session.key.take(),
+                session.deposited_beat.take(),
+            ),
+            None => (None, None, None),
+        };
+        PreviewState {
+            sim,
+            key,
+            deposited_beat,
+            image: std::mem::take(&mut self.last_image),
+            is_rgb: self.last_image_is_rgb,
+            res: self.last_res,
+            frame: self.last_image_frame,
+            downsampled: self.last_preview_downsampled,
+        }
+    }
+
+    /// Put back what [`Engine::take_preview_state`] took (always called, even when the
+    /// thumbnail render failed).
+    fn restore_preview_state(&mut self, saved: PreviewState) {
+        if let Some(session) = self.project.as_mut() {
+            session.sim = saved.sim;
+            session.key = saved.key;
+            session.deposited_beat = saved.deposited_beat;
+        }
+        self.last_image = saved.image;
+        self.last_image_is_rgb = saved.is_rgb;
+        self.last_res = saved.res;
+        self.last_image_frame = saved.frame;
+        self.last_preview_downsampled = saved.downsampled;
     }
 
     /// Render the project frame at `req.beat` (`project_render`) and return the binary
@@ -4499,6 +4702,16 @@ enum Job {
         reply: mpsc::Sender<Result<ProjectDoc, String>>,
     },
     ProjectRender(ProjectRenderRequest, mpsc::Sender<Result<Vec<u8>, String>>),
+    /// SEQ deck-rail thumbnail (issue #22): one cue's first settled frame as PNG.
+    ProjectThumbnail(
+        ProjectThumbnailRequest,
+        mpsc::Sender<Result<ProjectThumbnail, String>>,
+    ),
+    /// Apply the Settings **Replay tail (frames)** value to the Rack renderer (#22).
+    ReplayPolicy {
+        tail_frames: u32,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// Preview-only transport override: bpm / loop of the open document's engine (no
     /// file write).
     ProjectTransport {
@@ -4637,11 +4850,24 @@ impl EngineHandle {
                                 e.project_frame_raw(&req)
                             })
                         }
-                        Job::ProjectTransport { bpm, looping, reply } => {
-                            guarded(&mut engine, "project_transport", reply, |e| {
-                                e.project_transport(bpm, looping)
+                        Job::ProjectThumbnail(req, reply) => {
+                            guarded(&mut engine, "project_thumbnail", reply, |e| {
+                                e.project_thumbnail(&req)
                             })
                         }
+                        Job::ReplayPolicy { tail_frames, reply } => {
+                            guarded(&mut engine, "replay_policy", reply, |e| {
+                                e.set_seek_tail(tail_frames);
+                                Ok(())
+                            })
+                        }
+                        Job::ProjectTransport {
+                            bpm,
+                            looping,
+                            reply,
+                        } => guarded(&mut engine, "project_transport", reply, |e| {
+                            e.project_transport(bpm, looping)
+                        }),
                         Job::ProjectTrigger {
                             beat,
                             trigger,
@@ -4793,21 +5019,30 @@ fn get_settings(app: tauri::AppHandle) -> Result<AppSettings, String> {
 }
 
 /// Normalize and save the app settings to `<app config dir>/settings.json` atomically,
-/// then apply the MIDI-IN choice to the CC runtime (open / close the input reader).
-/// `Err` when the config directory cannot be resolved or the write fails.
+/// then apply the MIDI-IN choice to the CC runtime (open / close the input reader) and
+/// the **Replay tail (frames)** value to the render worker's fast-seek cap (issue #22).
+/// `Err` when the config directory cannot be resolved, the write fails or the worker
+/// does not answer the replay-policy job.
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     app: tauri::AppHandle,
     cc: State<'_, CcRuntime>,
-    settings: AppSettings,
+    handle: State<'_, EngineHandle>,
+    mut settings: AppSettings,
 ) -> Result<(), String> {
     let dir = app
         .path()
         .app_config_dir()
         .map_err(|e| format!("app config dir: {e}"))?;
+    crate::settings::normalize(&mut settings);
     crate::settings::save(&dir, &settings)?;
     cc.apply_midi_settings(settings.midi_in_enabled, settings.midi_in_port.as_deref());
-    Ok(())
+    let tail_frames = settings.replay_tail_frames;
+    on_worker(&handle, move |reply| Job::ReplayPolicy {
+        tail_frames,
+        reply,
+    })
+    .await?
 }
 
 #[tauri::command]
@@ -4948,6 +5183,18 @@ async fn project_render(
 ) -> Result<tauri::ipc::Response, String> {
     let payload = on_worker(&handle, move |tx| Job::ProjectRender(req, tx)).await??;
     Ok(tauri::ipc::Response::new(payload))
+}
+
+/// Render one cue's deck-rail thumbnail (issue #22): the full single-exposure frame of
+/// the cue's first settled beat, equal to `owb project render --out --beat <that beat>`
+/// at the same raster, as a base64 PNG. Runs on the render worker (off the UI thread)
+/// without disturbing the preview tube or the export slots.
+#[tauri::command]
+async fn project_thumbnail(
+    handle: State<'_, EngineHandle>,
+    req: ProjectThumbnailRequest,
+) -> Result<ProjectThumbnail, String> {
+    on_worker(&handle, move |tx| Job::ProjectThumbnail(req, tx)).await?
 }
 
 /// Fire one trigger row against a beat — the backend hook issue #31's MIDI/OSC listener
@@ -5939,6 +6186,7 @@ fn module_map() -> HashMap<String, ModuleInfo> {
 pub fn run() {
     let cc = CcRuntime::new();
     let engine = EngineHandle::start_with_cc(Some(cc.clone()));
+    let boot_tx = engine.sender().ok();
     let rack_play = rack_play::RackPlayHandle::with_cc(Some(cc.clone()));
     let live_frames = rack_play.live_frames();
     let preview = preview::PreviewHandle::new(engine.sender().ok(), Some(live_frames));
@@ -5957,10 +6205,18 @@ pub fn run() {
         .manage(LiveHandle::with_cc(Some(boot_cc.clone())))
         .manage(render::RenderHandle::default())
         .setup(move |app| {
-            // Open the MIDI-IN input when the saved settings ask for it.
+            // Open the MIDI-IN input when the saved settings ask for it, and carry the
+            // saved fast-seek replay cap onto the render worker (issue #22).
             if let Ok(dir) = app.path().app_config_dir() {
                 let saved = settings::load(&dir);
                 boot_cc.apply_midi_settings(saved.midi_in_enabled, saved.midi_in_port.as_deref());
+                if let Some(tx) = boot_tx {
+                    let (reply, _ignored) = mpsc::channel();
+                    let _ = tx.send(Job::ReplayPolicy {
+                        tail_frames: saved.replay_tail_frames,
+                        reply,
+                    });
+                }
             }
             Ok::<(), Box<dyn std::error::Error>>(())
         })
@@ -5993,6 +6249,7 @@ pub fn run() {
             project_save,
             project_transport,
             project_render,
+            project_thumbnail,
             project_trigger,
             live_start,
             live_stop,
@@ -6763,7 +7020,7 @@ mod tests {
         q.preview_resolution = None;
 
         let budget_tail = Engine::seek_tail(&q, &profile, "scope", 128);
-        let frame_tail = Engine::seek_tail_n(&q, &profile, "scope", 128, 400.0);
+        let frame_tail = Engine::seek_tail_n(&q, &profile, "scope", 128, 400.0, DEFAULT_SEEK_TAIL);
         println!("fast_seek window: from budget {budget_tail}, from the frame's n {frame_tail}");
         assert_eq!(budget_tail, 12, "the budget-sized window (the bug)");
         assert!(
@@ -6771,8 +7028,8 @@ mod tests {
             "the window must follow the frame's n: {frame_tail} vs {budget_tail}"
         );
         assert!(
-            frame_tail < MAX_SEEK_TAIL,
-            "the mixed-n window must stay inside the {MAX_SEEK_TAIL}-frame cap"
+            frame_tail < DEFAULT_SEEK_TAIL,
+            "the mixed-n window must stay inside the {DEFAULT_SEEK_TAIL}-frame default cap"
         );
 
         // The reference: a fresh engine's full replay of the edited graph at frame 60.
@@ -7371,6 +7628,243 @@ mod tests {
             meta["profile"], "ideal-dc",
             "one profile per render, the first cue's"
         );
+    }
+
+    /// Decode an 8-bit RGB PNG to `(width, height, rgb)` (issue #22 tests).
+    fn decode_png_rgb(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder.read_info().expect("PNG header");
+        let mut buf = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("PNG frame");
+        assert_eq!(info.color_type, png::ColorType::Rgb, "RGB PNG");
+        assert_eq!(info.bit_depth, png::BitDepth::Eight, "8-bit PNG");
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    /// Issue #22: every cue's deck-rail thumbnail is the frame `owb project render --out
+    /// --beat <first settled beat>` writes — the nine showcase cues (cuts, blends and
+    /// morphs), compared pixel for pixel against the CLI pipeline's own `--out` PNG at
+    /// the same raster.
+    #[test]
+    fn issue_22_every_cue_thumbnail_equals_the_cli_out_frame() {
+        let dir = std::env::temp_dir().join(format!("owb-gui-thumbs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch dir");
+        let path = scratch_showcase("thumbs-cli");
+        let text = fs::read_to_string(&path).expect("the showcase is readable");
+        let project = parse_project(&text).expect("the showcase parses");
+        let res = 128u32;
+        let mut e = Engine::new();
+        e.project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+
+        let mut seen: Vec<Vec<u8>> = Vec::new();
+        for i in 0..project.cues.len() {
+            let thumb = e
+                .project_thumbnail(&ProjectThumbnailRequest {
+                    cue_index: i,
+                    resolution: res,
+                })
+                .expect("the thumbnail renders");
+            assert_eq!(thumb.cue_index, i);
+            assert_eq!((thumb.width, thumb.height), (res, res));
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(&thumb.png_base64)
+                .expect("thumbnail base64");
+            let (w, h, got) = decode_png_rgb(&png);
+            assert_eq!((w, h), (res, res));
+
+            let cue = &project.cues[i];
+            let settled = project.cue_start_beats(i) + cue.transition.span_beats();
+            let out = dir.join(format!("cli-cue-{i}.png"));
+            let opts = owb_cli::api::RenderOptions {
+                png: Some(out.clone()),
+                beat: settled,
+                res,
+                ..Default::default()
+            };
+            owb_cli::api::render_project_file(path.to_str().unwrap(), &opts, &mut |_| true)
+                .expect("the CLI --out render");
+            let cli_png = fs::read(&out).expect("read the CLI PNG");
+            let (cw, ch, want) = decode_png_rgb(&cli_png);
+            assert_eq!((cw, ch), (res, res));
+            assert!(
+                got == want,
+                "cue {i} ({:?}) thumbnail differs from `owb project render --out --beat {settled}`",
+                cue.oscillation
+            );
+
+            // The rendered beat is the settled frame: inside this cue, past its transition
+            // window (a blend/morph cue's literal first frame is the outgoing cue).
+            let bpf = 1600.0 / 96_000.0 * (project.bpm / 60.0);
+            assert!(
+                (thumb.beat - settled).abs() <= bpf,
+                "cue {i}: rendered beat {} vs settled {settled}",
+                thumb.beat
+            );
+            let pos = project.locate(thumb.beat);
+            assert_eq!(
+                pos.cue_index, i,
+                "cue {i}: thumbnail beat {} lands in cue {}",
+                thumb.beat, pos.cue_index
+            );
+            assert!(
+                pos.outgoing.is_none(),
+                "cue {i}: thumbnail beat {} is still inside the transition window",
+                thumb.beat
+            );
+            seen.push(got);
+        }
+        // Nine cues, nine distinct pictures: neighbour duplication would mean the settled
+        // beat rule regressed to the literal first frame.
+        for i in 0..seen.len() {
+            for j in (i + 1)..seen.len() {
+                assert!(
+                    seen[i] != seen[j],
+                    "cues {i} and {j} render identical thumbnails"
+                );
+            }
+        }
+        // An out-of-range cue is an error, not a panic.
+        assert!(e
+            .project_thumbnail(&ProjectThumbnailRequest {
+                cue_index: project.cues.len(),
+                resolution: res,
+            })
+            .is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #22: a thumbnail renders on a throwaway tube — the preview's tube and the
+    /// export slot `save_rendered_png` reads are left exactly as they were, and a
+    /// `project_transport` preview override neither leaks into the thumbnail nor is
+    /// discarded by it.
+    #[test]
+    fn issue_22_thumbnail_leaves_the_preview_and_export_state_alone() {
+        let path = scratch_showcase("thumbs-state");
+        let res = 128u32;
+        let mut e = Engine::new();
+        e.project_open(path.to_str().unwrap())
+            .expect("the showcase opens");
+        let mut ref_e = Engine::new();
+        ref_e
+            .project_open(path.to_str().unwrap())
+            .expect("the reference opens");
+
+        // A preview sequence: paused beat 5 (single exposure), then two playback frames
+        // that carry the tube (`reset: false`).
+        let q = |beat: f64, reset: bool| ProjectRenderRequest {
+            beat,
+            resolution: res,
+            reset,
+            ..Default::default()
+        };
+        e.project_frame_image(&q(5.0, true)).expect("pause");
+        e.project_frame_image(&q(5.4, false)).expect("play 1");
+        let (shown, shown_meta) = e.project_frame_image(&q(5.8, false)).expect("play 2");
+        ref_e.project_frame_image(&q(5.0, true)).expect("pause");
+        ref_e.project_frame_image(&q(5.4, false)).expect("play 1");
+        let (ref_shown, _) = ref_e.project_frame_image(&q(5.8, false)).expect("play 2");
+        assert!(shown == ref_shown);
+
+        // The thumbnail renders (cue 1 is a blend cue, the expensive one).
+        let thumb = e
+            .project_thumbnail(&ProjectThumbnailRequest {
+                cue_index: 1,
+                resolution: res,
+            })
+            .expect("thumbnail");
+        assert!(thumb.png_base64.len() > 16);
+
+        // 1. The export slot still holds the frame on screen, at its scanner index.
+        let export =
+            std::env::temp_dir().join(format!("owb-gui-thumb-export-{}.png", std::process::id()));
+        e.save_last_png_for(export.to_str().unwrap(), Some(shown_meta.frame_index))
+            .expect("the export slot survived the thumbnail render");
+        let (ew, eh, exported) = decode_png_rgb(&fs::read(&export).expect("read export"));
+        assert_eq!((ew, eh), (res, res));
+        assert!(exported == shown, "the export slot holds another frame");
+        let _ = fs::remove_file(&export);
+
+        // 2. The tube continues from where playback was: the next frame is byte-identical
+        // to the reference engine that never rendered a thumbnail.
+        let (next, _) = e.project_frame_image(&q(6.2, false)).expect("play 3");
+        let (ref_next, _) = ref_e.project_frame_image(&q(6.2, false)).expect("play 3");
+        assert!(
+            next == ref_next,
+            "the thumbnail disturbed the preview's phosphor history"
+        );
+
+        // 3. A preview-only transport override (the deck's unsaved bpm) never changes a
+        // thumbnail and is still in place after it: at 90 bpm cue 1's settled beat 6 would
+        // be scanner frame 80 instead of 242.
+        e.project_frame_image(&q(5.0, true)).expect("pause");
+        e.project_transport(90.0, true).expect("transport override");
+        let thumb90 = e
+            .project_thumbnail(&ProjectThumbnailRequest {
+                cue_index: 1,
+                resolution: res,
+            })
+            .expect("thumbnail under a transport override");
+        let plain = ref_e
+            .project_thumbnail(&ProjectThumbnailRequest {
+                cue_index: 1,
+                resolution: res,
+            })
+            .expect("thumbnail at the document tempo");
+        assert_eq!(
+            thumb90.png_base64, plain.png_base64,
+            "a preview transport override leaked into a thumbnail"
+        );
+        assert_eq!(thumb90.beat, plain.beat);
+        let (_, meta) = e
+            .project_frame_image(&q(5.0, true))
+            .expect("pause after thumb");
+        assert_eq!(
+            meta.frame_index, 40,
+            "the thumbnail dropped the 90 bpm transport override (beat 5 = local 1.0 @ 90 bpm)"
+        );
+    }
+
+    /// Issue #22: the Settings **Replay tail** cap bounds the fast-seek window (the look's
+    /// own window is 12 frames at the 128² paused scene, `issue_46_fast_seek_bound`).
+    #[test]
+    fn issue_22_replay_tail_cap_bounds_the_fast_seek_window() {
+        let old_graph = test_graph_n("text", "HI", 1600.0);
+        let new_graph = test_graph_n("text", "HI!", 1600.0);
+        let mut q = req(old_graph);
+        q.resolution = 128;
+        q.samples = 1600;
+        q.frame = 20;
+        q.exposure = Some(3.6);
+        q.preview = true;
+        q.preview_resolution = None;
+        let mut editing = editing_with(&q, true);
+        editing.graph = new_graph;
+
+        let run = |tail: Option<u32>| -> u64 {
+            let mut e = Engine::new();
+            if let Some(frames) = tail {
+                e.set_seek_tail(frames);
+            }
+            let mut qp = q.clone();
+            for k in 0..20u64 {
+                qp.frame = k;
+                let _ = e.render(&qp).unwrap();
+            }
+            let _ = e.render(&editing).unwrap();
+            e.seek_frames()
+        };
+        assert_eq!(run(None), 12, "the default cap keeps the #46 window");
+        assert_eq!(run(Some(4)), 4, "a 4-frame cap replays at most 4 frames");
+        assert_eq!(
+            run(Some(48)),
+            12,
+            "a higher cap never lengthens a short window"
+        );
+        assert_eq!(run(Some(0)), 1, "0 is clamped to the one-frame minimum");
     }
 
     /// #30: bpm + trigger-map (and cue-length) edits survive a save → file → reload round

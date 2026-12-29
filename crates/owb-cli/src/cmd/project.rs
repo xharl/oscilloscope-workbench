@@ -1085,6 +1085,43 @@ mod tests {
         );
     }
 
+    /// Issue #22: the shared `Project::cue_settled_beat` is the beat the render grid's
+    /// `--out --beat <start + transition>` renders, for every cue of the showcase (cuts,
+    /// blends, morphs) — and that beat is inside the cue and past its transition window.
+    #[test]
+    fn cue_settled_beat_matches_the_frame_grid() {
+        let path = format!(
+            "{}/../../tests/data/showcase/showcase.owb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(&path).expect("the showcase is readable");
+        let p = parse_project(&text).expect("the showcase parses");
+        let plan = frame_plan(N as u32, 96_000.0, p.bpm, p.total_beats(), Subject::Project)
+            .expect("the showcase grid");
+        for (i, cue) in p.cues.iter().enumerate() {
+            let settled = p.cue_start_beats(i) + cue.transition.span_beats();
+            let want = plan.beat_of(plan.frame_of(settled));
+            let got = p
+                .cue_settled_beat(i, N as u32, 96_000.0, p.bpm)
+                .expect("the settled beat");
+            assert!(
+                (got - want).abs() < 1e-12,
+                "cue {i} ({:?}): settled {got} vs grid {want}",
+                cue.oscillation
+            );
+            let pos = p.locate(got);
+            assert_eq!(
+                pos.cue_index, i,
+                "cue {i} settled beat {got} lands in cue {}",
+                pos.cue_index
+            );
+            assert!(
+                pos.outgoing.is_none(),
+                "cue {i} settled beat {got} is still inside the transition window"
+            );
+        }
+    }
+
     #[test]
     fn project_render_bpm_and_fs_shape_the_frame_grid() {
         let mut scratch = Scratch::new("grid");
