@@ -9,14 +9,18 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 - **SEQ ↔ Rack: the selected cue's oscillation is the Rack's instrument.** Switching to the
   Rack from SEQ loads the selected cue's oscillation there — its source (text or file), every
   registry value its graph carries (`graph_read_params`, the inverse of `rack_graph` through
-  `owb_project::targets::read`), its profile / look / motion / mix and its MIDI CC bindings —
-  as the Rack's own param-built instrument, so every knob edits it. Rack edits (knobs, source,
-  mixer) mark the binding dirty; switching back to SEQ rebuilds the oscillation the way
-  `+ OSC` does (`buildOscillation`, under the bound name, keeping `camera`/`morph`/`notes`) and
-  sends one `{op:'oscSet', oscillation}` batch that replaces it in place — `Project::set_oscillation`,
-  which validates like `oscAdd` and refuses an unknown name, so the cue keeps pointing at it and
-  the deck re-renders the edit. Opening a `.osc` or a bare graph JSON on the Rack drops the
-  binding.
+  `owb_project::rack::graph_values`: `targets::read` plus `warp.kind` from the warp node's kind),
+  its profile / look / motion / mix and its MIDI CC bindings — as the Rack's own param-built
+  instrument, so every knob edits it. Rack edits (knobs, source, mixer) mark the binding dirty;
+  switching back to SEQ writes the Rack state back into the **bound graph in place**
+  (`graph_patch_params` → `owb_project::rack::patch_rack_graph`, issue #9): the source node, the
+  warp node's kind and every slot the graph carries are rewritten through `targets::write` and
+  the nodes the Rack's chain never builds (`hatch`, `resample`, `select-group`, `morph`) keep
+  their slots and edges; a fresh Rack graph (`buildOscillation`) is only the fallback when there
+  is no bound graph to patch. One `{op:'oscSet', oscillation}` batch replaces the oscillation in
+  place — `Project::set_oscillation`, which validates like `oscAdd` and refuses an unknown name,
+  so the cue keeps pointing at it and the deck re-renders the edit. Opening a `.osc` or a bare
+  graph JSON on the Rack drops the binding.
 - **SEQ opens on an untitled empty `.owb` document** (`project_new`) — the deck no longer
   greys the cue field out when no file is open: SEQ calls `project_new`, which installs an
   in-memory draft (`path` empty, `name: "untitled"`, bpm 120, no cues, no oscillations), so

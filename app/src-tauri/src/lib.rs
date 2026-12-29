@@ -709,9 +709,10 @@ impl MixInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RackSeed {
     /// Registry id → value for every id that has a graph slot in the document (read
-    /// through `owb_project::targets::read`); ids with no target in this document are
-    /// omitted, so the caller leaves those knobs alone.
-    pub values: std::collections::HashMap<String, f64>,
+    /// through `owb_project::rack::graph_values`: `targets::read` plus `warp.kind` from the
+    /// first warp node's kind); ids with no node in the document are omitted, so the
+    /// caller leaves those knobs alone.
+    pub values: std::collections::BTreeMap<String, f64>,
     /// The document's source node (`text` or `import-…`).
     pub source: RackSeedSource,
 }
@@ -3089,30 +3090,15 @@ impl Engine {
     /// inverse of `owb_project::rack::rack_graph`, used when the Rack adopts the SEQ
     /// oscillation selected on a cue.
     ///
-    /// Every registry id with a graph slot in the document is read through
-    /// `owb_project::targets::read`; ids with no target here are left out of the map.
-    /// The source node (`text` or `import-…`) is reported as [`RackSeedSource`]. The
-    /// document must parse; it is not compiled — a missing import is the renderer's
-    /// error, not the load's.
+    /// Every registry id with a graph slot in the document, plus `warp.kind` from the first
+    /// warp node's kind, is read through `owb_project::rack::graph_values`; ids with no node
+    /// here are left out of the map. The source node (`text` or `import-…`) is reported as
+    /// [`RackSeedSource`]. The document must parse; it is not compiled — a missing import is
+    /// the renderer's error, not the load's.
     pub fn graph_read_params(&self, graph_src: &str) -> Result<RackSeed, String> {
         let graph = Graph::from_json(graph_src).map_err(|e| format!("Project JSON: {e}"))?;
-        let mut values = std::collections::HashMap::new();
-        for view in params::registry_views() {
-            if let Ok(value) = owb_project::targets::read(&graph, view.id) {
-                values.insert(view.id.to_string(), value);
-            }
-        }
-        let node = graph
-            .nodes
-            .iter()
-            .find(|n| n.id == "source")
-            .or_else(|| {
-                graph
-                    .nodes
-                    .iter()
-                    .find(|n| n.kind == "text" || n.kind.starts_with("import-"))
-            });
-        let source = match node {
+        let values = owb_project::rack::graph_values(&graph);
+        let source = match owb_project::rack::source_node_index(&graph).map(|i| &graph.nodes[i]) {
             Some(n) if n.kind == "text" => RackSeedSource {
                 mode: "text".into(),
                 text: n.text.clone(),
@@ -4893,6 +4879,23 @@ async fn graph_read_params(handle: State<'_, EngineHandle>, graph: String) -> Re
     on_worker(&handle, move |tx| Job::GraphReadParams(graph, tx)).await?
 }
 
+/// Patch a bound graph in place with the Rack's state (`graph_patch_params`): the
+/// write-back side of `graph_read_params` for the SEQ ↔ Rack binding. The Rack's source,
+/// `warp.kind` and every registry value that has a target in the graph are written in
+/// place (`owb_project::rack::patch_rack_graph`), so the nodes the Rack does not build
+/// (hatch, resample, select, morph …) and their edges survive the round trip. Pure, like
+/// `rack_graph`; replies with the patched graph as JSON.
+#[tauri::command]
+fn graph_patch_params(
+    graph: String,
+    source: owb_project::rack::RackSource,
+    values: std::collections::BTreeMap<String, f64>,
+) -> Result<String, String> {
+    let mut patched = Graph::from_json(&graph).map_err(|e| format!("Project JSON: {e}"))?;
+    owb_project::rack::patch_rack_graph(&mut patched, &source, &values)?;
+    patched.to_json().map_err(|e| e.to_string())
+}
+
 /// Apply bpm / loop / cue lengths / trigger-map edits, write the `.owb`, and reply with
 /// the re-opened document (what the file now holds). An invalid edit never writes.
 #[tauri::command]
@@ -5945,6 +5948,7 @@ pub fn run() {
             project_open,
             project_new,
             graph_read_params,
+            graph_patch_params,
             project_save,
             project_transport,
             project_render,
@@ -8241,6 +8245,28 @@ mod tests {
         assert!(
             !seed.values.contains_key("hatch.angle_deg"),
             "an id with no node in the graph is left out"
+        );
+        assert_eq!(
+            seed.values["warp.kind"], 0.0,
+            "the warp node's kind reads back as warp.kind"
+        );
+
+        // The write-back (`graph_patch_params`) patches the bound graph in place: the same
+        // Rack edit lands in `xform.ty` and the graph is otherwise the document it was.
+        let source = owb_project::rack::RackSource::Text {
+            text: "OWB".into(),
+            height: 1.0,
+        };
+        let mut patch_values = values.clone();
+        patch_values.insert("xform.ty".into(), 0.4);
+        let patched = graph_patch_params(json.clone(), source, patch_values)
+            .expect("the bound graph patches in place");
+        let mut want = graph.clone();
+        owb_project::targets::write(&mut want, "xform.ty", 0.4).expect("xform.ty writes");
+        assert_eq!(
+            Graph::from_json(&patched).expect("the patched graph parses"),
+            want,
+            "one Rack edit changes one slot and nothing else"
         );
 
         // `oscSet` on a real document: the oscillation is replaced in place, the cue

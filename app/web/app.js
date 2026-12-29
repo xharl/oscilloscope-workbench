@@ -6403,9 +6403,11 @@
   // ── SEQ ↔ Rack: the selected cue's oscillation is the Rack's instrument ──
   // The cue field selects an oscillation (`resolvedOscillation`): entering the Rack loads
   // it there — its source, every registry value its graph carries (`graph_read_params`),
-  // its profile/look/motion/mix/CC bindings — and Rack edits are written back into it with
-  // an `oscSet` op when SEQ is entered again. `state.rackOsc` is that binding:
-  // `{ name, dirty }`, `null` when the Rack is not editing a project oscillation.
+  // its profile/look/motion/mix/CC bindings — and Rack edits are written back into it when
+  // SEQ is entered again: the bound graph is patched in place (`graph_patch_params`, only
+  // the slots the Rack controls) so nodes the Rack's chain does not build survive.
+  // `state.rackOsc` is that binding: `{ name, dirty, graphJson }`, `null` when the Rack is
+  // not editing a project oscillation.
   function seqCueOsc() {
     const doc = wbp().doc;
     if (!doc || !doc.cues || !doc.cues.length) return null;
@@ -6503,7 +6505,8 @@
     state.rackDirty = true;
     state.projectName = `${osc.name}.osc`;
     state.projectPath = '';
-    state.rackOsc = { name: osc.name, dirty: false };
+    // Keep the bound graph document: the write-back patches it in place (`flushRackOscToSeq`).
+    state.rackOsc = { name: osc.name, dirty: false, graphJson: osc.graphJson };
     setProjectMode();
     syncMixUi();
     updateTransport();
@@ -6515,8 +6518,14 @@
   }
 
   // Write the Rack's edits back into the bound oscillation (entering SEQ): one validated
-  // `oscSet` batch, built the way `+ OSC` builds an oscillation, under the oscillation's
-  // own name, keeping the parts the Rack does not model (`camera`, `morph`, `notes`).
+  // `oscSet` batch under the oscillation's own name, keeping the parts the Rack does not
+  // model (`camera`, `morph`, `notes`).
+  //
+  // The graph is the bound graph patched in place (`graph_patch_params`): the Rack's source,
+  // `warp.kind` and every registry value whose slot the graph carries are rewritten and the
+  // nodes its chain does not build (`hatch`, `resample`, `select-group`, `morph`) keep their
+  // slots and edges. `buildOscillation`'s fresh Rack graph is the fallback, used only when
+  // there is no bound graph to patch.
   async function flushRackOscToSeq() {
     const bound = state.rackOsc;
     const doc = wbp().doc;
@@ -6526,6 +6535,18 @@
     let osc;
     try {
       osc = await buildOscillation(doc.path || '');
+      if (bound.graphJson) {
+        try {
+          const patched = await invoke('graph_patch_params', {
+            graph: bound.graphJson,
+            source: rackGraphRequest().source,
+            values: { ...state.paramValues },
+          });
+          osc.graph = JSON.parse(patched);
+        } catch (err) {
+          console.warn('graph_patch_params', err);
+        }
+      }
     } catch (err) {
       wbShowError(errText(err));
       return false;
