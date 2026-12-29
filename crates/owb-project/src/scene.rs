@@ -96,10 +96,9 @@ use std::collections::BTreeMap;
 
 use owb_core::frame::Frame;
 use owb_graph::{Graph, Registry};
-use owb_params::table::MOTION_PRESETS;
 
 use crate::motion::MotionSpec;
-use crate::osc::{OscLook, OscMotion, Oscillation};
+use crate::osc::{OscLook, Oscillation};
 use crate::project::{Cue, Project, Scene};
 use crate::targets::MotionField;
 
@@ -121,9 +120,9 @@ pub struct SceneState {
     pub look: OscLook,
     /// Beat-driven motion: the scene's override, else the oscillation's own, with the
     /// `motion.amp` / `motion.period_beats` / `motion.phase` entries of `params` applied
-    /// (clamped through the registry). `motion.preset` and `motion.loop` have no
-    /// [`OscMotion`] field — [`SceneState::motion_spec`] carries the full motion view.
-    pub motion: OscMotion,
+    /// (clamped through the registry). `motion.preset` selects the preset bundle at render
+    /// time ([`SceneState::motion_spec`]); `motion.loop` is inert scene data.
+    pub motion: MotionSpec,
 }
 
 impl SceneState {
@@ -152,7 +151,10 @@ impl SceneState {
             .oscillation(oscillation)
             .ok_or_else(|| format!("{who}: unknown oscillation {oscillation:?}"))?;
         let params = resolve_params(&who, &scene.params)?;
-        let motion = refine_motion(scene.motion.unwrap_or(osc.motion), &params);
+        let motion = refine_motion(
+            scene.motion.clone().unwrap_or_else(|| osc.motion.clone()),
+            &params,
+        );
         Ok(Self {
             name: scene.name.clone(),
             oscillation: oscillation.to_string(),
@@ -203,7 +205,9 @@ impl SceneState {
             Some(scene) => resolve_params(&who, &scene.params)?,
             None => BTreeMap::new(),
         };
-        let base_motion = scene.and_then(|scene| scene.motion).unwrap_or(osc.motion);
+        let base_motion = scene
+            .and_then(|scene| scene.motion.clone())
+            .unwrap_or_else(|| osc.motion.clone());
         let motion = refine_motion(base_motion, &params);
         Ok(Self {
             name: scene.map_or_else(String::new, |scene| scene.name.clone()),
@@ -224,20 +228,14 @@ impl SceneState {
     /// scene data but is a preview loop length (frames), not a frame-motion field, so it
     /// leaves the spec alone. Values are already clamped through the registry.
     pub fn motion_spec(&self) -> MotionSpec {
-        let mut spec = MotionSpec::from_legacy(self.motion);
+        let mut spec = self.motion.clone();
         for (id, &value) in &self.params {
             match MotionField::from_registry_id(id) {
                 Some(MotionField::Amp) => spec.amp = value,
                 Some(MotionField::PeriodBeats) => spec.period_beats = value,
                 Some(MotionField::Phase) => spec.phase = value,
                 Some(MotionField::Preset) => {
-                    let last = MOTION_PRESETS.len() - 1;
-                    let index = if value.is_finite() {
-                        value.round().clamp(0.0, last as f64) as usize
-                    } else {
-                        0
-                    };
-                    spec.preset = crate::rack::preset_for(MOTION_PRESETS[index]);
+                    spec.preset = crate::motion::MotionPreset::from_registry_index(value);
                 }
                 // `motion.loop` is a preview loop length, not a frame parameter; an id
                 // outside `motion.*` is not a motion field.
@@ -259,7 +257,7 @@ impl SceneState {
             .ok_or_else(|| format!("{}: unknown oscillation {:?}", self.who(), self.oscillation))?
             .clone();
         osc.look = self.look;
-        osc.motion = self.motion;
+        osc.motion = self.motion.clone();
         Ok(osc)
     }
 
@@ -367,11 +365,12 @@ fn resolve_params(
     Ok(resolved)
 }
 
-/// Apply the `OscMotion`-field `motion.*` entries of resolved `params` onto `motion`.
+/// Apply the `motion.*` numeric entries of resolved `params` onto `motion`.
 ///
-/// `motion.preset` and `motion.loop` have no [`OscMotion`] field; [`SceneState::motion_spec`]
-/// carries the preset bundle and accepts `motion.loop` as inert scene data.
-fn refine_motion(motion: OscMotion, params: &BTreeMap<String, f64>) -> OscMotion {
+/// `motion.preset` selects the preset bundle at render time and `motion.loop` is inert
+/// scene data; both are applied / accepted by [`SceneState::motion_spec`]. The preset and
+/// any `custom` tracks of the base spec are kept as they are.
+fn refine_motion(motion: MotionSpec, params: &BTreeMap<String, f64>) -> MotionSpec {
     let mut out = motion;
     for (id, &value) in params {
         match MotionField::from_registry_id(id) {
@@ -670,6 +669,7 @@ impl SceneRuntime {
 mod tests {
     use super::*;
     use crate::engine::ProjectEngine;
+    use crate::osc::OscMotion;
     use crate::osc::{MotionMode, Oscillation};
     use crate::project::{ProjectSettings, Transition};
     use owb_graph::Node;
@@ -695,13 +695,13 @@ mod tests {
         Oscillation::new(name, graph(text, tx))
     }
 
-    fn sway(period_beats: f64, amp: f64, phase: f64) -> OscMotion {
-        OscMotion {
+    fn sway(period_beats: f64, amp: f64, phase: f64) -> MotionSpec {
+        MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats,
             amp,
             phase,
-        }
+        })
     }
 
     /// Two oscillations (`a`: `A` at tx 0, `b`: `B` at tx 0.3), one cue each (8 beats, cut),
@@ -941,7 +941,7 @@ mod tests {
         let moving = engine.frame_at(8.3).expect("the frame renders");
         assert_ne!(moving.xy, before.xy);
         let mut still = p.clone();
-        still.oscillations[1].motion = OscMotion::off();
+        still.oscillations[1].motion = MotionSpec::default();
         let mut still_engine = ProjectEngine::new(&still).expect("the plain project loads");
         assert_ne!(
             moving,
@@ -988,7 +988,7 @@ mod tests {
             oscillation: "ghost".into(),
             params: BTreeMap::new(),
             look: OscLook::default(),
-            motion: OscMotion::off(),
+            motion: MotionSpec::default(),
         };
         let err = lost.apply(&p).expect_err("no such oscillation");
         assert!(err.contains("lost") && err.contains("ghost"), "{err}");
@@ -1238,12 +1238,12 @@ mod tests {
         // The state's motion at the switch is its motion at its own beat 0.
         let base = [0.0, 0.0, 0.0, 1.0, 1.0];
         assert_eq!(
-            beta.motion.transform_params(&base, switch.local_beat(7.5)),
-            beta.motion.transform_params(&base, 0.0)
+            crate::motion::transform_params(&beta.motion, &base, switch.local_beat(7.5)),
+            crate::motion::transform_params(&beta.motion, &base, 0.0)
         );
         assert_ne!(
-            beta.motion.transform_params(&base, 0.5),
-            beta.motion.transform_params(&base, 0.0),
+            crate::motion::transform_params(&beta.motion, &base, 0.5),
+            crate::motion::transform_params(&beta.motion, &base, 0.0),
             "the fixture's motion must actually move with the beat"
         );
 
@@ -1383,7 +1383,7 @@ mod tests {
         assert_eq!((spec.period_beats, spec.amp, spec.phase), (4.0, 0.5, 0.25));
         let base = [0.0, 0.0, 0.0, 1.0, 1.0];
         for beat in [0.0, 0.5, 1.7] {
-            let legacy = state.motion.transform_params(&base, beat);
+            let legacy = transform_params(&state.motion, &base, beat);
             let routed = transform_params(&spec, &base, beat);
             for (i, (a, b)) in legacy.iter().zip(&routed).enumerate() {
                 assert_eq!(a.to_bits(), b.to_bits(), "beat {beat} slot {i}");

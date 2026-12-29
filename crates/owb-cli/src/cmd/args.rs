@@ -551,27 +551,24 @@ fn clamp_motion(field: MotionField, value: f64) -> f64 {
     value.clamp(lo, hi)
 }
 
-/// Write one motion field into an oscillation's [`OscMotion`](owb_project::OscMotion).
+/// Write one motion field into an oscillation's [`MotionSpec`](owb_project::MotionSpec).
 fn apply_motion_to(osc: &mut Oscillation, field: MotionField, value: f64) -> Result<(), Fail> {
     match field {
         MotionField::Amp => osc.motion.amp = value,
         MotionField::PeriodBeats => osc.motion.period_beats = value,
         MotionField::Phase => osc.motion.phase = value,
-        // `OscMotion` in this slice carries mode / period_beats / amp / phase only: no
-        // loop and no preset name. A preset selector would index the registry's discrete
-        // `MOTION_PRESETS` list, but only an oscillation that consumes presets can take
-        // it; until then both ids are unsupported here.
+        // `motion.loop` is a preview loop length (frames), not a document motion field:
+        // the `.osc` motion block carries no loop flag for it to write.
         MotionField::Loop => {
             return Err(Fail::usage(format!(
-                "--param {:?}: motion loop is not supported by this oscillation",
+                "--param {:?}: motion loop is a preview length, not a document field",
                 field.registry_id()
             )))
         }
+        // The registry's discrete `MOTION_PRESETS` index selects the oscillation's
+        // preset; `custom` keeps whatever tracks the document already carries.
         MotionField::Preset => {
-            return Err(Fail::usage(format!(
-                "--param {:?}: this oscillation does not consume motion presets",
-                field.registry_id()
-            )))
+            osc.motion.preset = owb_project::MotionPreset::from_registry_index(value);
         }
     }
     Ok(())

@@ -73,7 +73,8 @@
 //! value, `Set`: value) and written through [`crate::targets::write`], with the same
 //! "ignore ids without a target" rule as the registry pass. `motion.preset = off`
 //! (index 0) expands to no tracks, so the frame is the static graph bit for bit;
-//! `custom` (index 13) also has no tracks here — the Rack has no track editor.
+//! `custom` (index 13) evaluates [`RackRequest::motion_tracks`] — the oscillation's own
+//! tracks, which the GUI's Motion Tracks sheet edits and the document stores.
 //!
 //! # Errors
 //!
@@ -89,7 +90,7 @@ use owb_graph::{Graph, Node, Registry};
 use owb_params::table::{registry, MIX_LAWS, MOTION_PRESETS, WARP_KINDS};
 use serde::{Deserialize, Serialize};
 
-use crate::motion::{eval_tracks, preset_tracks, MotionPreset, TrackMode};
+use crate::motion::{eval_tracks, preset_tracks, MotionPreset, MotionTrack, TrackMode};
 use crate::osc::MixSource;
 use crate::targets;
 
@@ -155,6 +156,13 @@ pub struct RackRequest {
     /// stray key).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tap_modulators: Vec<crate::tap_mod::TapModulator>,
+    /// The `custom` preset's own tracks ([`MotionTrack`], `docs/live-design.md` §4.2.1).
+    ///
+    /// Absent = no custom motion: the Rack has no track list of its own, so the request
+    /// carries the oscillation's tracks. Read only when `motion.preset` resolves to
+    /// `custom`; every other preset expands its own bundle and ignores this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_tracks: Option<Vec<MotionTrack>>,
 }
 
 fn default_samples() -> u32 {
@@ -239,7 +247,10 @@ pub fn rack_graph(req: &RackRequest) -> Result<Graph, String> {
     let amp = registry_value(&req.values, "motion.amp");
     let period = registry_value(&req.values, "motion.period_beats");
     let phase = registry_value(&req.values, "motion.phase");
-    let tracks = preset_tracks(preset, amp, period, phase);
+    let tracks = match preset {
+        MotionPreset::Custom => req.motion_tracks.clone().unwrap_or_default(),
+        _ => preset_tracks(preset, amp, period, phase),
+    };
     for (id, value, mode) in eval_tracks(&tracks, beat) {
         let base = registry_value(&req.values, &id);
         let eff = match mode {
@@ -499,6 +510,7 @@ mod tests {
             bpm: 120.0,
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         }
     }
 
@@ -680,6 +692,7 @@ mod tests {
             bpm: 120.0,
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         };
         let graph = rack_graph(&req).expect("the file rack graph builds");
         let mut plan = graph

@@ -113,6 +113,10 @@
     previewGraphKey: '',
     previewGraphError: null,
     motion: { loop: 120 },
+    // Custom motion tracks of the Rack's oscillation (`MotionSpec.tracks`, the `custom`
+    // preset's own bundle). The Motion Tracks sheet edits this list; a non-custom preset
+    // ignores it and expands its own bundle in the backend.
+    motionTracks: [],
     loop: true,          // Rack transport loop (L / LOOP key)
     registryCounts: { signal: 0, screen: 0 },
     // Derived from the registry params (`look.kind`, `profile.kind`, `render.raster`,
@@ -628,6 +632,9 @@
       bpm: 120,
       mix: rackMixBlock(),
       tapModulators: tapModulatorsPayload(),
+      // The `custom` preset's own tracks travel with the request (`RackRequest.motion_tracks`);
+      // every other preset expands its bundle from `motion.preset` in the backend.
+      ...(oscPresetName() === 'custom' ? { motionTracks: state.motionTracks } : {}),
     };
   }
 
@@ -837,6 +844,8 @@
         req.motionAmp = numberOrUndefined(state.paramValues['motion.amp']);
         req.motionPeriodBeats = numberOrUndefined(state.paramValues['motion.period_beats']);
         req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
+        // `custom` evaluates the oscillation's own tracks per frame (issue #26).
+        if (oscPresetName() === 'custom') req.motionTracks = state.motionTracks;
         req.bpm = 120;
       }
       const mixFields = mixPreviewFields();
@@ -1782,6 +1791,7 @@
         req.motionAmp = numberOrUndefined(state.paramValues['motion.amp']);
         req.motionPeriodBeats = numberOrUndefined(state.paramValues['motion.period_beats']);
         req.motionPhase = numberOrUndefined(state.paramValues['motion.phase']);
+        if (oscPresetName() === 'custom') req.motionTracks = state.motionTracks;
         req.bpm = 120;
       }
       const resp = await invoke('render', { req });
@@ -6231,6 +6241,7 @@
       // Stage, else blur a field.
       if (e.key === 'Escape') {
         if (ccUi.learn) { e.preventDefault(); cancelCcLearn(); }
+        else if (motionSheetOpen()) { e.preventDefault(); closeMotionSheet(); }
         else if (renderOpen()) { e.preventDefault(); closeRender(); }
         else if (settingsOpen()) { e.preventDefault(); closeSettings(); }
         else if (helpOpen()) { e.preventDefault(); setHelpOverlay(false); }
@@ -6256,12 +6267,12 @@
         e.preventDefault();
         // Key Map opens from the base layer only: stacking it over Settings/Render left
         // Esc closing the wrong sheet (B07).
-        if (!helpOpen() && (settingsOpen() || renderOpen() || trigSheetOpen())) return;
+        if (!helpOpen() && (settingsOpen() || renderOpen() || trigSheetOpen() || motionSheetOpen())) return;
         setHelpOverlay(!helpOpen());
         return;
       }
       // The modal overlay owns the keyboard while it is up (`?` / `Esc` close it above).
-      if (helpOpen() || settingsOpen() || renderOpen() || trigSheetOpen()) return;
+      if (helpOpen() || settingsOpen() || renderOpen() || trigSheetOpen() || motionSheetOpen()) return;
       // Stage owns the keyboard while it is up: none of these fall through to the
       // Show/Rack branches below (no double-fire).
       if (state.stage.active) {
@@ -6567,14 +6578,8 @@
     return String(spec.discrete[discreteIndex(spec, state.paramValues['motion.preset'])] || 'off');
   }
 
-  // The oscillation motion model knows four modes; the 14 Rack presets collapse onto
-  // them (spin_* → spin, off → off, pulse → pulse, the rest sway).
-  function oscMotionMode(preset) {
-    if (preset === 'off') return 'off';
-    if (preset === 'pulse') return 'pulse';
-    if (preset.startsWith('spin')) return 'spin';
-    return 'sway';
-  }
+  // The document's motion block is the canonical `MotionSpec` (`preset` + numbers +
+  // `tracks`); the legacy four-mode collapse lives in the backend now.
 
   function oscSaveDefaultName() {
     const base = state.projectName && state.projectName !== 'untitled.owbproj'
@@ -6596,10 +6601,13 @@
       profile: renderProfileName(),
       graph,
       motion: {
-        mode: oscMotionMode(oscPresetName()),
+        preset: oscPresetName(),
         period_beats: paramNumber('motion.period_beats', 2),
         amp: paramNumber('motion.amp', 0.1),
         phase: paramNumber('motion.phase', 0),
+        // The `custom` preset's own tracks (`MotionSpec.tracks`): written as they are and
+        // re-read identical on open (`docs/live.md` Motion).
+        tracks: state.motionTracks,
       },
       look: {
         exposure: paramNumber('look.exposure', 3.6),
@@ -6660,11 +6668,16 @@
     const motion = osc.motion || {};
     const presetSpec = paramSpecs.get('motion.preset');
     if (presetSpec && presetSpec.discrete) {
-      const mode = String(motion.mode || 'off');
-      const want = mode === 'spin' ? 'spin_x' : mode;
+      // The document's `motion.preset` is canonical; a legacy `{ mode }` block (or an
+      // older `seqOscParamsView`) maps through the legacy spellings (`spin` = `spin_z`).
+      const raw = String(motion.preset || motion.mode || 'off');
+      const want = raw === 'spin' ? 'spin_z' : raw;
       const idx = presetSpec.discrete.indexOf(want);
       if (idx >= 0) await setParamSilent('motion.preset', idx);
     }
+    state.motionTracks = Array.isArray(motion.tracks)
+      ? JSON.parse(JSON.stringify(motion.tracks))
+      : [];
     for (const [id, v] of [
       ['motion.period_beats', motion.period_beats],
       ['motion.amp', motion.amp],
@@ -6688,6 +6701,730 @@
     }
   }
 
+  // ───────────────────────────── motion tracks sheet (issue #26) ─────────────────────────────
+  // The sheet edits the Rack oscillation's `MotionSpec.tracks` — the `custom` preset's own
+  // list. The curve is drawn with the engine's own modulators (ports of
+  // `owb_control::modulate::{Keyframes::at, Lfo::at, Envelope::at}` and
+  // `owb_project::motion::eval_tracks`), so what the LCD shows is what a frame evaluates.
+  // Opened on a preset the list is that preset's read-only bundle
+  // (`motion_preset_tracks`); `Copy to custom` materialises it.
+  const MOTION_TARGETS = [
+    'xform.rz', 'xform.ry', 'xform.rx', 'xform.tx', 'xform.ty', 'xform.tz',
+    'xform.sx', 'xform.sy', 'xform.sz', 'xform.sh_xy', 'xform.sh_xz', 'xform.sh_yz',
+  ];
+  const MOTION_DEG_TARGETS = new Set(['xform.rz', 'xform.ry', 'xform.rx']);
+  const MOTION_EASES = ['linear', 'smooth', 'hold'];
+  const MOTION_SHAPES = ['sine', 'triangle', 'square', 'saw'];
+  const motionUi = {
+    open: false, tracks: [], snapshot: [], ix: 0, key: 0,
+    locked: false, drag: null, timer: 0,
+  };
+
+  function motionClone(v) { return JSON.parse(JSON.stringify(v)); }
+  function motionNum(v, fallback = 0) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  function motionEsc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function motionUnit(target) { return MOTION_DEG_TARGETS.has(target) ? '°' : ''; }
+
+  // --- modulator math (ports; keep in step with owb-control / owb-project) ---
+  function motionSmooth(u) {
+    const x = Math.min(1, Math.max(0, u));
+    return x * x * (3 - 2 * x);
+  }
+  function keyframesAt(points, t) {
+    const pts = Array.isArray(points) ? points : [];
+    if (!pts.length) return 0;
+    if (t <= pts[0].t) return pts[0].value;
+    if (t >= pts[pts.length - 1].t) return pts[pts.length - 1].value;
+    let i = 1;
+    while (i < pts.length && !(pts[i].t > t)) i += 1;
+    const a = pts[i - 1];
+    const b = pts[i];
+    const span = b.t - a.t;
+    if (!(span > 0)) return a.value;
+    const u = (t - a.t) / span;
+    if (a.ease === 'hold' || b.ease === 'hold') return a.value;
+    const w = a.ease === 'smooth' || b.ease === 'smooth' ? motionSmooth(u) : u;
+    return a.value + (b.value - a.value) * w;
+  }
+  function lfoAt(lfo, t) {
+    const p = motionNum(lfo.rate_hz, 1) * t + motionNum(lfo.phase, 0);
+    if (!Number.isFinite(p)) return motionNum(lfo.offset, 0);
+    const f = p - Math.floor(p);
+    let s;
+    switch (lfo.shape) {
+      case 'triangle': s = f < 0.25 ? 4 * f : f < 0.75 ? 2 - 4 * f : 4 * f - 4; break;
+      case 'square': s = f < 0.5 ? 1 : -1; break;
+      case 'saw': s = 2 * f - 1; break;
+      default: s = Math.sin(2 * Math.PI * f);
+    }
+    return motionNum(lfo.offset, 0) + motionNum(lfo.depth, 1) * s;
+  }
+  function envelopeAt(env, t) {
+    const t0 = Number(env.t0);
+    if (env.t0 === null || env.t0 === undefined || !Number.isFinite(t0)) return 0;
+    const x = t - t0;
+    if (!(x > 0)) return 0;
+    const attack = Number.isFinite(Number(env.attack_s)) && Number(env.attack_s) > 0
+      ? Number(env.attack_s)
+      : 0;
+    const amount = motionNum(env.amount, 1);
+    if (x < attack) return amount * (x / attack);
+    const decay = Number(env.decay_s);
+    if (!(Number.isFinite(decay) && decay > 0)) return 0;
+    return amount * Math.exp(-(x - attack) / decay);
+  }
+  function motionSourceAt(track, position) {
+    const src = (track && track.source) || {};
+    if (src.kind === 'keyframes') return keyframesAt(src.points, position);
+    if (src.kind === 'lfo') return lfoAt(src, position);
+    if (src.kind === 'envelope') return envelopeAt(src, position);
+    return 0;
+  }
+  function motionTrackPeriod(track) {
+    const p = Number(track && track.period_beats);
+    return Number.isFinite(p) && p > 0 ? p : 1;
+  }
+  // `eval_tracks`: value = offset + amount * source(local_beat / period_beats + phase).
+  function motionTrackValue(track, localBeat) {
+    const period = motionTrackPeriod(track);
+    const phase = motionNum(track.phase, 0);
+    return motionNum(track.offset, 0) + motionNum(track.amount, 0) * motionSourceAt(track, localBeat / period + phase);
+  }
+  // The Rack's play position in beats: the same arithmetic the backend applies to a frame
+  // (`beats_per_frame = (n / 96000) * (bpm / 60)`, bpm 120, n = the scan budget rule).
+  function rackBeatsPerFrame() {
+    return (sampleBudget() / 96000) * (120 / 60);
+  }
+  function rackBeatNow() {
+    return Math.max(0, motionNum(state.frame, 0)) * rackBeatsPerFrame();
+  }
+
+  function motionTrackIndex(target) {
+    const i = MOTION_TARGETS.indexOf(target);
+    return i >= 0 ? i : 0;
+  }
+  function motionDefaultKeyframes() {
+    return {
+      kind: 'keyframes',
+      points: [
+        { t: 0, value: 0, ease: 'linear' },
+        { t: 1, value: 0, ease: 'linear' },
+      ],
+    };
+  }
+  function motionNewTrack() {
+    const period = Number(state.paramValues['motion.period_beats']);
+    return {
+      target: 'xform.rz',
+      source: motionDefaultKeyframes(),
+      amount: 20,
+      offset: 0,
+      period_beats: Number.isFinite(period) && period > 0 ? period : 2,
+      phase: 0,
+      mode: 'add',
+    };
+  }
+  // Switch a track's source kind, carrying over what makes sense.
+  function motionSetSourceKind(track, kind) {
+    const cur = track.source || {};
+    if (cur.kind === kind) return;
+    if (kind === 'lfo') {
+      track.source = { kind: 'lfo', shape: 'sine', rate_hz: 1, depth: 1, offset: 0, phase: 0 };
+    } else if (kind === 'keyframes') {
+      track.source = motionDefaultKeyframes();
+    } else {
+      track.source = { kind: 'envelope', attack_s: 0.05, decay_s: 0.4, amount: 1, t0: 0 };
+    }
+    motionUi.key = 0;
+  }
+
+  function motionSheetOpen() {
+    const dlg = $('#motionDialog');
+    return Boolean(dlg && !dlg.hidden);
+  }
+
+  async function openMotionSheet() {
+    const dlg = $('#motionDialog');
+    if (!dlg) return;
+    const preset = oscPresetName();
+    motionUi.locked = preset !== 'custom';
+    if (motionUi.locked) {
+      try {
+        motionUi.tracks = await invoke('motion_preset_tracks', {
+          preset,
+          amp: motionNum(state.paramValues['motion.amp'], 0.1),
+          periodBeats: motionNum(state.paramValues['motion.period_beats'], 2),
+          phase: motionNum(state.paramValues['motion.phase'], 0),
+        });
+      } catch (err) {
+        motionUi.tracks = [];
+        logUi(`motion preset bundle unavailable — ${errText(err)}`);
+      }
+    } else {
+      motionUi.tracks = motionClone(state.motionTracks || []);
+    }
+    motionUi.snapshot = motionClone(state.motionTracks || []);
+    motionUi.ix = 0;
+    motionUi.key = 0;
+    motionUi.drag = null;
+    renderMotionSheet();
+    dlg.hidden = false;
+    motionUi.open = true;
+    trapSheet(dlg);
+    startMotionPlayhead();
+  }
+
+  function closeMotionSheet() {
+    const dlg = $('#motionDialog');
+    if (!dlg) return;
+    untrapSheet(dlg);
+    dlg.hidden = true;
+    motionUi.open = false;
+    stopMotionPlayhead();
+  }
+
+  // The playhead follows the Rack's play position while the sheet is open (driven by a
+  // light timer: one `transform` on the playhead line + its chip text).
+  function startMotionPlayhead() {
+    stopMotionPlayhead();
+    motionUi.timer = window.setInterval(updateMotionPlayhead, 120);
+  }
+  function stopMotionPlayhead() {
+    if (motionUi.timer) window.clearInterval(motionUi.timer);
+    motionUi.timer = 0;
+  }
+  function updateMotionPlayhead() {
+    if (!motionUi.open) return;
+    const track = motionUi.tracks[motionUi.ix];
+    const g = $('#mtPlot');
+    if (!g || !track) return;
+    const t = motionPlayheadT(track);
+    const x = MOTION_PLOT.x0 + t * (MOTION_PLOT.x1 - MOTION_PLOT.x0);
+    const line = g.querySelector('#mtPlay');
+    if (line) {
+      line.setAttribute('x1', x.toFixed(1));
+      line.setAttribute('x2', x.toFixed(1));
+    }
+    const chip = g.querySelector('#mtPlayChip');
+    if (chip) {
+      const txt = `t ${t.toFixed(2)}`;
+      if (chip.textContent !== txt) chip.textContent = txt;
+    }
+  }
+  function motionPlayheadT(track) {
+    const period = motionTrackPeriod(track);
+    const phase = motionNum(track.phase, 0);
+    const p = rackBeatNow() / period + phase;
+    return p - Math.floor(p);
+  }
+
+  // Plot geometry shared by the curve path, the keys and the playhead (viewBox 0 0 480 330).
+  const MOTION_PLOT = { x0: 44, x1: 464, y0: 34, y1: 304 };
+
+  function motionCurvePoints(track) {
+    const n = 192;
+    const pts = [];
+    for (let i = 0; i <= n; i += 1) {
+      const t = i / n;
+      pts.push({ t, v: motionSourceAt(track, t) });
+    }
+    return pts;
+  }
+
+  // The curve LCD: one period of the source, keys as diamonds, the Rack play position.
+  function motionCurveSvg(track, selectedKey) {
+    const { x0, x1, y0, y1 } = MOTION_PLOT;
+    const pts = motionCurvePoints(track);
+    let maxAbs = 1;
+    for (const p of pts) maxAbs = Math.max(maxAbs, Math.abs(p.v));
+    for (const k of (track.source && track.source.points) || []) {
+      maxAbs = Math.max(maxAbs, Math.abs(motionNum(k.value, 0)));
+    }
+    const range = Math.max(1, Math.ceil(maxAbs * 1.1 * 2) / 2);
+    const X = (t) => x0 + t * (x1 - x0);
+    const Y = (v) => (y0 + y1) / 2 - (Math.max(-range, Math.min(range, v)) / range) * ((y1 - y0) / 2);
+    const mid = (y0 + y1) / 2;
+    const path = pts
+      .map((p, i) => `${i ? 'L' : 'M'}${X(p.t).toFixed(1)} ${Y(p.v).toFixed(2)}`)
+      .join(' ');
+
+    const grid = [];
+    for (let g = 0; g <= 4; g += 1) {
+      const gx = x0 + ((x1 - x0) * g) / 4;
+      grid.push(`<line x1="${gx.toFixed(1)}" y1="${y0}" x2="${gx.toFixed(1)}" y2="${y1}" class="mt-grid"/>`);
+      const beat = (motionTrackPeriod(track) * g) / 4;
+      grid.push(`<text x="${gx.toFixed(1)}" y="${y1 + 16}" class="mt-ax" text-anchor="${g === 0 ? 'start' : g === 4 ? 'end' : 'middle'}">${beat.toFixed(beat % 1 ? 1 : 0)}</text>`);
+    }
+    grid.push(`<line x1="${x0}" y1="${mid.toFixed(1)}" x2="${x1}" y2="${mid.toFixed(1)}" class="mt-zero"/>`);
+    grid.push(`<text x="${x0 - 6}" y="${y0 + 9}" class="mt-ax" text-anchor="end">+${range.toFixed(range % 1 ? 1 : 0)}</text>`);
+    grid.push(`<text x="${x0 - 6}" y="${mid + 4}" class="mt-ax" text-anchor="end">0</text>`);
+    grid.push(`<text x="${x0 - 6}" y="${y1}" class="mt-ax" text-anchor="end">−${range.toFixed(range % 1 ? 1 : 0)}</text>`);
+    grid.push(`<rect x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" class="mt-frame"/>`);
+    grid.push(`<text x="${x1}" y="20" class="mt-ax" text-anchor="end">one period · ${motionTrackPeriod(track).toFixed(motionTrackPeriod(track) % 1 ? 1 : 0)} beats</text>`);
+
+    let keys = '';
+    const points = (track.source && track.source.points) || [];
+    if (track.source && track.source.kind === 'keyframes') {
+      keys = points
+        .map((k, i) => {
+          const cx = X(k.t).toFixed(1);
+          const cxIn = Math.min(x1 - 8, Math.max(x0 + 8, Number(cx)));
+          const cy = Y(motionNum(k.value, 0)).toFixed(1);
+          const sel = i === selectedKey ? ' mt-key--sel' : '';
+          return `<path d="M${cxIn.toFixed(1)} ${(Number(cy) - 6).toFixed(1)} L${(cxIn + 6).toFixed(1)} ${cy} L${cxIn.toFixed(1)} ${(Number(cy) + 6).toFixed(1)} L${(cxIn - 6).toFixed(1)} ${cy} Z" class="mt-key${sel}" data-key="${i}"/>`;
+        })
+        .join('');
+    }
+
+    const playT = motionPlayheadT(track);
+    const playX = X(playT).toFixed(1);
+    const chipX = Math.max(x0 + 2, Math.min(x1 - 56, Number(playX) - 22)).toFixed(1);
+    return `<svg id="mtPlot" viewBox="0 0 480 330" role="img" aria-label="track curve over one period">
+      ${grid.join('')}
+      <line x1="${x0}" y1="${y1}" x2="${x1}" y2="${y1}" class="mt-axis"/>
+      <path d="${path}" class="mt-curve"/>
+      ${keys}
+      <line id="mtPlay" x1="${playX}" y1="${y0}" x2="${playX}" y2="${y1}" class="mt-play"/>
+      <rect id="mtPlayChipBg" x="${chipX}" y="${y0 - 16}" width="46" height="15" rx="2" class="mt-chipbg"/>
+      <text id="mtPlayChip" x="${(Number(chipX) + 23).toFixed(1)}" y="${y0 - 5}" class="mt-chipt" text-anchor="middle">t ${playT.toFixed(2)}</text>
+      <rect id="mtLane" x="${x0}" y="${y0}" width="${x1 - x0}" height="${y1 - y0}" class="mt-lane"/>
+    </svg>`;
+  }
+
+  function motionRocker(items, active, setName) {
+    return `<span class="mt-rocker" data-set="${setName}">${items
+      .map((it) => `<b data-v="${motionEsc(it.v)}"${it.v === active ? ' class="on"' : ''}>${motionEsc(it.label)}</b>`)
+      .join('')}</span>`;
+  }
+
+  // The sheet body: track list (left), editor (centre), track / source / document (right).
+  function renderMotionSheet() {
+    const dlg = $('#motionDialog');
+    if (!dlg) return;
+    const preset = oscPresetName();
+    const tracks = motionUi.tracks;
+    if (motionUi.ix >= tracks.length) motionUi.ix = Math.max(0, tracks.length - 1);
+    const track = tracks[motionUi.ix] || null;
+    const locked = motionUi.locked;
+
+    setText('#motionPresetWin', locked ? preset.toUpperCase() : 'CUSTOM');
+    setText('#motionSub', `${oscLabel()} · oscillation motion`);
+    setText('#motionTrackCount', String(tracks.length));
+    setText('#motionPresetName', preset);
+
+    // --- left: track list
+    const list = $('#motionTrackList');
+    if (list) {
+      if (!tracks.length) {
+        list.innerHTML = `<p class="pl-note mt-empty">${locked
+          ? `preset <b>${motionEsc(preset)}</b> expands to no tracks`
+          : 'no tracks yet — <b>+ Add track</b> starts one'}</p>`;
+      } else {
+        list.innerHTML = tracks
+          .map((t, i) => {
+            const src = t.source || {};
+            const meta = src.kind === 'keyframes'
+              ? `KEYFRAMES · ${((src.points || []).length)} keys`
+              : src.kind === 'lfo'
+                ? `LFO ${String(src.shape || '').toUpperCase()}`
+                : 'ENVELOPE';
+            const amt = `±${motionNum(t.amount, 0).toPrecision(3)}${motionUnit(t.target)}`;
+            return `<button type="button" class="mt-trk${i === motionUi.ix ? ' sel' : ''}" data-track="${i}">
+              <span class="mt-tk-ix">${String(i + 1).padStart(2, '0')}</span>
+              <span class="mt-tk-t">${motionEsc(t.target)}</span>
+              <span class="mt-tk-a">${motionEsc(amt)}</span>
+              <span class="mt-tk-m">${motionEsc(meta)}</span>
+              <span class="mt-tk-p">${motionNum(t.period_beats, 1)} b</span>
+            </button>`;
+          })
+          .join('');
+      }
+    }
+    const copyBtn = $('#motionCopyCustom');
+    if (copyBtn) copyBtn.hidden = !locked;
+
+    // --- centre: editor
+    const ed = $('#motionEditor');
+    if (ed) {
+      if (!track) {
+        ed.innerHTML = `<section class="pl-panel mt-panel"><header class="pl-ph"><h2><span class="pl-ix">—</span>Editor</h2></header>
+          <p class="pl-note">${locked
+            ? `The <b>${motionEsc(preset)}</b> preset is a read-only bundle. <b>Copy to custom</b> makes its tracks editable on this oscillation.`
+            : 'No track selected — add one on the left.'}</p></section>`;
+      } else {
+        ed.innerHTML = motionEditorHtml(track, locked);
+      }
+    }
+
+    // --- right: track / source / document
+    const doc = $('#motionDoc');
+    if (doc) doc.innerHTML = track ? motionDocHtml(track, locked) : '';
+
+    const revert = $('#motionRevert');
+    if (revert) revert.disabled = locked;
+    const apply = $('#motionApply');
+    if (apply) apply.disabled = locked;
+  }
+
+  function oscLabel() {
+    if (state.rackOsc && state.rackOsc.name) return state.rackOsc.name;
+    const osc = seqCueOsc();
+    return (osc && osc.name) || oscStem(state.projectName || 'rack');
+  }
+
+  function motionEditorHtml(track, locked) {
+    const src = track.source || {};
+    const kind = src.kind || 'keyframes';
+    const dis = locked ? ' disabled' : '';
+    const targetOpts = MOTION_TARGETS
+      .map((id) => `<option value="${id}"${id === track.target ? ' selected' : ''}>${id}</option>`)
+      .join('');
+    const kindRocker = motionRocker([
+      { v: 'keyframes', label: 'Keyframes' },
+      { v: 'lfo', label: 'LFO' },
+      { v: 'envelope', label: 'Envelope' },
+    ], kind, 'source');
+    const modeRocker = motionRocker([
+      { v: 'add', label: 'Add' },
+      { v: 'set', label: 'Set' },
+    ], track.mode || 'add', 'mode');
+
+    let krow = '';
+    let hint = '';
+    if (kind === 'keyframes') {
+      const pts = src.points || [];
+      const k = pts[Math.min(motionUi.key, Math.max(0, pts.length - 1))] || null;
+      const kx = pts.length ? Math.min(motionUi.key, pts.length - 1) : 0;
+      const values = k
+        ? `<span class="mt-ksel">
+             <span class="mt-kt">Key ${String(kx + 1).padStart(2, '0')}</span>
+             <label><small>beat</small><input type="number" class="mt-num" id="mtKeyBeat" step="0.05" value="${(k.t * motionTrackPeriod(track)).toFixed(2)}"${dis}></label>
+             <label><small>value</small><input type="number" class="mt-num" id="mtKeyValue" step="0.01" value="${motionNum(k.value, 0).toFixed(2)}"${dis}></label>
+           </span>
+           ${motionRocker(MOTION_EASES.map((e) => ({ v: e, label: e[0].toUpperCase() + e.slice(1) })), k.ease || 'linear', 'ease')}`
+        : '<span class="mt-ksel"><span class="mt-kt">No keys</span></span>';
+      krow = `<div class="mt-krow">${values}<button type="button" class="mt-del" id="mtKeyDel" title="Remove the selected key"${dis}>⌫</button></div>`;
+      hint = 'CLICK THE LANE ADDS A KEY · DRAG MOVES BEAT / VALUE · ⌫ REMOVES<br />EASE: HOLD &gt; SMOOTH &gt; LINEAR (EITHER ENDPOINT)';
+    } else if (kind === 'lfo') {
+      krow = `<div class="mt-krow"><span class="mt-ksel"><span class="mt-kt">Shape</span></span>${motionRocker(
+        MOTION_SHAPES.map((s) => ({ v: s, label: s[0].toUpperCase() + s.slice(1) })),
+        src.shape || 'sine',
+        'shape',
+      )}</div>`;
+      hint = 'SHAPE ONLY · DEPTH STAYS 1.00 (THE TRACK AMOUNT SCALES IT) · PERIOD AND PHASE LIVE ON THE TRACK';
+    } else {
+      krow = `<div class="mt-krow"><span class="mt-ksel"><span class="mt-kt">Envelope</span>
+        <label><small>t0</small><input type="number" class="mt-num" data-src="t0" step="0.01" value="${src.t0 === null || src.t0 === undefined ? '' : motionNum(src.t0, 0)}"${dis}></label>
+        <label><small>attack</small><input type="number" class="mt-num" data-src="attack_s" step="0.01" min="0" value="${motionNum(src.attack_s, 0)}"${dis}></label>
+        <label><small>decay</small><input type="number" class="mt-num" data-src="decay_s" step="0.01" min="0" value="${motionNum(src.decay_s, 0)}"${dis}></label>
+        <label><small>amount</small><input type="number" class="mt-num" data-src="amount" step="0.05" value="${motionNum(src.amount, 1)}"${dis}></label>
+        </span></div>`;
+      hint = 'TRIGGERED AT t0 IN SOURCE POSITION (t = local_beat ÷ period_beats + phase) · LINEAR ATTACK · EXPONENTIAL DECAY · NO t0 = SILENT';
+    }
+
+    return `<section class="pl-panel mt-panel">
+      <header class="pl-ph"><h2><span class="pl-ix">${String(motionUi.ix + 1).padStart(2, '0')}</span>${motionEsc(track.target)}</h2><span class="pl-dom pl-dom--sig">Signal</span></header>
+      <div class="mt-bar">
+        <label class="mt-fld"><span>Target</span><select id="mtTarget" class="mt-sel"${dis}>${targetOpts}</select></label>
+        ${kindRocker}
+        ${modeRocker}
+      </div>
+      <div class="mt-cv">${motionCurveSvg(track, motionUi.key)}</div>
+      ${krow}
+      <p class="pl-note mt-hint">${hint}</p>
+    </section>`;
+  }
+
+  function motionDocHtml(track, locked) {
+    const src = track.source || {};
+    const dis = locked ? ' disabled' : '';
+    const unit = motionUnit(track.target);
+    const numRow = (id, label, val, step, attr = 'data-trk') =>
+      `<label class="mt-spec"><span class="k">${label}</span><span class="v"><input type="number" class="mt-num" ${attr}="${id}" step="${step}" value="${motionNum(val, 0)}"${dis}>${unit && attr === 'data-trk' && id === 'amount' ? `<i>${unit}</i>` : ''}</span></label>`;
+    const trackRows = [
+      numRow('amount', 'Amount', track.amount, 0.5),
+      numRow('period_beats', 'Period', track.period_beats, 0.5),
+      numRow('offset', 'Offset', track.offset, 0.05),
+      numRow('phase', 'Phase', track.phase, 0.05),
+    ].join('');
+    let srcRows = '';
+    if (src.kind === 'lfo') {
+      srcRows = [
+        `<label class="mt-spec"><span class="k">Shape</span><span class="v">${motionEsc(src.shape || 'sine')}</span></label>`,
+        numRow('depth', 'Depth', src.depth === undefined ? 1 : src.depth, 0.05, 'data-src'),
+        numRow('offset', 'LFO offset', src.offset, 0.05, 'data-src'),
+        numRow('phase', 'LFO phase', src.phase, 0.05, 'data-src'),
+        numRow('rate_hz', 'Rate (of t)', src.rate_hz === undefined ? 1 : src.rate_hz, 0.05, 'data-src'),
+      ].join('');
+    } else if (src.kind === 'keyframes') {
+      const pts = src.points || [];
+      const counts = { smooth: 0, linear: 0, hold: 0 };
+      for (const k of pts) counts[k.ease || 'linear'] = (counts[k.ease || 'linear'] || 0) + 1;
+      srcRows = [
+        `<div class="mt-spec"><span class="k">Keys</span><span class="v">${pts.length}</span></div>`,
+        `<div class="mt-spec"><span class="k">Ease</span><span class="v">smooth ${counts.smooth} · linear ${counts.linear} · hold ${counts.hold}</span></div>`,
+        `<div class="mt-spec"><span class="k">T unit</span><span class="v">cycles (t 0–1)</span></div>`,
+      ].join('');
+    } else {
+      srcRows = [
+        `<label class="mt-spec"><span class="k">t0</span><span class="v"><input type="number" class="mt-num" data-src="t0" step="0.01" value="${src.t0 === null || src.t0 === undefined ? '' : motionNum(src.t0, 0)}"${dis}></span></label>`,
+        numRow('attack_s', 'Attack', src.attack_s, 0.01, 'data-src'),
+        numRow('decay_s', 'Decay', src.decay_s, 0.01, 'data-src'),
+        numRow('amount', 'Amount', src.amount === undefined ? 1 : src.amount, 0.05, 'data-src'),
+      ].join('');
+    }
+    const json = JSON.stringify(track, null, 1);
+    return `<section class="pl-panel mt-panel">
+        <header class="pl-ph"><h2><span class="pl-ix">T</span>Track</h2><span class="mt-cnt">Track ${String(motionUi.ix + 1).padStart(2, '0')}</span></header>
+        <div class="mt-specs">${trackRows}</div>
+      </section>
+      <section class="pl-panel mt-panel">
+        <header class="pl-ph"><h2><span class="pl-ix">S</span>Source · ${motionEsc(src.kind || 'keyframes')}</h2></header>
+        <div class="mt-specs">${srcRows}</div>
+        ${src.kind === 'lfo' ? '<p class="pl-note mt-note">rate_hz 1.000 = one cycle of t, t = local_beat ÷ period_beats + phase</p>' : ''}
+      </section>
+      <section class="pl-panel mt-panel">
+        <header class="pl-ph"><h2><span class="pl-ix">D</span>Document</h2><span class="mt-cnt">.owb → motion</span></header>
+        <div class="mt-docpath">PATH · <b>motion.tracks[${motionUi.ix}]</b> · preset ${motionEsc(oscPresetName())}</div>
+        <pre class="mt-json">${motionEsc(json)}</pre>
+        <p class="pl-note mt-note">WRITTEN AS IS · RE-OPENED IDENTICAL</p>
+      </section>`;
+  }
+
+  // --- edits (the working copy is `motionUi.tracks`; Apply commits it to the oscillation)
+  function motionEdited() {
+    renderMotionSheet();
+  }
+
+  function motionSelected() {
+    const tracks = motionUi.tracks;
+    if (!tracks.length || !tracks[motionUi.ix]) return null;
+    return tracks[motionUi.ix];
+  }
+
+  async function motionCopyToCustom() {
+    if (!motionUi.locked) return;
+    state.motionTracks = motionClone(motionUi.tracks);
+    motionUi.locked = false;
+    motionUi.snapshot = motionClone(state.motionTracks);
+    const spec = paramSpecs.get('motion.preset');
+    if (spec && spec.discrete) {
+      const idx = spec.discrete.indexOf('custom');
+      if (idx >= 0) await writeParam(spec, idx);
+    }
+    renderMotionSheet();
+  }
+
+  async function applyMotionTracks() {
+    if (motionUi.locked) return;
+    state.motionTracks = motionClone(motionUi.tracks);
+    motionUi.snapshot = motionClone(state.motionTracks);
+    const spec = paramSpecs.get('motion.preset');
+    if (spec && spec.discrete && oscPresetName() !== 'custom') {
+      const idx = spec.discrete.indexOf('custom');
+      if (idx >= 0) await writeParam(spec, idx);
+    } else {
+      markRackChange({ delay: 0 });
+    }
+    logUi(`motion tracks applied · ${state.motionTracks.length} track${state.motionTracks.length === 1 ? '' : 's'}`);
+    renderMotionSheet();
+  }
+
+  function revertMotionTracks() {
+    if (motionUi.locked) return;
+    motionUi.tracks = motionClone(motionUi.snapshot);
+    motionUi.ix = Math.min(motionUi.ix, Math.max(0, motionUi.tracks.length - 1));
+    motionUi.key = 0;
+    renderMotionSheet();
+  }
+
+  // --- events (delegated on the dialog: it survives re-rendered innerHTML)
+  function wireMotionSheet() {
+    const dlg = $('#motionDialog');
+    if (!dlg) return;
+    $('#motionCloseX').addEventListener('click', closeMotionSheet);
+    dlg.addEventListener('click', (e) => {
+      if (e.target === dlg) closeMotionSheet();
+    });
+    $('#motionAddTrack').addEventListener('click', async () => {
+      if (motionUi.locked) await motionCopyToCustom();
+      motionUi.tracks.push(motionNewTrack());
+      motionUi.ix = motionUi.tracks.length - 1;
+      motionUi.key = 0;
+      motionEdited();
+    });
+    $('#motionCopyCustom').addEventListener('click', motionCopyToCustom);
+    $('#motionRevert').addEventListener('click', revertMotionTracks);
+    $('#motionApply').addEventListener('click', applyMotionTracks);
+    const openBtn = $('#rackMotionTracks');
+    if (openBtn) openBtn.addEventListener('click', () => { openMotionSheet(); });
+
+    // list selection
+    $('#motionTrackList').addEventListener('click', (e) => {
+      const row = e.target.closest('[data-track]');
+      if (!row) return;
+      motionUi.ix = Number(row.dataset.track) || 0;
+      motionUi.key = 0;
+      motionEdited();
+    });
+
+    // editor controls (delegated)
+    $('#motionEditor').addEventListener('click', (e) => {
+      const track = motionSelected();
+      if (!track) return;
+      const rock = e.target.closest('.mt-rocker b');
+      if (rock) {
+        if (motionUi.locked) return;
+        const set = rock.parentElement.dataset.set;
+        const v = rock.dataset.v;
+        if (set === 'source') motionSetSourceKind(track, v);
+        else if (set === 'mode') track.mode = v;
+        else if (set === 'shape' && track.source) track.source.shape = v;
+        else if (set === 'ease' && track.source && track.source.points) {
+          const k = track.source.points[Math.min(motionUi.key, track.source.points.length - 1)];
+          if (k) k.ease = v;
+        }
+        motionEdited();
+        return;
+      }
+      if (e.target.closest('#mtKeyDel')) {
+        if (motionUi.locked) return;
+        const pts = track.source && track.source.points;
+        if (!pts || pts.length <= 2) return;
+        pts.splice(Math.min(motionUi.key, pts.length - 1), 1);
+        motionUi.key = Math.max(0, Math.min(motionUi.key, pts.length - 1));
+        motionEdited();
+        return;
+      }
+      const key = e.target.closest('.mt-key');
+      if (key) {
+        motionUi.key = Number(key.dataset.key) || 0;
+        motionEdited();
+      }
+    });
+    $('#motionEditor').addEventListener('change', (e) => {
+      const track = motionSelected();
+      if (!track) return;
+      const t = e.target;
+      if (t.id === 'mtTarget') { track.target = t.value; motionEdited(); return; }
+      if (t.id === 'mtKeyBeat' && track.source && track.source.points) {
+        const k = track.source.points[Math.min(motionUi.key, track.source.points.length - 1)];
+        if (k) k.t = Math.max(0, Math.min(1, motionNum(t.value, 0) / motionTrackPeriod(track)));
+        motionEdited();
+        return;
+      }
+      if (t.id === 'mtKeyValue' && track.source && track.source.points) {
+        const k = track.source.points[Math.min(motionUi.key, track.source.points.length - 1)];
+        if (k) k.value = motionNum(t.value, 0);
+        motionEdited();
+        return;
+      }
+      if (t.dataset && t.dataset.src && track.source) {
+        const v = t.value === '' ? null : motionNum(t.value, 0);
+        if (t.dataset.src === 't0') track.source.t0 = v;
+        else track.source[t.dataset.src] = v === null ? 0 : v;
+        motionEdited();
+      }
+    });
+
+    // right column numeric edits (delegated)
+    $('#motionDoc').addEventListener('change', (e) => {
+      const track = motionSelected();
+      if (!track || motionUi.locked) return;
+      const t = e.target;
+      if (t.dataset && t.dataset.trk) {
+        track[t.dataset.trk] = motionNum(t.value, 0);
+        motionEdited();
+      } else if (t.dataset && t.dataset.src && track.source) {
+        if (t.dataset.src === 't0') track.source.t0 = t.value === '' ? null : motionNum(t.value, 0);
+        else track.source[t.dataset.src] = motionNum(t.value, 0);
+        motionEdited();
+      }
+    });
+
+    // curve lane: click adds a key and drags it; existing keys drag; pointer events keep
+    // working when the pointer leaves the svg (pointer capture).
+    const plotToTv = (svg, ev) => {
+      const r = svg.getBoundingClientRect();
+      const x = ((ev.clientX - r.left) / r.width) * 480;
+      const y = ((ev.clientY - r.top) / r.height) * 330;
+      const { x0, x1, y0, y1 } = MOTION_PLOT;
+      const t = Math.max(0, Math.min(1, (x - x0) / (x1 - x0)));
+      const track = motionSelected();
+      let maxAbs = 1;
+      for (const p of motionCurvePoints(track)) maxAbs = Math.max(maxAbs, Math.abs(p.v));
+      for (const k of (track.source && track.source.points) || []) maxAbs = Math.max(maxAbs, Math.abs(motionNum(k.value, 0)));
+      const range = Math.max(1, Math.ceil(maxAbs * 1.1 * 2) / 2);
+      const mid = (y0 + y1) / 2;
+      const v = Math.max(-range, Math.min(range, ((mid - y) / ((y1 - y0) / 2)) * range));
+      return { t, v };
+    };
+    const onMove = (ev) => {
+      const drag = motionUi.drag;
+      if (!drag) return;
+      const track = motionSelected();
+      if (!track || !track.source || !track.source.points) return;
+      const pts = track.source.points;
+      const k = pts[drag.i];
+      if (!k) return;
+      const { t, v } = plotToTv(drag.svg, ev);
+      k.t = Math.round(t * 100) / 100;
+      k.value = Math.round(v * 100) / 100;
+      sortMotionKeys(pts);
+      drag.i = pts.indexOf(k);
+      motionUi.key = drag.i;
+      renderMotionSheet();
+      // keep capture on the fresh svg after re-render
+      const fresh = $('#mtPlot');
+      if (fresh) {
+        motionUi.drag = { ...drag, svg: fresh };
+        try { fresh.setPointerCapture(ev.pointerId); } catch (_) { /* not captured */ }
+      }
+    };
+    const onUp = () => {
+      if (!motionUi.drag) return;
+      motionUi.drag = null;
+      motionEdited();
+    };
+    dlg.addEventListener('pointerdown', (e) => {
+      if (motionUi.locked) return;
+      const track = motionSelected();
+      if (!track || !track.source || track.source.kind !== 'keyframes') return;
+      if (!e.target.closest('#mtPlot') && !e.target.closest('#mtLane') && !e.target.closest('.mt-key')) return;
+      const svg = e.target.closest('svg');
+      if (!svg) return;
+      const pts = track.source.points || (track.source.points = []);
+      const keyEl = e.target.closest('.mt-key');
+      if (keyEl) {
+        motionUi.key = Number(keyEl.dataset.key) || 0;
+        motionUi.drag = { i: motionUi.key, svg };
+      } else {
+        const { t, v } = plotToTv(svg, e);
+        const k = { t: Math.round(t * 100) / 100, value: Math.round(v * 100) / 100, ease: 'linear' };
+        pts.push(k);
+        sortMotionKeys(pts);
+        motionUi.key = pts.indexOf(k);
+        motionUi.drag = { i: motionUi.key, svg };
+      }
+      try { svg.setPointerCapture(e.pointerId); } catch (_) { /* not captured */ }
+      motionEdited();
+    });
+    dlg.addEventListener('pointermove', onMove);
+    dlg.addEventListener('pointerup', onUp);
+    dlg.addEventListener('pointercancel', onUp);
+  }
+
+  // Keyframes are sorted by `t` (the modulator's contract: the engine clamps and
+  // interpolates over the sorted list).
+  function sortMotionKeys(pts) {
+    pts.sort((a, b) => motionNum(a.t, 0) - motionNum(b.t, 0));
+  }
+
   // ── SEQ ↔ Rack: the selected cue's oscillation is the Rack's instrument ──
   // The cue field selects an oscillation (`resolvedOscillation`): entering the Rack loads
   // it there — its source, every registry value its graph carries (`graph_read_params`),
@@ -6708,7 +7445,7 @@
   }
 
   // The ProjectDoc oscillation summary in the shape `applyOscParams` reads (the `.osc`
-  // document shape: `{ profile, look{exposure,bloom,halo,slow_frac}, motion{mode,…} }`).
+  // document shape: `{ profile, look{exposure,bloom,halo,slow_frac}, motion{preset,…} }`).
   function seqOscParamsView(osc) {
     return {
       profile: osc.profile,
@@ -6719,10 +7456,11 @@
         slow_frac: osc.slowFrac,
       },
       motion: {
-        mode: osc.motion,
+        preset: osc.motion,
         period_beats: osc.motionPeriodBeats,
         amp: osc.motionAmp,
         phase: osc.motionPhase,
+        tracks: osc.motionTracks || [],
       },
     };
   }
@@ -10026,6 +10764,7 @@
     wireControls();
     wireWorkbench();
     wireRender();
+    wireMotionSheet();
     updateTransport();
     updateRackEmptyState();
     setRunState('busy', 'BOOTING');

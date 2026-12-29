@@ -75,7 +75,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use owb_graph::Graph;
-use owb_project::{parse_osc, Cue, MotionMode, Oscillation, Project, Transition};
+use owb_project::{parse_osc, Cue, Oscillation, Project, Transition};
 
 use super::args::{
     apply_to_oscillation, check_stream_rate, param_clause, parse_param, refuse_overwriting,
@@ -292,19 +292,25 @@ fn one_cue_project(osc: &Oscillation, beats: f64, bpm: f64) -> Project {
     project
 }
 
-/// The `motion` clause of the summary line: `motion off` or `sway over 2 beats`.
-fn describe_motion(motion: &owb_project::OscMotion) -> String {
-    let name = match motion.mode {
-        MotionMode::Off => return "motion off".to_string(),
-        MotionMode::Sway => "sway",
-        MotionMode::Spin => "spin",
-        MotionMode::Pulse => "pulse",
-    };
-    format!(
-        "motion {name} over {} beat{}",
-        motion.period_beats,
-        if motion.period_beats == 1.0 { "" } else { "s" }
-    )
+/// The `motion` clause of the summary line: `motion off`, `motion sway over 2 beats` or
+/// `motion custom, 3 tracks`.
+fn describe_motion(motion: &owb_project::MotionSpec) -> String {
+    match motion.preset {
+        owb_project::MotionPreset::Off => return "motion off".to_string(),
+        owb_project::MotionPreset::Custom => {
+            return format!(
+                "motion custom, {} track{}",
+                motion.tracks.len(),
+                if motion.tracks.len() == 1 { "" } else { "s" }
+            )
+        }
+        preset => format!(
+            "motion {} over {} beat{}",
+            preset.label(),
+            motion.period_beats,
+            if motion.period_beats == 1.0 { "" } else { "s" }
+        ),
+    }
 }
 
 /// Refuse a `--beat` past the end of the rendered span (issue #78).

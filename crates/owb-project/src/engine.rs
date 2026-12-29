@@ -327,7 +327,7 @@ fn cue_scene_variant(
             Some(crate::targets::ParamTarget::Motion(_)) | None => {}
         }
     }
-    let own_motion = MotionSpec::from_legacy(base.motion);
+    let own_motion = base.motion.clone();
     let scene_motion = state.motion_spec();
     let motion = (scene_motion != own_motion).then_some(scene_motion);
     if variant.graph == base.graph && motion.is_none() {
@@ -565,7 +565,7 @@ impl CompiledOsc {
         // The editor's convention: `xform`, else the last transform node in graph order.
         // A cue scene override supplies the motion spec; without one the oscillation's own
         // `OscMotion` converts to its canonical `MotionSpec`.
-        let motion = motion.unwrap_or_else(|| MotionSpec::from_legacy(osc.motion));
+        let motion = motion.unwrap_or_else(|| osc.motion.clone());
         let xform = transform_for(graph, &plan);
         if !motion.is_off() && xform.is_none() {
             return Err(format!(
@@ -2242,12 +2242,12 @@ mod tests {
 
         let mut p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
         for osc in &mut p.oscillations {
-            osc.motion = crate::osc::OscMotion {
+            osc.motion = crate::motion::MotionSpec::from_legacy(OscMotion {
                 mode: MotionMode::Sway,
                 period_beats: 2.0,
                 amp: 0.10,
                 phase: 0.0,
-            };
+            });
         }
         let mut engine = ProjectEngine::new(&p).expect("the project loads");
         let _ = engine.frame_at(3.9).expect("the frame renders");
@@ -2323,21 +2323,21 @@ mod tests {
             project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false)
         }
         let mut moving = fixture();
-        moving.oscillations[0].motion = crate::osc::OscMotion {
+        moving.oscillations[0].motion = crate::motion::MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.10,
             phase: 0.0,
-        };
-        moving.oscillations[1].motion = crate::osc::OscMotion {
+        });
+        moving.oscillations[1].motion = crate::motion::MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 2.5,
             amp: 0.10,
             phase: 0.125,
-        };
+        });
         let still = fixture();
-        assert_eq!(still.oscillations[0].motion.mode, MotionMode::Off);
-        assert_eq!(still.oscillations[1].motion.mode, MotionMode::Off);
+        assert_eq!(still.oscillations[0].motion.preset, MotionPreset::Off);
+        assert_eq!(still.oscillations[1].motion.preset, MotionPreset::Off);
 
         let mut engine = ProjectEngine::new(&moving).expect("the moving project loads");
         let mut frozen = ProjectEngine::new(&still).expect("the motion-off project loads");
@@ -2445,8 +2445,8 @@ mod tests {
         let p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
         for osc in &p.oscillations {
             assert_eq!(
-                osc.motion.mode,
-                MotionMode::Off,
+                osc.motion.preset,
+                MotionPreset::Off,
                 "the fixture's sides must be static for this test"
             );
         }
@@ -2524,12 +2524,12 @@ mod tests {
         // The swaying fixture from `engine_morph_geometry_follows_motion`.
         let mut p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
         for osc in &mut p.oscillations {
-            osc.motion = OscMotion {
+            osc.motion = MotionSpec::from_legacy(OscMotion {
                 mode: MotionMode::Sway,
                 period_beats: 2.0,
                 amp: 0.10,
                 phase: 0.0,
-            };
+            });
         }
         let mut engine = ProjectEngine::new(&p).expect("the project loads");
 
@@ -2818,12 +2818,12 @@ mod tests {
     #[test]
     fn engine_applies_motion_to_the_transform_node() {
         let mut p = project(vec![cue("a", 8.0, cut())], false);
-        p.oscillations[0].motion = crate::osc::OscMotion {
+        p.oscillations[0].motion = crate::motion::MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 2.0,
             amp: 0.10,
             phase: 0.0,
-        };
+        });
         let mut engine = ProjectEngine::new(&p).expect("the project loads");
         let base = engine.oscs[0]
             .xform
@@ -2831,14 +2831,14 @@ mod tests {
             .expect("the fixture has a transform")
             .base
             .clone();
-        let wanted = p.oscillations[0].motion.transform_params(&base, 0.5);
+        let wanted = crate::motion::transform_params(&p.oscillations[0].motion, &base, 0.5);
         let _ = engine.side_frame(0, 0.5).unwrap();
         assert_eq!(
             engine.oscs[0].plan.params("xform").unwrap(),
             wanted.as_slice(),
             "the plan must hold the beat-driven transform parameters"
         );
-        let other = p.oscillations[0].motion.transform_params(&base, 1.0);
+        let other = crate::motion::transform_params(&p.oscillations[0].motion, &base, 1.0);
         assert_ne!(wanted, other, "two local beats in a period must differ");
     }
 
@@ -2894,15 +2894,15 @@ mod tests {
         ];
         for (mode, label) in cases {
             let mut p = project(vec![cue("a", 8.0, cut())], false);
-            p.oscillations[0].motion = OscMotion {
+            p.oscillations[0].motion = MotionSpec::from_legacy(OscMotion {
                 mode,
                 period_beats: 2.0,
                 amp: 0.10,
                 phase: 0.0,
-            };
+            });
             let base = {
                 let mut off = p.clone();
-                off.oscillations[0].motion = OscMotion::off();
+                off.oscillations[0].motion = crate::motion::MotionSpec::default();
                 let engine = ProjectEngine::new(&off).expect("the off project loads");
                 engine.oscs[0]
                     .xform
@@ -2912,11 +2912,20 @@ mod tests {
                     .clone()
             };
             let mut reference = p.clone();
-            reference.oscillations[0].motion = OscMotion::off();
+            reference.oscillations[0].motion = crate::motion::MotionSpec::default();
             let mut reference_engine = ProjectEngine::new(&reference).expect("reference loads");
             let mut engine = ProjectEngine::new(&p).expect("the moving project loads");
             for beat in [0.0, 0.5, 1.0] {
-                let wanted = legacy_motion_params(p.oscillations[0].motion, &base, beat);
+                let wanted = legacy_motion_params(
+                    OscMotion {
+                        mode,
+                        period_beats: 2.0,
+                        amp: 0.10,
+                        phase: 0.0,
+                    },
+                    &base,
+                    beat,
+                );
                 let got = engine.side_frame(0, beat).expect("the frame renders");
                 assert_eq!(
                     engine.oscs[0].plan.params("xform").unwrap(),
@@ -2949,12 +2958,12 @@ mod tests {
     #[test]
     fn engine_motion_off_restores_the_base_transform() {
         let mut p = project(vec![cue("a", 8.0, cut())], false);
-        p.oscillations[0].motion = OscMotion {
+        p.oscillations[0].motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 2.0,
             amp: 0.10,
             phase: 0.0,
-        };
+        });
         let mut engine = ProjectEngine::new(&p).expect("the moving project loads");
         let base = engine.oscs[0]
             .xform
@@ -2970,7 +2979,7 @@ mod tests {
         );
         // Switching the compiled spec off on the same plan (which still holds the loud
         // params) must rewrite the transform back to its base.
-        engine.oscs[0].motion = MotionSpec::from_legacy(OscMotion::off());
+        engine.oscs[0].motion = crate::motion::MotionSpec::default();
         let _ = engine.side_frame(0, 0.25).expect("the off frame renders");
         assert_eq!(
             engine.oscs[0].plan.params("xform").unwrap(),
@@ -2978,7 +2987,7 @@ mod tests {
             "motion off must restore the base transform exactly"
         );
         let mut off = p.clone();
-        off.oscillations[0].motion = OscMotion::off();
+        off.oscillations[0].motion = crate::motion::MotionSpec::default();
         let mut off_engine = ProjectEngine::new(&off).expect("the off project loads");
         let expected = off_engine.frame_at(0.25).expect("the off frame renders");
         let got = engine.frame_at(0.25).expect("the off frame renders again");
@@ -3114,7 +3123,7 @@ mod tests {
         g.connect((text, 0), (scan, 0));
         let mut p = project(vec![cue("a", 4.0, cut())], false);
         p.oscillations = vec![Oscillation::new("a", g)];
-        p.oscillations[0].motion.mode = MotionMode::Sway;
+        p.oscillations[0].motion.preset = MotionPreset::Sway;
         let err = ProjectEngine::new(&p).expect_err("sway needs a transform");
         assert!(err.contains("transform node"), "{err}");
     }
@@ -3621,12 +3630,12 @@ mod tests {
         // A swept morph on a moving oscillation changes geometry every frame and so
         // rebuilds the correspondence per frame.
         let mut swept_osc = Oscillation::new("a", graph("A", 0.0));
-        swept_osc.motion = OscMotion {
+        swept_osc.motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 2.0,
             amp: 0.10,
             phase: 0.0,
-        };
+        });
         let mut swept_morph = morph_variant(
             0.0,
             overrides(&[("xform.tx", 0.4)]),
@@ -4233,15 +4242,15 @@ mod tests {
     #[test]
     fn cue_scene_motion_override_changes_motion_and_matches_the_oscillation_motion() {
         let plain = project(vec![cue("a", 8.0, cut())], false);
-        let sway = OscMotion {
+        let sway = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 2.0,
             amp: 0.20,
             phase: 0.0,
-        };
+        });
         let mut scened = plain.clone();
         let mut scene = scene_with("sway", Some("a"));
-        scene.motion = Some(sway);
+        scene.motion = Some(sway.clone());
         scened.scenes = vec![scene];
         scened.cues[0].scene = Some("sway".into());
         assert!(scened.validate().is_ok(), "{:?}", scened.validate());
@@ -4265,7 +4274,7 @@ mod tests {
         // A scene whose motion equals the oscillation's own compiles no variant.
         let mut same = plain.clone();
         let mut same_scene = scene_with("same", Some("a"));
-        same_scene.motion = Some(OscMotion::off());
+        same_scene.motion = Some(crate::motion::MotionSpec::default());
         same.scenes = vec![same_scene];
         same.cues[0].scene = Some("same".into());
         let same_engine = ProjectEngine::new(&same).expect("same loads");
@@ -4295,12 +4304,12 @@ mod tests {
         // The preset bundle started by `motion.preset` plus the three numbers equals the
         // same sway as the oscillation's own motion.
         let mut reference = plain.clone();
-        reference.oscillations[0].motion = OscMotion {
+        reference.oscillations[0].motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 4.0,
             amp: 0.5,
             phase: 0.25,
-        };
+        });
         let mut base = ProjectEngine::new(&plain).expect("plain loads");
         let mut engine = ProjectEngine::new(&scened).expect("scened loads");
         let mut ref_engine = ProjectEngine::new(&reference).expect("reference loads");
@@ -4351,15 +4360,15 @@ mod tests {
         for transition in [blend(2.0), morph(2.0)] {
             let kind = transition.kind;
             let plain = project(vec![cue("a", 4.0, cut()), cue("b", 4.0, transition)], false);
-            let sway = OscMotion {
+            let sway = MotionSpec::from_legacy(OscMotion {
                 mode: MotionMode::Sway,
                 period_beats: 2.0,
                 amp: 0.30,
                 phase: 0.0,
-            };
+            });
             let mut scened = plain.clone();
             let mut warm = scene_with("warm", Some("a"));
-            warm.motion = Some(sway);
+            warm.motion = Some(sway.clone());
             let mut wide = scene_with("wide", Some("b"));
             wide.params.insert("fit.margin".into(), 0.42);
             scened.scenes = vec![warm, wide];

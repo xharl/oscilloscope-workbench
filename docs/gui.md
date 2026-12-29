@@ -183,10 +183,12 @@ drops the binding (`state.rackOsc = null`).
   is the identity; `warp.axis` is ignored by `spherize`.
 - **Panel C — MOTION** (`#rackPanelC`). `#rackMotionPreset` (`off`, `pulse`, `sway`, `spin_z`,
   `breathe`, `sway_spin`), `#rackMotionGrid` (`motion.amp`, `motion.period_beats`,
-  `motion.phase`) disabled while the preset is `off` (`#rackMotionNote` says why), and the
+  `motion.phase`) disabled while the preset is `off` (`#rackMotionNote` says why), the
+  `Tracks…` key (`#rackMotionTracks`, opens the Motion Tracks sheet — below) and the
   loop row (`#rackLoopKey`, `motion.loop` 1–600 frames). The preset expands into tracks
-  (`MOTION_PRESETS` → `preset_tracks`) evaluated at the frame's beat; `motion.loop` is the
-  preview/loop length.
+  (`MOTION_PRESETS` → `preset_tracks`) evaluated at the frame's beat; `custom` evaluates
+  the oscillation's own `motion.tracks` (`state.motionTracks`, sent as
+  `RackRequest.motionTracks`); `motion.loop` is the preview/loop length.
 - **Panel D — SCAN** (`#rackPanelD`). `#rackScanOrder` (trace order), `#rackScanBudget`,
   `#rackScanSamples` (`scan.samples`), `#rackScanBlank` (`scan.blanking`). Samples/budget
   change trace resolution and allocation.
@@ -470,6 +472,27 @@ the same plate vocabulary.
   `#renderClose` (close/Esc/backdrop inert while running). Polls `render_status` every 120 ms,
   ignores replies for another job id, re-enables the form on `done`/`failed`/`cancelled`.
   Both sources and both outputs are the earlier dialog's fields, restyled — nothing was removed.
+- **Motion Tracks sheet** (`#motionDialog`, title `#motionTitle`, `#motionCloseX`, Esc/backdrop
+  close, opened by `#rackMotionTracks` on Rack panel C, issue #26): edits the Rack
+  oscillation's `MotionSpec.tracks` — the `custom` preset's own list. Left: the track list
+  (`#motionTrackList`, `#motionTrackCount`, `+ Add track` `#motionAddTrack`), the Preset
+  panel (`#motionPresetName`, `Copy to custom` `#motionCopyCustom` while a preset is
+  selected) and the 12 allowed `xform.*` targets. Opened on a preset the list is that
+  preset's **read-only** bundle from `motion_preset_tracks`; `Copy to custom` (or Add track)
+  materialises it as the oscillation's `custom` tracks. Centre (`#motionEditor`): TARGET
+  select (`#mtTarget`), SOURCE rocker (KEYFRAMES / LFO / ENVELOPE), MODE rocker (ADD / SET),
+  the curve LCD (`#mtPlot`, one period of the **source** drawn with the engine's own
+  modulators — JS ports of `Keyframes::at` / `Lfo::at` / `Envelope::at`), keys as draggable
+  diamonds, the play position (`#mtPlay`, `t` chip from `frame × beats_per_frame`), the key
+  row (`#mtKeyBeat`, `#mtKeyValue`, ease rocker, `#mtKeyDel`) or the LFO shape rocker /
+  envelope fields. Click on the lane adds a key, drag moves beat/value, `⌫` removes
+  (two keys minimum). Right (`#motionDoc`): TARGET fields (amount, period, offset, phase),
+  the source summary, and the `motion.tracks[i]` JSON exactly as the document stores it
+  (`pre.t mt-json`). Footer: `Revert` (`#motionRevert`, back to the last applied list) and
+  `Apply to oscillation` (`#motionApply` → `state.motionTracks`, switches `motion.preset`
+  to `custom`, marks the Rack dirty and re-renders). The Rack preview, the debug render and
+  `.osc` save all read the same list (`motionTracks` in `RackRequest` / `RenderRequest`,
+  `motion.tracks` in the `.osc`).
 - **Settings sheet** (`#settingsDialog`, title `#settingsTitle`, `#settingsCloseX`, Esc/backdrop
   close; surface keys swallowed while open): **AUDIO** (`#settingsAudioDevice` from
   `live_devices`, first option `System default`, `#settingsAudioRefresh`, `#settingsAudioNote`);
@@ -497,10 +520,10 @@ the same plate vocabulary.
   has `Key │ Rack │ SEQ │ Stage` columns and the footer `owb-core · deterministic`; while open
   only `?` and `Esc` act. `?` opens the key map from the base layer only (ignored while
   Settings, Render or the Trigger map sheet is up).
-- **Modal focus**: Settings, Render, the `?` key map and the Trigger map sheet take focus when
+- **Modal focus**: Settings, Render, the Motion Tracks sheet, the `?` key map and the Trigger map sheet take focus when
   they open, trap `Tab`/`Shift+Tab` inside the sheet and return focus to the opener on close.
   The Trigger map sheet owns the global keyboard while it is open; `Esc` closes the topmost
-  sheet (Render → Settings → Key Map → Trigger map → drawer → Stage → blur field).
+  sheet (Motion Tracks → Render → Settings → Key Map → Trigger map → drawer → Stage → blur field).
 - **Trigger-map sheet** (`#wbTriggers`): `#wbTrigTag`, `#wbTrigTable` (`On / Value / Action /
   Target`), `#wbAddTrigger`, `#wbSaveTrig`, `#seqTrigClose`; saves through `project_save`'s
   `triggers` replacement; uneditable rows are read-only pass-throughs saved verbatim.
@@ -602,8 +625,8 @@ edits at the field level.
 `app/src-tauri/src/lib.rs` exposes the engine over Tauri IPC. The webview bridge is
 `window.__TAURI__.core.invoke(command, args)`; the names below are the **wire names** (two
 commands are Rust functions renamed to `preview_start`/`preview_update` so the front end sees the
-same names as before the CC echo wrapper). 55 commands total; the original 29 names are
-unchanged, the other 26 are additive.
+same names as before the CC echo wrapper). 56 commands total; the original 29 names are
+unchanged, the other 27 are additive.
 
 | Command | Request → response |
 |---|---|
@@ -612,10 +635,10 @@ unchanged, the other 26 are additive.
 | `get_params` | no args → `map id → f64` (resolved current values; defaults until `set_param`/a document write). |
 | `set_param` | `{ id, value }` → clamped value. Unknown id is an error and changes nothing; a non-finite value resolves to the spec default; `xform.*` writes go through to the live transform/document; a screen-class id never reaches the audio. |
 | `reset_params` | no args → the fresh `get_params` map after every id is back at its spec default, the transform at identity and the cached plan dropped. The Rack `RESET` key. |
-| `rack_graph` | `{ req: RackRequest { source, values, frame, samples?, fs?, bpm?, mix? } }` → graph JSON (`owb_project::rack::rack_graph`, pure — no worker round-trip). Chain: `source → reflect → fit → xform → warp → project → scan`, every registry value written by id, `motion.*` preset tracks evaluated at the frame's beat. `source` is `{kind:'text', text, height?}` or `{kind:'import', nodeKind, path}`; `samples`/`fs`/`bpm` default 1600/96000/120. Only malformed requests error (empty text/path, non-finite `height`/`fs`/`bpm`, non-positive rates). |
+| `rack_graph` | `{ req: RackRequest { source, values, frame, samples?, fs?, bpm?, mix?, motionTracks? } }` → graph JSON (`owb_project::rack::rack_graph`, pure — no worker round-trip). Chain: `source → reflect → fit → xform → warp → project → scan`, every registry value written by id, `motion.*` preset tracks evaluated at the frame's beat (`motion.preset = custom` evaluates `motionTracks` — the oscillation's own `MotionSpec.tracks` — and ignores the preset bundles). `source` is `{kind:'text', text, height?}` or `{kind:'import', nodeKind, path}`; `samples`/`fs`/`bpm` default 1600/96000/120. Only malformed requests error (empty text/path, non-finite `height`/`fs`/`bpm`, non-positive rates). |
 | `get_settings` | no args → `AppSettings { audioOutputDevice: string \\| null, midiInEnabled, midiInPort: string \\| null, previewRes, previewFps, replayTailFrames, replaySettleMs }` from `<app config dir>/settings.json`; missing/malformed file → defaults (`audioOutputDevice:null`, MIDI off, `previewRes:512`, `previewFps:10`, `replayTailFrames:96`, `replaySettleMs:300`; a malformed file is kept as `settings.json.bak`). |
 | `save_settings` | `{ settings }` → `()`; normalizes (`previewRes` 128–1024, `previewFps` 1–60, non-finite fps → 10, `replayTailFrames` 0–600, `replaySettleMs` 0–5000), writes atomically (temp sibling + rename), and applies the MIDI-IN enable/port to the CC runtime and the **Replay tail** cap to the render worker. |
-| `render` | `{ req: RenderRequest { graph, frame, profile, resolution, look, streamFs, samples, exposure?, bloom?, halo?, persistence?, animate?, loopFrames?, reset?, debug?, preview?, previewResolution?, fastSeek?, seedParams?, motion*?, bpm?, music?, mixShape?, mixMusic?, mixFrame? } }` → JSON `RenderResponse` (PNG base64 data URL + `mime`, width/height/RGB flag, `resolution` composite raster, `simResolution`, frame info, timings `totalMs`/`renderMs`/`evalMs`/`crtMs`/`encodeMs`/`advanceMs`, `imageBytes`, pipeline order, energy stats, optional `DebugData { n, xy, z, seamJump }`). Used for the paused debug trace (`debug:true`) and any PNG-path preview; `seedParams:true` only for custom/loaded graphs. |
+| `render` | `{ req: RenderRequest { graph, frame, profile, resolution, look, streamFs, samples, exposure?, bloom?, halo?, persistence?, animate?, loopFrames?, reset?, debug?, preview?, previewResolution?, fastSeek?, seedParams?, motionPreset?, motionAmp?, motionPeriodBeats?, motionPhase?, motionTracks?, bpm?, music?, mixShape?, mixMusic?, mixFrame? } }` → JSON `RenderResponse` (PNG base64 data URL + `mime`, width/height/RGB flag, `resolution` composite raster, `simResolution`, frame info, timings `totalMs`/`renderMs`/`evalMs`/`crtMs`/`encodeMs`/`advanceMs`, `imageBytes`, pipeline order, energy stats, optional `DebugData { n, xy, z, seamJump }`). Used for the paused debug trace (`debug:true`) and any PNG-path preview; `seedParams:true` only for custom/loaded graphs. |
 | `render_raw` | `{ req: RenderRequest }` → binary `tauri::ipc::Response`: `[u32 LE meta_len][meta JSON][RGB8]`; the raw preview payload (`preview` RGB8 only; oracle rejects preview). |
 | `save_rendered_png` | `{ path, frame? }` → `()`. Writes the last rendered frame as PNG; refuses a stale `frame` naming both frames; the job runs at the head of the worker queue. The app passes the shown project frame index on SEQ/Stage and the Rack frame on Rack; `project_frame_raw` records project frames in the same export slots. |
 | `profile_note` | `{ line }` → `()`; appends a JSONL line when `OWB_GUI_PROFILE_LOG` is set, otherwise a no-op. |
@@ -629,6 +652,7 @@ unchanged, the other 26 are additive.
 | `project_open` | `{ path }` → `ProjectDoc { path/name/bpm/meter/clock/loop/settings, totalBeats, samplesPerFrame, cues: [{ oscillation, startBeat, lengthBeats, endBeat, transitionKind, transitionBeats, transitionEase, profile }], oscillations: [{ profile, motion, look, graphJson, nodes, ccBindings, camera, morph, notes }], triggers, automation: [{ sample, id, value }] }`. Validates/compiles and checks imports. |
 | `graph_read_params` | `{ graph }` → `RackSeed { values: {id: value}, source: { mode: "text"\|"file", text, nodeKind } }`: read a graph document back into registry values through `owb_project::rack::graph_values` (`owb_project::targets::read` for every id the graph has a slot for — ids with no node in this document are omitted — plus `warp.kind` from the first warp node's kind) + its source node. The inverse of `rack_graph`; the Rack uses it to adopt the SEQ-selected oscillation. The document must parse but is not compiled. |
 | `graph_patch_params` | `{ graph, source: RackSource, values: {id: value} }` → the patched graph as JSON (`owb_project::rack::patch_rack_graph`): the Rack's write-back into a bound graph **in place** — the source node takes `source`'s kind and text, the first warp node's kind follows `warp.kind`, and every registry id with a target in the graph is written through `targets::write` (a slot already at the value is left alone); the nodes the Rack's chain does not build (`hatch`, `resample`, `select-group`, `morph`) and their edges stay. Pure (no worker round-trip), like `rack_graph`. |
+| `motion_preset_tracks` | `{ preset, amp, periodBeats, phase }` → `MotionTrack[]` — the track bundle `owb_project::motion::preset_tracks` expands a preset into: the Motion Tracks sheet's read-only list and its `Copy to custom` source. `custom` and `off` expand to `[]`; legacy `spin` resolves like `spin_z`; an unknown label is an error. Pure (no worker round-trip). |
 | `project_new` | no args → the same `ProjectDoc` for the **untitled empty draft**: `path` empty, `name: "untitled"`, zero cues, zero oscillations, `bpm 120`. SEQ calls it when it opens with no document, so the cue field is live before any `.owb` exists. The draft validates under the draft rule (`Project::validate_draft`: every rule except "needs at least one cue"); `frame_at` refuses it with `project "untitled" has no cues`. |
 | `project_save` | `{ path, edits: ProjectEdits { bpm?, looping?, cueLengthBeats?, triggers?, ops: ProjectEdit[] } }` → the `ProjectDoc` re-opened from the written `.owb`. `ops` are tagged `op` camelCase: `oscAdd`, `oscSet` (replace an existing oscillation in place by name), `cueAdd`, `cueRemove`, `cueMove`, `cueLength`, `cueTransition`, `cueOscillation`, `cueScene`, `sceneEnsure`, `sceneParam`, `sceneLook`, `sceneMotion`, `automationSet` (`{ moves: [{ sample, id, value }] }`: the recorded take, sorted into sample order and validated, an empty list clears the track); an invalid edit never touches the file. `path: ""` edits the untitled draft **in memory** (no write, `cueAdd` with `after: null` appends); a real path validates strictly, so an empty draft is never written — SAVE picks a path and writes the first `.owb`. |
 | `project_transport` | `{ bpm, looping }` → `()`: engine-only override of the open project's tempo/loop for the preview frame (no file write; SAVE still writes the document). Errors `project: no document is open` when nothing is loaded. |

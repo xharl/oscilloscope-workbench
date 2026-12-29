@@ -62,7 +62,7 @@ use std::fmt;
 
 use owb_graph::{Graph, Registry};
 
-/// The oscillation-level motion fields (`motion.*`), which live on [`crate::osc::OscMotion`]
+/// The oscillation-level motion fields (`motion.*`), which live on [`crate::motion::MotionSpec`]
 /// rather than in a graph node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MotionField {

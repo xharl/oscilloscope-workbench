@@ -109,6 +109,7 @@
                 <div class="rk-motion-row">
                   <div id="rackMotionPreset"></div>
                   <div class="rk-note rk-motion-note">14 PRESETS · CUSTOM<br /><span id="rackMotionNote">PERIOD IN BEATS · PHASE 0.00</span></div>
+                  <button type="button" class="pl-key rk-trk" id="rackMotionTracks" title="Edit the oscillation's motion tracks">Tracks…</button>
                 </div>
                 <div class="rk-grid3" id="rackMotionGrid"></div>
                 <div class="rk-subplate">
@@ -850,6 +851,51 @@
         <button type="button" class="btn accent small" id="settingsSave">Save</button>
         <button type="button" class="btn ghost small" id="settingsReset">Reset to defaults</button>
         <span class="settings-status" id="settingsStatus"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ─────────────────────────── motion tracks sheet (issue #26) ─────────────────────────── -->
+  <div class="overlay" id="motionDialog" role="dialog" aria-modal="true" aria-labelledby="motionTitle" hidden>
+    <div class="overlay-card motion-card dl-card pl-root">
+      <div class="overlay-head dl-head">
+        <span class="overlay-title" id="motionTitle">Motion Tracks</span>
+        <span class="mt-sub" id="motionSub">oscillation motion</span>
+        <span class="mt-head-r">
+          <span class="pl-dom pl-dom--sig">Signal</span>
+          <span class="mt-lbl">Preset</span>
+          <span class="mt-win" id="motionPresetWin">CUSTOM</span>
+          <button type="button" class="overlay-close" id="motionCloseX" aria-label="Close motion tracks">×</button>
+        </span>
+      </div>
+      <div class="mt-body">
+        <div class="mt-col mt-col--list">
+          <section class="pl-panel mt-panel">
+            <header class="pl-ph"><h2><span class="pl-ix">C</span>Tracks</h2><span class="mt-cnt" id="motionTrackCount">0</span></header>
+            <div id="motionTrackList"></div>
+            <button type="button" class="mt-add" id="motionAddTrack">+ Add track</button>
+            <p class="pl-note mt-note">ONE TRACK = ONE TARGET · ONE SOURCE<br />evaluated at <b>local_beat ÷ period_beats + phase</b></p>
+          </section>
+          <section class="pl-panel mt-panel">
+            <header class="pl-ph"><h2><span class="pl-ix">P</span>Preset</h2><span class="mt-cnt" id="motionPresetName">off</span></header>
+            <p class="pl-note" id="motionPresetNote">PRESETS ARE TRACK BUNDLES. OPENED ON A PRESET, THE SHEET LISTS ITS TRACKS READ-ONLY AND OFFERS <b>Copy to custom</b>. ON <b>custom</b> EVERY ROW IS EDITABLE.</p>
+            <button type="button" class="mt-add" id="motionCopyCustom" hidden>Copy to custom</button>
+          </section>
+          <section class="pl-panel mt-panel">
+            <header class="pl-ph"><h2><span class="pl-ix">◈</span>Targets</h2><span class="mt-cnt">12 ids</span></header>
+            <div class="mt-tgt">xform.rz · ry · rx<br />xform.tx · ty · tz<br />xform.sx · sy · sz<br />sh_xy · sh_xz · sh_yz</div>
+            <p class="pl-note mt-note">xform.* ONLY THIS WAVE (validate_track) · ANY SIGNAL REGISTRY ID LATER</p>
+          </section>
+        </div>
+        <div class="mt-col mt-col--ed" id="motionEditor"></div>
+        <div class="mt-col mt-col--doc" id="motionDoc"></div>
+      </div>
+      <div class="mt-foot">
+        <span class="mt-formula"><b>curve = owb_project::motion::eval_tracks</b> · value = offset + amount · source(local_beat ÷ period_beats + phase) · Add: base + value · Set: value</span>
+        <span class="mt-foot-r">
+          <button type="button" class="btn ghost small" id="motionRevert">Revert</button>
+          <button type="button" class="btn accent small" id="motionApply">Apply to oscillation</button>
+        </span>
       </div>
     </div>
   </div>

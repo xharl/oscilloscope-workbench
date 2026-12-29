@@ -47,7 +47,7 @@ use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, automation_sample, check_imports, parse_project, prepare_project,
     resolve_import_paths, resolve_mix_paths, to_project_json, validate_cc_bindings, AutoMove,
-    CcBinding, Cue, Ease, MixLaw, MixSource, MotionMode, OscLook, OscMix, OscMotion, Project,
+    CcBinding, Cue, Ease, MixLaw, MixSource, MotionPreset, MotionSpec, OscLook, OscMix, Project,
     ProjectEngine, Quantise, ShowClock, ShowRuntime, Transition, TransitionKind, Trigger,
     TriggerAction,
 };
@@ -347,6 +347,11 @@ pub struct RenderRequest {
     /// Motion phase (`motion.phase`).
     #[serde(default)]
     pub motion_phase: Option<f64>,
+    /// Custom motion tracks (`motion.preset = custom`): the oscillation's own
+    /// [`owb_project::MotionTrack`] list. Read only for the `custom` preset; every other
+    /// preset expands its bundle from the registry values above.
+    #[serde(default)]
+    pub motion_tracks: Option<Vec<owb_project::MotionTrack>>,
     /// Tempo the motion beat grid runs at (`bpm`, default 120, the Rack's clock).
     #[serde(default)]
     pub bpm: Option<f64>,
@@ -659,24 +664,44 @@ impl LookInfo {
     }
 }
 
-/// A beat-driven motion override (the `OscMotion` fields, camelCase).
+/// A beat-driven motion override (the [`MotionSpec`] fields, camelCase).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MotionInfo {
+    /// The preset label (`off`, `sway`, `spin_x`, … `custom`).
+    pub preset: String,
+    /// The legacy four-mode spelling of the same preset (`off` | `sway` | `spin` | `pulse`)
+    /// — kept so an older SEQ build keeps reading a scene's motion.
     pub mode: String,
     pub period_beats: f64,
     pub amp: f64,
     pub phase: f64,
+    /// Number of custom tracks the spec carries (`preset = custom`).
+    pub tracks: usize,
 }
 
 impl MotionInfo {
-    fn from_motion(motion: &OscMotion) -> Self {
+    fn from_motion(motion: &MotionSpec) -> Self {
         Self {
-            mode: motion_name(motion.mode).to_string(),
+            preset: motion.preset.label().to_string(),
+            mode: legacy_motion_mode(motion.preset).to_string(),
             period_beats: motion.period_beats,
             amp: motion.amp,
             phase: motion.phase,
+            tracks: motion.tracks.len(),
         }
+    }
+}
+
+/// The legacy four-mode name of a preset: `spin_*` → `spin`, `pulse` → `pulse`, `off` →
+/// `off`, everything else (the newer bundles and `custom`) → `sway` (the neutral legacy
+/// shape). Only for the older SEQ read path; the document keeps the canonical preset.
+fn legacy_motion_mode(preset: MotionPreset) -> &'static str {
+    match preset {
+        MotionPreset::Off => "off",
+        MotionPreset::Pulse => "pulse",
+        MotionPreset::SpinX | MotionPreset::SpinY | MotionPreset::SpinZ => "spin",
+        _ => "sway",
     }
 }
 
@@ -756,6 +781,9 @@ pub struct OscInfo {
     pub motion_period_beats: f64,
     pub motion_amp: f64,
     pub motion_phase: f64,
+    /// The oscillation's custom motion tracks (`motion.preset = custom`), so the Rack
+    /// sheet can edit the document's own tracks instead of a copy.
+    pub motion_tracks: Vec<owb_project::MotionTrack>,
     pub exposure: f64,
     pub bloom: f64,
     pub halo: f64,
@@ -953,6 +981,9 @@ pub struct LookEdit {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MotionEdit {
+    /// The canonical preset label (`off`, `sway`, `spin_x`, … `custom`).
+    pub preset: Option<String>,
+    /// Legacy spelling of `preset` (`off`, `sway`, `spin`, `pulse`).
     pub mode: Option<String>,
     pub period_beats: Option<f64>,
     pub amp: Option<f64>,
@@ -982,16 +1013,16 @@ fn parse_ease(name: &str) -> Result<Ease, String> {
     }
 }
 
-fn parse_motion_mode(name: &str) -> Result<MotionMode, String> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "off" => Ok(MotionMode::Off),
-        "sway" => Ok(MotionMode::Sway),
-        "spin" => Ok(MotionMode::Spin),
-        "pulse" => Ok(MotionMode::Pulse),
-        other => Err(format!(
-            "unknown motion mode {other:?} (off, sway, spin, pulse)"
-        )),
-    }
+/// Parse a preset label (`off`, `sway`, `spin_x`, … `custom`) or the legacy four-mode
+/// spelling (`spin` → `spin_z`).
+fn parse_motion_mode(name: &str) -> Result<MotionPreset, String> {
+    MotionPreset::parse(name).ok_or_else(|| {
+        format!(
+            "unknown motion preset {:?} ({}; legacy: spin)",
+            name.trim(),
+            MotionPreset::labels().join(", ")
+        )
+    })
 }
 
 fn tube_default_look() -> OscLook {
@@ -1004,13 +1035,8 @@ fn tube_default_look() -> OscLook {
     }
 }
 
-fn default_motion() -> OscMotion {
-    OscMotion {
-        mode: MotionMode::Off,
-        period_beats: 2.0,
-        amp: 0.1,
-        phase: 0.0,
-    }
+fn default_motion() -> MotionSpec {
+    MotionSpec::default()
 }
 
 /// The look a partial [`ProjectEdit::SceneLook`] patches when the scene sets none: its
@@ -1028,7 +1054,7 @@ fn scene_look_base(project: &Project, name: &str) -> Result<OscLook, String> {
 }
 
 /// The motion a partial [`ProjectEdit::SceneMotion`] patches when the scene sets none.
-fn scene_motion_base(project: &Project, name: &str) -> Result<OscMotion, String> {
+fn scene_motion_base(project: &Project, name: &str) -> Result<MotionSpec, String> {
     let scene = project
         .scene(name)
         .ok_or_else(|| format!("scene {name:?}: this project has no scene by that name"))?;
@@ -1036,7 +1062,7 @@ fn scene_motion_base(project: &Project, name: &str) -> Result<OscMotion, String>
         .oscillation
         .as_deref()
         .and_then(|osc| project.oscillation(osc))
-        .map(|osc| osc.motion)
+        .map(|osc| osc.motion.clone())
         .unwrap_or_else(default_motion))
 }
 
@@ -1155,10 +1181,10 @@ fn apply_project_edit(project: &mut Project, edit: &ProjectEdit) -> Result<(), S
                 let base = scene_motion_base(project, name)?;
                 let mut next = project
                     .scene(name)
-                    .and_then(|scene| scene.motion)
+                    .and_then(|scene| scene.motion.clone())
                     .unwrap_or(base);
-                if let Some(mode) = edit.mode.as_deref() {
-                    next.mode = parse_motion_mode(mode)?;
+                if let Some(preset) = edit.preset.as_deref().or(edit.mode.as_deref()) {
+                    next.preset = parse_motion_mode(preset)?;
                 }
                 if let Some(value) = edit.period_beats {
                     next.period_beats = value;
@@ -1368,15 +1394,6 @@ fn ease_name(ease: Ease) -> &'static str {
         Ease::In => "in",
         Ease::Out => "out",
         Ease::InOut => "in_out",
-    }
-}
-
-fn motion_name(mode: MotionMode) -> &'static str {
-    match mode {
-        MotionMode::Sway => "sway",
-        MotionMode::Spin => "spin",
-        MotionMode::Pulse => "pulse",
-        MotionMode::Off => "off",
     }
 }
 
@@ -1601,10 +1618,11 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
             OscInfo {
                 name: osc.name.clone(),
                 profile: osc.profile.clone(),
-                motion: motion_name(osc.motion.mode).to_string(),
+                motion: osc.motion.preset.label().to_string(),
                 motion_period_beats: osc.motion.period_beats,
                 motion_amp: osc.motion.amp,
                 motion_phase: osc.motion.phase,
+                motion_tracks: osc.motion.tracks.clone(),
                 exposure: osc.look.exposure,
                 bloom: osc.look.bloom,
                 halo: osc.look.halo,
@@ -2394,7 +2412,10 @@ impl Engine {
             };
             let beats_per_frame = (f64::from(n) / req.stream_fs) * (bpm / 60.0);
             let beat = req.frame as f64 * beats_per_frame;
-            let tracks = owb_project::motion::preset_tracks(preset, amp, period, motion_phase);
+            let tracks = match preset {
+                owb_project::MotionPreset::Custom => req.motion_tracks.clone().unwrap_or_default(),
+                _ => owb_project::motion::preset_tracks(preset, amp, period, motion_phase),
+            };
             let writes = owb_project::motion::eval_tracks(&tracks, beat);
 
             const XFORM_DEFAULTS: [f64; 12] =
@@ -2479,6 +2500,7 @@ impl Engine {
             bpm: req.bpm.unwrap_or(120.0),
             mix: req.cc_mix.clone(),
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         };
         let graph = owb_project::rack::rack_graph(&rack_req).ok()?;
         let json = graph.to_json().ok()?;
@@ -5361,6 +5383,28 @@ fn rack_graph(req: owb_project::rack::RackRequest) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+/// The track bundle of a motion preset (`owb_project::motion::preset_tracks`) — the
+/// Motion Tracks sheet opens on a preset as a read-only list of exactly the tracks the
+/// engine evaluates, and **Copy to custom** materialises them as the oscillation's own
+/// `tracks`. `custom` has no bundle of its own (the sheet edits the document's tracks);
+/// the legacy `spin` spelling resolves like `spin_z`.
+#[tauri::command]
+fn motion_preset_tracks(
+    preset: String,
+    amp: f64,
+    period_beats: f64,
+    phase: f64,
+) -> Result<Vec<owb_project::MotionTrack>, String> {
+    let parsed = MotionPreset::parse(&preset)
+        .ok_or_else(|| format!("unknown motion preset {preset:?}"))?;
+    Ok(owb_project::motion::preset_tracks(
+        parsed,
+        amp,
+        period_beats,
+        phase,
+    ))
+}
+
 /// The app settings from `<app config dir>/settings.json`; defaults when the file is
 /// missing or malformed. `Err` when the config directory cannot be resolved.
 #[tauri::command]
@@ -6634,6 +6678,7 @@ pub fn run() {
             project_new,
             graph_read_params,
             graph_patch_params,
+            motion_preset_tracks,
             project_save,
             project_transport,
             project_render,
@@ -6718,6 +6763,7 @@ mod tests {
             motion_amp: None,
             motion_period_beats: None,
             motion_phase: None,
+            motion_tracks: None,
             bpm: None,
             reset: false,
             debug: true,
@@ -8504,7 +8550,8 @@ mod tests {
         assert_eq!(look.slow_frac, crystal.slow_frac);
         assert_eq!(look.slow_tau_ms, crystal.slow_tau_ms);
         let motion = scene.motion.clone().expect("scene motion is carried");
-        assert_eq!(motion.mode, "spin");
+        assert_eq!(motion.preset, "spin_z", "legacy `spin` maps to the spin_z bundle");
+        assert_eq!(motion.mode, "spin", "the legacy four-mode spelling is kept");
         assert_eq!(motion.period_beats, 6.0);
         assert_eq!(motion.amp, crystal.motion_amp, "unpatched field seeded from the oscillation");
         assert_eq!(motion.phase, crystal.motion_phase);
@@ -8546,6 +8593,7 @@ mod tests {
         assert_eq!(look.bloom, 0.4);
         assert_eq!(look.halo, 0.12);
         let motion = saved.scenes[0].motion.clone().expect("motion");
+        assert_eq!(motion.preset, "spin_z", "unpatched preset kept");
         assert_eq!(motion.mode, "spin", "unpatched mode kept");
         assert_eq!(motion.period_beats, 6.0);
         assert_eq!(motion.amp, 0.25);
@@ -8838,6 +8886,7 @@ mod tests {
         assert_eq!(look.slow_tau_ms, doc.oscillations[0].slow_tau_ms);
         assert_eq!(look.bloom, doc.oscillations[0].bloom);
         let motion = scene.motion.clone().expect("motion");
+        assert_eq!(motion.preset, "sway");
         assert_eq!(motion.mode, "sway");
         assert_eq!(motion.period_beats, 3.0);
         assert_eq!(motion.amp, 0.3);
@@ -9162,6 +9211,7 @@ mod tests {
             bpm: 120.0,
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         };
         let graph = owb_project::rack::rack_graph(&req).expect("the Rack graph builds");
         let json = graph.to_json_pretty().expect("the graph prints");
@@ -10915,11 +10965,33 @@ mod tests {
         );
     }
 
+    /// The Motion Tracks sheet's `Copy to custom`: the preset bundle it lists is the one
+    /// the engine evaluates (`preset_tracks`), `custom` has none, and an unknown or legacy
+    /// name is refused or resolved rather than silently guessed.
+    #[test]
+    fn motion_preset_tracks_command_returns_the_preset_bundle() {
+        let sway = motion_preset_tracks("sway".into(), 0.1, 2.0, 0.0).unwrap();
+        assert_eq!(sway.len(), 3, "sway = rz + ty + sy: {sway:?}");
+        assert_eq!(sway[0].target, "xform.rz");
+        assert!((sway[0].amount - 9.0).abs() < 1e-12, "90 deg x amp");
+        assert_eq!(sway[0].period_beats, 2.0);
+        // The bundle equals what the Rack graph evaluates for the same spec.
+        let custom = motion_preset_tracks("custom".into(), 0.1, 2.0, 0.0).unwrap();
+        assert!(custom.is_empty(), "custom has no bundle: the document owns the tracks");
+        // Legacy `spin` resolves exactly like `spin_z`.
+        let spin = motion_preset_tracks("spin".into(), 0.1, 2.0, 0.0).unwrap();
+        let spin_z = motion_preset_tracks("spin_z".into(), 0.1, 2.0, 0.0).unwrap();
+        assert!(!spin.is_empty());
+        assert_eq!(spin, spin_z);
+        assert!(motion_preset_tracks("sideways".into(), 0.1, 2.0, 0.0).is_err());
+    }
+
     /// `osc_save` writes a validated `.osc` document and `osc_open` returns the same
     /// oscillation — graph, mixer fields and mute; an invalid mixer block never writes.
     #[test]
     fn osc_save_open_round_trips_the_mixer_and_graph() {
         use owb_project::osc::{MixLaw, MixSource, OscMix, Oscillation, OscMotion};
+        use owb_project::{MotionMode, MotionSpec};
 
         let dir = std::env::temp_dir().join(format!("owb-gui-osc-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -10929,12 +11001,12 @@ mod tests {
         let graph = Graph::from_json(&test_graph("text", "HI")).expect("the graph parses");
         let mut osc = Oscillation::new("intro", graph.clone());
         osc.profile = "ideal-dc".into();
-        osc.motion = OscMotion {
+        osc.motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.2,
             phase: 0.25,
-        };
+        });
         osc.look = OscLook {
             exposure: 3.2,
             bloom: 0.3,
@@ -11244,6 +11316,7 @@ mod tests {
             bpm: req.bpm.unwrap_or(120.0),
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         })
         .expect("the rack graph builds")
         .to_json()
@@ -11959,6 +12032,7 @@ mod tests {
             bpm: 120.0,
             mix: None,
             tap_modulators: Vec::new(),
+            motion_tracks: None,
         }
     }
 

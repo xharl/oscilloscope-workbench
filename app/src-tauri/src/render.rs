@@ -479,6 +479,7 @@ mod tests {
                 bpm: 120.0,
                 mix: None,
                 tap_modulators: Vec::new(),
+                motion_tracks: None,
             },
             frames,
             res: 64,

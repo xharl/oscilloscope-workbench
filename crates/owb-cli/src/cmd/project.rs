@@ -521,8 +521,8 @@ mod tests {
     use owb_core::frame::Frame;
     use owb_graph::{Graph, Node};
     use owb_project::{
-        to_project_json, Cue, Ease, MotionMode, OscLook, OscMotion, Oscillation, Project,
-        ProjectEngine, Transition, TransitionKind,
+        to_project_json, Cue, Ease, MotionMode, MotionSpec, OscLook, OscMotion, Oscillation,
+        Project, ProjectEngine, Transition, TransitionKind,
     };
     use owb_sim::render::save_png_rgb;
     use std::path::Path;
@@ -1647,12 +1647,12 @@ mod tests {
 
     fn param_project(name: &str) -> Project {
         let mut osc = Oscillation::new("a", param_graph("AB", N));
-        osc.motion = OscMotion {
+        osc.motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 2.0,
             amp: 0.1,
             phase: 0.0,
-        };
+        });
         let mut p = Project::new(name);
         p.bpm = BPM;
         p.oscillations = vec![osc];

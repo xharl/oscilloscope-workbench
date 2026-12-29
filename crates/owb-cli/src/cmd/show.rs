@@ -936,9 +936,9 @@ mod tests {
     use hound::{SampleFormat, WavReader, WavWriter};
     use owb_graph::{Graph, Node};
     use owb_project::{
-        to_project_json, AudioKind, AudioTrigger, Cue, MotionMode, OscMotion, Oscillation, Project,
-        ProjectSettings, Scene, TapFeature, TapModulator, Transition, Trigger, TriggerAction,
-        TriggerOn,
+        to_project_json, AudioKind, AudioTrigger, Cue, MotionMode, MotionSpec, OscMotion,
+        Oscillation, Project, ProjectSettings, Scene, TapFeature, TapModulator, Transition,
+        Trigger, TriggerAction, TriggerOn,
     };
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1039,12 +1039,12 @@ mod tests {
     fn show_project() -> Project {
         let mut scene = Scene::new("intro");
         scene.oscillation = Some("a".into());
-        scene.motion = Some(OscMotion {
+        scene.motion = Some(MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.2,
             phase: 0.0,
-        });
+        }));
         let p = Project {
             name: "tiny-show".into(),
             bpm: BPM,

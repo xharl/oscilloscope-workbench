@@ -6,7 +6,7 @@
 //! "name": "intro",
 //! "profile": "ideal-dc",
 //! "graph": { "nodes": [], "edges": [] },
-//! "motion": { "mode": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0 },
+//! "motion": { "preset": "sway", "period_beats": 2.0, "amp": 0.10, "phase": 0.0 },
 //! "look":  { "exposure": 3.6, "bloom": 0.35, "halo": 0.06,
 //! "slow_frac": 0.04, "slow_tau_ms": 50.0 },
 //! "camera": { "mode": "ortho", "yaw": 12.5 },
@@ -27,10 +27,11 @@
 //! | field | default |
 //! |---|---|
 //! | `profile` | `"ideal-dc"` |
-//! | `motion.mode` | `"off"` |
+//! | `motion.preset` | `"off"` (a legacy `{"mode": ...}` block maps to its preset) |
 //! | `motion.period_beats` | `2.0` |
 //! | `motion.amp` | `0.10` |
 //! | `motion.phase` | `0.0` (cycles, not radians — see [`OscMotion`]) |
+//! | `motion.tracks` | absent — the `custom` preset's own [`crate::motion::MotionTrack`] list |
 //! | `look.*` | the matching [`CrtLook::default`] fields |
 //! | `camera` | absent (the engine appends no camera node) |
 //! | `mix` | absent (the mixer is off: source `none`, law `smooth`, gains `0 dB`, xfade `0`, unmuted) |
@@ -74,6 +75,7 @@ use owb_sim::{CrtLook, ScopeProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::cc::CcBinding;
+use crate::motion::MotionSpec;
 use crate::project::Ease;
 use crate::tap_mod::{validate_tap_modulators, TapModulator};
 
@@ -971,8 +973,14 @@ pub struct Oscillation {
     pub profile: String,
     /// The graph document (source → … → scan).
     pub graph: Graph,
+    /// Beat-driven motion (`docs/live-design.md` §4.2.1): the preset selector, its
+    /// numbers and — for `preset = custom` — the oscillation's own modulation tracks.
+    ///
+    /// A legacy document's `{"mode": ...}` block is read as the matching preset
+    /// ([`crate::motion::MotionSpec`]); a `custom` block carries `tracks` inline, so a
+    /// track edited in the Rack sheet survives a save and re-opens as the same curve.
     #[serde(default)]
-    pub motion: OscMotion,
+    pub motion: MotionSpec,
     #[serde(default)]
     pub look: OscLook,
     /// The oscillation's mixer (`docs/rack-mixer.md` §6). Absent leaves the output stage
@@ -1013,7 +1021,7 @@ impl Oscillation {
             name: name.into(),
             profile: default_profile(),
             graph,
-            motion: OscMotion::default(),
+            motion: MotionSpec::default(),
             look: OscLook::default(),
             mix: None,
             cc_bindings: Vec::new(),
@@ -1107,6 +1115,8 @@ pub fn to_osc_json(osc: &Oscillation) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::{MotionPreset, MotionTrack, TrackMode, TrackSource};
+    use owb_control::modulate::{Ease as ModEase, Keyframe, Keyframes, Lfo, LfoShape};
     use owb_graph::Node;
 
     fn graph() -> Graph {
@@ -1122,12 +1132,12 @@ mod tests {
     fn full() -> Oscillation {
         let mut osc = Oscillation::new("intro", graph());
         osc.profile = "tek-2205-like".into();
-        osc.motion = OscMotion {
+        osc.motion = MotionSpec::from_legacy(OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.2,
             phase: 0.25,
-        };
+        });
         osc.look = OscLook {
             exposure: 2.0,
             bloom: 0.1,
@@ -1159,6 +1169,130 @@ mod tests {
         assert_eq!(back, osc);
         // Serialising again is stable, so a file does not drift on every save.
         assert_eq!(to_osc_json(&back).unwrap(), json);
+    }
+
+    /// Issue #26: a `custom` motion block edited in the Rack sheet (a keyframe track and an
+    /// LFO track) survives a `.osc` save and re-open, and the re-read tracks evaluate to the
+    /// same curve.
+    #[test]
+    fn osc_custom_motion_tracks_round_trip_through_a_save() {
+        let mut osc = Oscillation::new("custom", graph());
+        osc.motion = MotionSpec {
+            preset: MotionPreset::Custom,
+            period_beats: 6.0,
+            amp: 0.10,
+            phase: 0.0,
+            loop_: true,
+            tracks: vec![
+                MotionTrack {
+                    target: "xform.rz".to_string(),
+                    source: TrackSource::Keyframes(Keyframes::new(vec![
+                        Keyframe {
+                            t: 0.0,
+                            value: 0.0,
+                            ease: ModEase::Linear,
+                        },
+                        Keyframe {
+                            t: 0.25,
+                            value: 1.0,
+                            ease: ModEase::Smooth,
+                        },
+                        Keyframe {
+                            t: 0.5,
+                            value: 0.35,
+                            ease: ModEase::Smooth,
+                        },
+                        Keyframe {
+                            t: 0.75,
+                            value: -0.55,
+                            ease: ModEase::Linear,
+                        },
+                        Keyframe {
+                            t: 1.0,
+                            value: 0.0,
+                            ease: ModEase::Linear,
+                        },
+                    ])),
+                    amount: 40.0,
+                    offset: 0.0,
+                    period_beats: 6.0,
+                    phase: 0.0,
+                    mode: TrackMode::Add,
+                },
+                MotionTrack {
+                    target: "xform.ty".to_string(),
+                    source: TrackSource::Keyframes(Keyframes::new(vec![
+                        Keyframe {
+                            t: 0.0,
+                            value: 0.0,
+                            ease: ModEase::Linear,
+                        },
+                        Keyframe {
+                            t: 0.5,
+                            value: 1.0,
+                            ease: ModEase::Hold,
+                        },
+                        Keyframe {
+                            t: 1.0,
+                            value: 0.0,
+                            ease: ModEase::Linear,
+                        },
+                    ])),
+                    amount: 0.18,
+                    offset: 0.0,
+                    period_beats: 6.0,
+                    phase: 0.0,
+                    mode: TrackMode::Add,
+                },
+                MotionTrack {
+                    target: "xform.sx".to_string(),
+                    source: TrackSource::Lfo(Lfo {
+                        shape: LfoShape::Saw,
+                        rate_hz: 1.0,
+                        depth: 1.0,
+                        offset: 0.0,
+                        phase: 0.0,
+                    }),
+                    amount: 0.4,
+                    offset: 0.0,
+                    period_beats: 12.0,
+                    phase: 0.25,
+                    mode: TrackMode::Set,
+                },
+            ],
+            legacy_mode: None,
+        };
+
+        let json = to_osc_json(&osc).expect("the custom motion serialises");
+        assert!(json.contains("\"preset\": \"custom\""), "{json}");
+        assert!(json.contains("\"kind\": \"keyframes\""), "{json}");
+        assert!(json.contains("\"ease\": \"smooth\""), "{json}");
+        assert!(json.contains("\"ease\": \"hold\""), "{json}");
+        // The default loop flag is omitted: a document carries no noise key.
+        assert!(!json.contains("\"loop\""), "{json}");
+
+        let back = parse_osc(&json).expect("its own output parses");
+        assert_eq!(back, osc, "every field including the key points survives");
+        assert_eq!(
+            to_osc_json(&back).unwrap(),
+            json,
+            "a save is stable: parse -> serialise is byte-identical"
+        );
+
+        // The reopened tracks evaluate exactly the curve the edited ones drew.
+        for beat in [0.0, 0.75, 1.5, 2.0, 3.0, 3.5, 4.5, 5.999, 6.0, 7.25] {
+            assert_eq!(
+                crate::motion::eval_tracks(&back.motion.tracks, beat),
+                crate::motion::eval_tracks(&osc.motion.tracks, beat),
+                "beat {beat}: the reopened track must evaluate the same value"
+            );
+        }
+        // ... and the keyframe track really moves the transform (not an empty list).
+        let moved = crate::motion::eval_tracks(&back.motion.tracks, 1.5);
+        assert!(
+            (moved[0].1 - 40.0).abs() < 1e-9,
+            "the peak key holds 1.0 x 40 deg at beat 1.5: {moved:?}"
+        );
     }
 
     #[test]
@@ -1211,8 +1345,8 @@ mod tests {
         let osc = parse_osc(json).expect("the minimal document parses");
         assert_eq!(osc.name, "bare");
         assert_eq!(osc.profile, "ideal-dc");
-        assert_eq!(osc.motion, OscMotion::default());
-        assert_eq!(osc.motion.mode, MotionMode::Off);
+        assert_eq!(osc.motion, MotionSpec::default());
+        assert_eq!(osc.motion.preset, MotionPreset::Off);
         assert_eq!(osc.motion.period_beats, 2.0);
         assert_eq!(osc.motion.amp, 0.10);
         assert_eq!(osc.motion.phase, 0.0);
@@ -1269,11 +1403,11 @@ mod tests {
             assert!(!err.is_empty());
         }
 
-        // An unknown motion mode is a clean serde error naming the variant.
+        // An unknown motion preset is a clean serde error naming the variant.
         let good = to_osc_json(&Oscillation::new("x", graph())).unwrap();
-        let bad_mode = good.replace("\"mode\": \"off\"", "\"mode\": \"wobble\"");
-        let err = parse_osc(&bad_mode).expect_err("an unknown motion mode must fail");
-        assert!(err.contains("wobble"), "{err}");
+        let bad_preset = good.replace("\"preset\": \"off\"", "\"preset\": \"sideways\"");
+        let err = parse_osc(&bad_preset).expect_err("an unknown motion preset must fail");
+        assert!(err.contains("sideways"), "{err}");
     }
 
     #[test]
@@ -1292,7 +1426,7 @@ mod tests {
         );
 
         let mut osc = Oscillation::new("bad", graph());
-        osc.motion.mode = MotionMode::Sway;
+        osc.motion.preset = MotionPreset::Sway;
         osc.motion.period_beats = 0.0;
         let err = osc.validate().unwrap_err();
         assert!(err.contains("period_beats"), "{err}");
