@@ -24,12 +24,15 @@
 //!
 //! The slew limiter runs over the closed loop ([`crate::filter::slew_limit_closed`]),
 //! so the closing step `n-1 -> 0` obeys the same `p.slew_limit` bound as every
-//! interior step. See that function for the policy when the loop cannot meet the
-//! bound at its requested amplitude.
+//! interior step, closed out of the frame's own slack — the limiter never rescales
+//! the frame (issue #43). See that function for the policy when the loop cannot meet
+//! the bound at its requested size.
 //!
 //! Sampling is along the stroke's **XY** arc length (the scanner reads XY only and
 //! emits `z = 0`), while the allocation weight uses [`Stroke::length`] (3D) —
-//! identical for the 2D geometry the scanner is fed.
+//! identical for the 2D geometry the scanner is fed. Both ends of a stroke are
+//! included in its block, so a closed stroke closes: its last sample lands on its
+//! start and the loop's final arc is drawn (issue #43).
 //!
 //! The **plan** (visit order, gap, per-stroke counts) is the frame-independent half of a
 //! scan: [`scan_plan`] resolves it from the geometry content and the budget params alone,
@@ -272,10 +275,20 @@ fn push_transition(from: (f64, f64), to: (f64, f64), gap: u32, out: &mut Vec<f64
 
 /// Append `count` arc-length samples of `stroke` to `out` (interleaved xy, `z = 0`).
 ///
-/// Open stroke: `count` points including both ends, `s = j/(count-1) * L`.
-/// Closed stroke: `count` points wrapping, `s = j/count * L`, so the start point is
-/// not duplicated — sample `count-1` sits one step short of it and the closing
-/// transition covers the rest of the loop.
+/// The samples span the stroke's whole length with both ends included:
+/// `s = j/(count-1) * L`. An open stroke therefore hits both of its ends exactly, and
+/// a **closed stroke closes**: its last sample lands on its own start, so the loop is
+/// traversed inside the block and the final arc — the piece the following transition
+/// used to jump over — is drawn (issue #43).
+///
+/// A closed loop needs at least three samples to close (two points cannot both cover
+/// the loop and return to the start). Below that floor — a closed stroke the budget
+/// starved to `count == 2` — the two samples split the loop (`s = j/count * L`) rather
+/// than collapse onto the start, which would draw nothing at all.
+///
+/// Sampling used to be `s = j/count * L` for every closed stroke, which left the last
+/// sample one step short of the start; the transition then jumped to the *next*
+/// stroke's start and the loop's final arc (length `L/count`) was never emitted.
 fn resample_stroke(stroke: &Stroke, count: u32, out: &mut Vec<f64>) {
     let count = count as usize;
     if count == 0 {
@@ -314,9 +327,10 @@ fn resample_stroke(stroke: &Stroke, count: u32, out: &mut Vec<f64>) {
     }
     let total = cum[cum.len() - 1];
 
-    // Closed: j/count (the last sample is one step short of the start). Open:
-    // j/(count-1) so both ends are hit exactly.
-    let denom = if stroke.closed {
+    // Both ends included: j/(count-1). A closed stroke needs three samples to close
+    // (two points cannot cover the loop and return to the start), so a starved
+    // closed stroke (count == 2) splits the loop instead of collapsing onto its start.
+    let denom = if stroke.closed && count == 2 {
         count as f64
     } else {
         (count - 1) as f64
@@ -526,9 +540,8 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scan_closed_stroke_wraps_without_duplicating_the_start() {
-        // Closed unit square, L = 4.
+    /// A closed square of side 1: perimeter 4, corners at (0,0), (1,0), (1,1), (0,1).
+    fn closed_square() -> Geo {
         let mut b = GeoBuilder::new();
         b.stroke_closed(
             vec![
@@ -540,27 +553,71 @@ mod tests {
             1.0,
             0,
         );
-        let geo = b.build();
+        b.build()
+    }
+
+    #[test]
+    fn scan_closed_stroke_closes_the_loop() {
+        // Issue #43: a closed stroke spans its whole loop, both ends included, so the
+        // loop's final arc is drawn inside the block instead of being jumped over by the
+        // transition. 401 samples over L = 4 put s = j/400 * 4: one sample per 0.01.
+        let geo = closed_square();
         let mut p = params(401);
         p.blank_samples = 0;
         let frame = scan(&geo, &p, 0, 0);
 
         let at = |i: usize| (f64::from(frame.xy[2 * i]), f64::from(frame.xy[2 * i + 1]));
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        assert!(near(at(0), (0.0, 0.0)), "start {:?}", at(0));
+        assert!(near(at(100), (1.0, 0.0)), "{:?}", at(100));
+        assert!(near(at(200), (1.0, 1.0)), "{:?}", at(200));
+        assert!(near(at(300), (0.0, 1.0)), "{:?}", at(300));
+        // The last sample lands on the stroke's own start: the loop is closed.
+        assert!(near(at(400), (0.0, 0.0)), "closure {:?}", at(400));
+        // ... and the block's drawn length is the whole perimeter, not 399/400 of it.
+        let drawn: f64 = (1..=400)
+            .map(|i| {
+                let (a, b) = (at(i - 1), at(i));
+                ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+            })
+            .sum();
+        assert!((drawn - 4.0).abs() < 1e-5, "drawn length {drawn}");
+    }
+
+    #[test]
+    fn scan_closed_stroke_draws_its_final_arc_at_low_budget() {
+        // Five samples on the closed square: s = 0, 1, 2, 3, 4 — the four corners and back
+        // to the start, so the whole perimeter is drawn. The old j/count sampling stopped at
+        // s = 3.2 and lost the closing edge entirely.
+        let geo = closed_square();
+        let mut p = params(5);
+        p.blank_samples = 0;
+        let frame = scan(&geo, &p, 0, 0);
+
+        let at = |i: usize| (f64::from(frame.xy[2 * i]), f64::from(frame.xy[2 * i + 1]));
+        let drawn: f64 = (1..5)
+            .map(|i| {
+                let (a, b) = (at(i - 1), at(i));
+                ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+            })
+            .sum();
+        assert!((drawn - 4.0).abs() < 1e-5, "drawn length {drawn}");
         assert!(
-            at(0).0.abs() < 1e-6 && at(0).1.abs() < 1e-6,
-            "start {:?}",
-            at(0)
+            at(4).0.abs() < 1e-6 && at(4).1.abs() < 1e-6,
+            "last sample {:?} is not the start",
+            at(4)
         );
-        // Sample 400 sits at s = 400/401 * 4 on the closing edge (0,1) -> (0,0).
-        let s = 400.0 / 401.0 * 4.0;
-        assert!(at(400).0.abs() < 1e-6, "{:?}", at(400));
-        assert!((at(400).1 - (4.0 - s)).abs() < 1e-6, "{:?}", at(400));
-        // The start is not duplicated: the last sample is one full step away.
-        let d = (at(400).0 * at(400).0 + at(400).1 * at(400).1).sqrt();
-        assert!(
-            (d - 4.0 / 401.0).abs() < 1e-6,
-            "last sample is {d} from the start"
-        );
+
+        // Starved to two samples a closed stroke cannot both cover the loop and return to
+        // the start: the two samples split the loop instead of collapsing onto the start.
+        let mut p = params(2);
+        p.blank_samples = 0;
+        let frame = scan(&geo, &p, 0, 0);
+        let (x0, y0) = (f64::from(frame.xy[0]), f64::from(frame.xy[1]));
+        let (x1, y1) = (f64::from(frame.xy[2]), f64::from(frame.xy[3]));
+        let d = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+        assert!(d > 0.5, "a two-sample closed stroke collapsed (step {d})");
     }
 
     #[test]
@@ -759,10 +816,13 @@ mod tests {
     }
 
     #[test]
-    fn issue_15_slew_limit_bounds_the_closing_seam() {
-        // #15: one stroke spanning the frame with no blanking leaves `n-1 -> 0` as
-        // the only un-blanked link. `slew_limit` caps |delta| per sample on a frame
-        // that is a *closed* loop, so the closing step must obey the cap too.
+    fn issue_43_slew_limit_keeps_the_figure_and_reports_the_seam() {
+        // #43, superseding the whole-frame rescale #15 used: one stroke spanning the frame
+        // with no blanking leaves `n-1 -> 0` as the only un-blanked link, and at this bound
+        // the loop cannot close at the frame's size — the open pass has already spent the
+        // cap on all 99 interior steps. The limiter bounds the interior, leaves the frame's
+        // geometry exactly as that pass produced it (span 0.099, never rescaled to a dot)
+        // and leaves the residual seam for `seam_jump` / `seam::probe` to report.
         let mut b = GeoBuilder::new();
         b.stroke(vec![[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]], 1.0, 0);
         let geo = b.build();
@@ -774,19 +834,41 @@ mod tests {
         let frame = crate::scan_frame(&geo, &p, 0, 0);
 
         assert_eq!(frame.n, 100);
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut worst_interior = 0.0f64;
+        for i in 0..frame.n as usize {
+            let x = f64::from(frame.xy[2 * i]);
+            lo = lo.min(x);
+            hi = hi.max(x);
+            if i > 0 {
+                let dx = x - f64::from(frame.xy[2 * i - 2]);
+                let dy = f64::from(frame.xy[2 * i + 1]) - f64::from(frame.xy[2 * i - 1]);
+                worst_interior = worst_interior.max((dx * dx + dy * dy).sqrt());
+            }
+        }
+        // Interior steps obey the cap (f32 storage costs the last fraction of an ulp) ...
         assert!(
-            frame.seam_jump() <= limit,
-            "seam {} above the slew limit {limit}",
+            worst_interior <= limit + 1e-6,
+            "worst interior step {worst_interior} above {limit}"
+        );
+        // ... and the figure keeps its size: 99 samples at the cap span 0.099. A whole-frame
+        // rescale to close the 0.099 seam would have collapsed this to 0.001.
+        let span = hi - lo;
+        assert!(
+            (span - 0.099).abs() < 1e-6,
+            "frame span {span}: the limiter rescaled the figure"
+        );
+        // The residual seam is left standing rather than paid for out of the figure.
+        assert!(
+            frame.seam_jump() > limit,
+            "seam {} — this fixture cannot close at the frame's size",
             frame.seam_jump()
         );
-        // The whole closed loop, not just the interior: worst of the n cyclic steps.
-        let mut worst = frame.seam_jump();
-        for i in 1..frame.n as usize {
-            let dx = f64::from(frame.xy[2 * i]) - f64::from(frame.xy[2 * i - 2]);
-            let dy = f64::from(frame.xy[2 * i + 1]) - f64::from(frame.xy[2 * i - 1]);
-            worst = worst.max((dx * dx + dy * dy).sqrt());
-        }
-        assert!(worst <= limit, "worst cyclic step {worst} above {limit}");
+        assert!(
+            (frame.seam_jump() - 0.099).abs() < 1e-6,
+            "{}",
+            frame.seam_jump()
+        );
     }
 
     // ------------------------------------------------------- scan_plan / #50
