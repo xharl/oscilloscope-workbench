@@ -86,6 +86,26 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **A device-rate fallback resampled the finished frame instead of building at the device's rate
+  (issue #39)** — the Rack's live play thread asked `CpalSink` for the request's `fs` (96 kHz)
+  and, on a device with no 2-channel configuration at that rate, the sink converted the built
+  frame on the producer side (`StereoResampler`, a 24 kHz anti-alias for a 48 kHz device), so the
+  frame that reached the DAC was not the frame the 96 kHz budget was computed for: the scan, its
+  sample budget and any rate-derived filter had all been built for 96 kHz. `CpalSink::negotiate_rate`
+  (with the host-free `resolve_rate`) now answers the same question `open` would — the exact
+  rate, or the fallback rate `open` picks — without opening a stream, and `rack_play_start` asks
+  it **before** it builds anything: a fallback rate retargets the request to the device's rate
+  with the frame rate preserved (`N = round(fs_device / fps)` — 1600 → 800 at 48 kHz for 60 fps,
+  a pinned `scan.samples` rescaled like the `samples` fallback) and the sink then opens at that
+  exact rate, no converter in the path. `status.requestedFs` / `status.rateFallback` (and the
+  audio line's `· 48 kHz device (96 kHz requested)`) report the fallback, every
+  `rack_play_update` snapshot is retargeted to the negotiated rate, and an `open` that would
+  still resample after negotiation is refused instead of played. The producer-side resampler is
+  now out of the live Rack path: a caller whose frames are already fixed at another rate (a WAV
+  through `owb play`) keeps it. Tests: `resolve_rate` (96 kHz
+  request on a 48 kHz-only device), the retarget (96 kHz / 1600 → 48 kHz / 800, same fps, pinned
+  budget rescaled), and a runner pinned to 48 kHz building 800-sample frames and reporting the
+  fallback. `docs/gui.md`, `docs/rack-mixer.md`, `docs/windows.md` updated.
 - **Live Rack audio was paced by a wall clock, not by the DAC (issue #35)** — the play thread
   held its producer `LEAD_S = 0.1` (a 100 ms cushion) ahead of the device and the sink kept its
   library-default ring (682.7 ms of stereo at 48/96 kHz), so a knob change was adopted up to

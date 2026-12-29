@@ -28,6 +28,14 @@
 //! `with_ring_ms` sizes the SPSC ring; the audio callback is unchanged (pop or
 //! silence, no allocation, no filtering).
 //!
+//! [`CpalSink::negotiate_rate`] is that same decision **without opening a stream**:
+//! a frame builder calls it first and builds its frames at the device's real rate
+//! (`N = fs_device / fps`, filters at the real rate) instead of building at the
+//! requested rate and letting the converter above resample a frame whose budget was
+//! computed for another rate (issue #39). The resampler stays for the pathological
+//! case — a caller whose frames cannot be rebuilt, like a fixed-rate WAV — and for a
+//! caller that never negotiated.
+//!
 //! # Latency telemetry
 //!
 //! The ring capacity is not the latency: it only caps how far a producer may run
@@ -67,6 +75,27 @@ pub struct DeviceInfo {
     pub default_channels: u16,
     /// Default sample format of the device.
     pub default_sample_format: String,
+}
+
+/// What a requested sample rate resolves to on an output device: the rate the stream
+/// will open at and whether that is the rate which was asked for.
+///
+/// [`CpalSink::negotiate_rate`] returns one of these *without* opening a stream, so a
+/// frame builder can match its frame length and filters to the device's real rate
+/// (`N = fs_device / fps`) instead of building at the requested rate and letting the
+/// sink resample the frame afterwards (issue #39). `open(choice.device as f64, 2)`
+/// then takes the exact, no-converter path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateChoice {
+    /// The rate the caller asked for, Hz.
+    pub requested: u32,
+    /// The rate the device will run the stream at, Hz: `requested` when a 2-channel
+    /// configuration covers it, else the fallback rate `open` picks (the device
+    /// default when covered, else the nearest range endpoint).
+    pub device: u32,
+    /// `true` when the device runs at the requested rate; `false` when `device` is a
+    /// fallback rate and `open(requested)` would convert on the producer side.
+    pub exact: bool,
 }
 
 /// Counters shared with the audio callback.
@@ -250,6 +279,113 @@ impl CpalSink {
     pub fn with_strict_rate(mut self, strict: bool) -> Self {
         self.strict_rate = strict;
         self
+    }
+
+    /// Negotiate the sample rate the selected output device will accept for `fs`,
+    /// **without opening a stream** — ask this before building frames (issue #39).
+    ///
+    /// Returns the rate the device will run at: `fs` itself when a 2-channel
+    /// configuration covers it (`exact`), else the fallback rate
+    /// [`AudioSink::open`] would pick (the device default when covered, else the
+    /// nearest endpoint — `exact = false`). A builder that can rebuild its frame stream
+    /// should then build it at `choice.device` (`N = fs_device / fps`, filters at the
+    /// real rate) and call `open(choice.device as f64, 2)`, which takes the exact
+    /// no-converter path; `open(choice.requested as f64, 2)` keeps the producer-side
+    /// resampler for a caller whose frames cannot be rebuilt (a fixed-rate WAV).
+    ///
+    /// Same device selection, validation and choice rule as `open`: a non-positive or
+    /// non-whole rate, a missing device, `strict_rate` with no exact match, or a device
+    /// with no 2-channel configuration at any rate is this call's `Err`.
+    pub fn negotiate_rate(&self, fs: f64) -> Result<RateChoice, String> {
+        let rate = whole_rate(fs)?;
+        let host = cpal::default_host();
+        let device = self.pick_device(&host)?;
+        let name = device.to_string();
+        let (choice, _) = self.choose_open_rate(&device, &name, rate)?;
+        Ok(choice)
+    }
+
+    /// Resolve `rate` against the device's 2-channel configurations: the rate the
+    /// stream will open at and the configurations covering it. The one rate decision
+    /// [`CpalSink::open`] and [`CpalSink::negotiate_rate`] share, so the rate a caller
+    /// negotiates before building is exactly the rate `open` will use.
+    fn choose_open_rate(
+        &self,
+        device: &Device,
+        name: &str,
+        rate: u32,
+    ) -> Result<(RateChoice, Vec<cpal::SupportedStreamConfigRange>), String> {
+        // Every 2-channel range the device reports. The requested rate is used
+        // exactly when a range covers it; otherwise a fallback rate is chosen
+        // and the stream is converted on the producer side (unless strict).
+        let all: Vec<cpal::SupportedStreamConfigRange> = device
+            .supported_output_configs()
+            .map_err(|e| format!("CpalSink: cannot query supported configs of {name:?}: {e}"))?
+            .filter(|r| r.channels() == 2)
+            .collect();
+        let covers = |r: &cpal::SupportedStreamConfigRange, hz: u32| {
+            r.min_sample_rate() <= hz && hz <= r.max_sample_rate()
+        };
+        let exact: Vec<_> = all.iter().filter(|r| covers(r, rate)).cloned().collect();
+        if !exact.is_empty() {
+            return Ok((
+                RateChoice {
+                    requested: rate,
+                    device: rate,
+                    exact: true,
+                },
+                exact,
+            ));
+        }
+        let avail: String = all
+            .iter()
+            .take(8)
+            .map(|r| {
+                format!(
+                    "{}ch {}..{}Hz {:?}",
+                    r.channels(),
+                    r.min_sample_rate(),
+                    r.max_sample_rate(),
+                    r.sample_format()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        if self.strict_rate {
+            return Err(format!(
+                "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz; supported: [{avail}]"
+            ));
+        }
+        let default_rate = device
+            .default_output_config()
+            .ok()
+            .filter(|c| c.channels() == 2)
+            .map(|c| c.sample_rate());
+        let bounds: Vec<(u32, u32)> = all
+            .iter()
+            .map(|r| (r.min_sample_rate(), r.max_sample_rate()))
+            .collect();
+        match pick_device_rate(rate, default_rate, &bounds) {
+            Some(fallback) => {
+                let ranges: Vec<_> = all.iter().filter(|r| covers(r, fallback)).cloned().collect();
+                if ranges.is_empty() {
+                    return Err(format!(
+                        "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz and the fallback {fallback} Hz is not covered; supported: [{avail}]"
+                    ));
+                }
+                Ok((
+                    RateChoice {
+                        requested: rate,
+                        device: fallback,
+                        exact: fallback == rate,
+                    },
+                    ranges,
+                ))
+            }
+            None => Err(format!(
+                "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz, and no fallback rate exists; supported: [{avail}]"
+            )),
+        }
     }
 
     /// Open output device name; empty while closed.
@@ -551,18 +687,7 @@ impl AudioSink for CpalSink {
                 "CpalSink: only stereo (2-channel: X left, Y right) is supported, got {channels}"
             ));
         }
-        if !fs.is_finite() || fs <= 0.0 {
-            return Err(format!(
-                "CpalSink: sample rate must be finite and positive, got {fs}"
-            ));
-        }
-        let fs_round = fs.round();
-        if (fs - fs_round).abs() > 1e-6 || fs_round > u32::MAX as f64 {
-            return Err(format!(
-                "CpalSink: device sample rate must be a whole number of Hz, got {fs}"
-            ));
-        }
-        let rate = fs_round as u32;
+        let rate = whole_rate(fs)?;
 
         let host = cpal::default_host();
         let device = self.pick_device(&host)?;
@@ -572,66 +697,8 @@ impl AudioSink for CpalSink {
             .map(|i| i.to_string())
             .unwrap_or_else(|_| String::new());
 
-        // Every 2-channel range the device reports. The requested rate is used
-        // exactly when a range covers it; otherwise a fallback rate is chosen
-        // and the stream is converted on the producer side (unless strict).
-        let all: Vec<cpal::SupportedStreamConfigRange> = device
-            .supported_output_configs()
-            .map_err(|e| format!("CpalSink: cannot query supported configs of {name:?}: {e}"))?
-            .filter(|r| r.channels() == 2)
-            .collect();
-        let covers = |r: &cpal::SupportedStreamConfigRange, hz: u32| {
-            r.min_sample_rate() <= hz && hz <= r.max_sample_rate()
-        };
-        let exact: Vec<_> = all.iter().filter(|r| covers(r, rate)).cloned().collect();
-        let (device_rate, ranges) = if !exact.is_empty() {
-            (rate, exact)
-        } else {
-            let avail: String = all
-                .iter()
-                .take(8)
-                .map(|r| {
-                    format!(
-                        "{}ch {}..{}Hz {:?}",
-                        r.channels(),
-                        r.min_sample_rate(),
-                        r.max_sample_rate(),
-                        r.sample_format()
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("; ");
-            if self.strict_rate {
-                return Err(format!(
-                    "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz; supported: [{avail}]"
-                ));
-            }
-            let default_rate = device
-                .default_output_config()
-                .ok()
-                .filter(|c| c.channels() == 2)
-                .map(|c| c.sample_rate());
-            let bounds: Vec<(u32, u32)> = all
-                .iter()
-                .map(|r| (r.min_sample_rate(), r.max_sample_rate()))
-                .collect();
-            match pick_device_rate(rate, default_rate, &bounds) {
-                Some(fallback) => {
-                    let rs: Vec<_> = all.iter().filter(|r| covers(r, fallback)).cloned().collect();
-                    if rs.is_empty() {
-                        return Err(format!(
-                            "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz and the fallback {fallback} Hz is not covered; supported: [{avail}]"
-                        ));
-                    }
-                    (fallback, rs)
-                }
-                None => {
-                    return Err(format!(
-                        "CpalSink: device {name:?} has no 2-channel configuration at {rate} Hz, and no fallback rate exists; supported: [{avail}]"
-                    ))
-                }
-            }
-        };
+        let (choice, ranges) = self.choose_open_rate(&device, &name, rate)?;
+        let device_rate = choice.device;
         let preference = [
             SampleFormat::F32,
             SampleFormat::I16,
@@ -831,6 +898,42 @@ pub fn output_devices() -> Result<Vec<DeviceInfo>, String> {
         });
     }
     Ok(out)
+}
+
+/// A requested sample rate as a whole number of Hz: the validation
+/// [`AudioSink::open`] and [`CpalSink::negotiate_rate`] share.
+fn whole_rate(fs: f64) -> Result<u32, String> {
+    if !fs.is_finite() || fs <= 0.0 {
+        return Err(format!(
+            "CpalSink: sample rate must be finite and positive, got {fs}"
+        ));
+    }
+    let fs_round = fs.round();
+    if (fs - fs_round).abs() > 1e-6 || fs_round > u32::MAX as f64 {
+        return Err(format!(
+            "CpalSink: device sample rate must be a whole number of Hz, got {fs}"
+        ));
+    }
+    Ok(fs_round as u32)
+}
+
+/// Resolve `requested` against a device's 2-channel sample-rate `ranges` into a
+/// [`RateChoice`] — the rule [`AudioSink::open`] and [`CpalSink::negotiate_rate`]
+/// apply, host-free so the negotiation a builder relies on can be pinned without a
+/// sound card (issue #39). A rate a range covers is exact; otherwise
+/// [`pick_device_rate`]'s fallback (the device default when covered, else the nearest
+/// endpoint) is chosen with `exact = false`. `None` when there is no range at all.
+pub fn resolve_rate(
+    requested: u32,
+    default_rate: Option<u32>,
+    ranges: &[(u32, u32)],
+) -> Option<RateChoice> {
+    let device = pick_device_rate(requested, default_rate, ranges)?;
+    Some(RateChoice {
+        requested,
+        device,
+        exact: device == requested,
+    })
 }
 
 /// Pick the device rate for a `requested` rate the device does not offer:
@@ -1260,6 +1363,98 @@ mod tests {
         );
         // No 2-channel range at all -> no fallback.
         assert_eq!(pick_device_rate(96_000, Some(48_000), &[]), None);
+    }
+
+    /// The negotiation a builder runs before it builds its frame stream (issue #39):
+    /// a 96 kHz request against a 48 kHz-only device resolves to the device's 48 kHz
+    /// rate with `exact = false` — the signal to rebuild the frames at `N = fs_device /
+    /// fps` instead of resampling a 96 kHz frame behind the sink's converter. A rate
+    /// the device covers resolves to itself with `exact = true`.
+    #[test]
+    fn negotiate_rate_resolves_a_96k_request_on_a_48k_device() {
+        // 96 kHz asked for, the device offers 44.1..48 kHz only -> 48 kHz fallback.
+        assert_eq!(
+            resolve_rate(96_000, Some(48_000), &[(44_100, 48_000)]),
+            Some(RateChoice {
+                requested: 96_000,
+                device: 48_000,
+                exact: false
+            })
+        );
+        // Same fallback without a default rate: the nearest covered endpoint.
+        assert_eq!(
+            resolve_rate(96_000, None, &[(44_100, 48_000)]),
+            Some(RateChoice {
+                requested: 96_000,
+                device: 48_000,
+                exact: false
+            })
+        );
+        // A device that covers 96 kHz takes the request exactly.
+        assert_eq!(
+            resolve_rate(96_000, Some(48_000), &[(44_100, 48_000), (96_000, 96_000)]),
+            Some(RateChoice {
+                requested: 96_000,
+                device: 96_000,
+                exact: true
+            })
+        );
+        // 48 kHz request on a 48 kHz device is exact — no conversion either way.
+        assert_eq!(
+            resolve_rate(48_000, Some(48_000), &[(44_100, 48_000)]),
+            Some(RateChoice {
+                requested: 48_000,
+                device: 48_000,
+                exact: true
+            })
+        );
+        // No 2-channel range: nothing to negotiate.
+        assert_eq!(resolve_rate(96_000, Some(48_000), &[]), None);
+    }
+
+    /// `negotiate_rate` validates like `open` (bad rates, unknown device) and, on a
+    /// host with an output device, reports the rate `open` then takes without a
+    /// converter: `open(choice.device, 2)` leaves `resampled()` false (issue #39).
+    #[test]
+    fn cpal_negotiate_rate_matches_open_and_lands_on_the_exact_path() {
+        // Validation before any device is touched — host-free.
+        let sink = CpalSink::new();
+        assert!(sink
+            .negotiate_rate(0.0)
+            .unwrap_err()
+            .contains("finite and positive"));
+        assert!(sink.negotiate_rate(f64::NAN).is_err());
+        assert!(sink
+            .negotiate_rate(48_000.5)
+            .unwrap_err()
+            .contains("whole number"));
+        let unknown = CpalSink::new().with_device("no-such-device-xyz");
+        assert!(unknown
+            .negotiate_rate(48_000.0)
+            .unwrap_err()
+            .contains("no output device matches"));
+
+        let _device_guard = device_guard();
+        if !device_available() {
+            eprintln!(
+                "skipping cpal_negotiate_rate_matches_open_and_lands_on_the_exact_path: no ALSA output device"
+            );
+            return;
+        }
+        let mut sink = CpalSink::new();
+        let choice = sink.negotiate_rate(96_000.0).expect("negotiate 96 kHz");
+        assert_eq!(choice.requested, 96_000);
+        assert!(choice.device >= 8_000, "device rate {}", choice.device);
+        assert_eq!(choice.exact, choice.device == 96_000);
+        // Opening at the negotiated rate is the exact (no-resampler) path.
+        sink.open(f64::from(choice.device), 2)
+            .expect("open the negotiated rate");
+        assert_eq!(sink.sample_rate(), choice.device);
+        assert!(
+            !sink.resampled(),
+            "opening at the negotiated rate must not build a converter"
+        );
+        sink.close();
     }
 
     #[test]

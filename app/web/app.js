@@ -986,7 +986,17 @@
           // shown once the thread reports one; `bufferedMs` alone is the ring fill.
           const lat = Math.round(Number(rp.status && rp.status.latencyMs) || 0);
           const latText = lat > 0 ? ` \u00b7 ${lat} ms` : '';
-          text = `audio: ${rp.deviceLabel || 'default output'} \u00b7 ${fps} fps${latText}`;
+          // A device that runs a fallback rate is said out loud (issue #39): the
+          // stream is built at the device's rate, not the 96 kHz the app requested.
+          const s = rp.status || {};
+          const khz = (hz) => {
+            const v = Number(hz) / 1000;
+            return Number.isFinite(v) && v > 0 ? `${Math.round(v * 10) / 10} kHz` : '';
+          };
+          const fallback = s.rateFallback
+            ? ` \u00b7 ${khz(s.fs)} device (${khz(s.requestedFs)} requested)`
+            : '';
+          text = `audio: ${rp.deviceLabel || 'default output'} \u00b7 ${fps} fps${latText}${fallback}`;
         }
       } else if (rp.error) {
         text = `preview only \u2014 ${truncateText(rp.error, 44)}`;
