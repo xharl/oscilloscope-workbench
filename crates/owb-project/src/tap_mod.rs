@@ -69,6 +69,32 @@ fn default_amount() -> f64 {
     1.0
 }
 
+impl TapModulator {
+    /// The unit `0..=1` feature reading this modulator names from a tap frame's five
+    /// features. A non-finite reading becomes `0.0` and anything outside `0..=1` clamps,
+    /// the same sanitiser [`ShowRuntime::latch_tap`](crate::ShowRuntime::latch_tap) and
+    /// the live runs use.
+    pub fn feature_of(&self, level: f64, low: f64, mid: f64, high: f64, flux: f64) -> f64 {
+        sanitise_tap_feature(match self.feature {
+            TapFeature::Level => level,
+            TapFeature::Low => low,
+            TapFeature::Mid => mid,
+            TapFeature::High => high,
+            TapFeature::Flux => flux,
+        })
+    }
+}
+
+/// Sanitise one tap feature into `0..=1`: a non-finite reading is `0.0`, everything else
+/// is clamped.
+pub fn sanitise_tap_feature(value: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Native-unit value written for one modulator, inside `spec_min..=spec_max`:
 /// `t = clamp(offset + amount * feature.clamped_0_1, 0, 1)`,
 /// `value = min + t * (max - min)`.

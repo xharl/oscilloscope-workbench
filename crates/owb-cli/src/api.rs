@@ -455,6 +455,7 @@ mod tests {
             fs: 96_000.0,
             bpm: 120.0,
             mix: None,
+            tap_modulators: Vec::new(),
         }
     }
 

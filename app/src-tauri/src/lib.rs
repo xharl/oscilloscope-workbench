@@ -769,6 +769,10 @@ pub struct OscInfo {
     /// The oscillation's MIDI CC bindings, as the `.owb` stores them (`cc` +
     /// `param_id`); the Rack adopts them when SEQ's selected oscillation loads.
     pub cc_bindings: Vec<owb_project::cc::CcBinding>,
+    /// The oscillation's audio-tap modulators (`Oscillation::tap_modulators`); the Rack
+    /// adopts them when SEQ's selected oscillation loads (`rack_graph` request + play
+    /// thread latch) and the write-back (`oscSet`) carries them back.
+    pub tap_modulators: Vec<owb_project::TapModulator>,
     /// Parts of the oscillation the Rack does not model (`camera`, `morph`, `notes`):
     /// passed through so a write-back (`oscSet`) keeps them.
     pub camera: Option<serde_json::Value>,
@@ -1610,6 +1614,7 @@ fn project_doc(session: &ProjectSession) -> Result<ProjectDoc, String> {
                 graph_json,
                 nodes: osc.graph.nodes.len(),
                 cc_bindings: osc.cc_bindings.clone(),
+                tap_modulators: osc.tap_modulators.clone(),
                 camera: osc.camera.as_ref().and_then(|c| serde_json::to_value(c).ok()),
                 morph: osc.morph.as_ref().and_then(|m| serde_json::to_value(m).ok()),
                 notes: osc.notes.clone(),
@@ -2473,6 +2478,7 @@ impl Engine {
             fs: req.stream_fs,
             bpm: req.bpm.unwrap_or(120.0),
             mix: req.cc_mix.clone(),
+            tap_modulators: Vec::new(),
         };
         let graph = owb_project::rack::rack_graph(&rack_req).ok()?;
         let json = graph.to_json().ok()?;
@@ -4065,6 +4071,14 @@ struct LiveRunner {
     last_fire: Option<String>,
     /// Where a take is published for `live_take` (shared with the handle).
     take_out: Option<Arc<Mutex<TakeSlot>>>,
+    /// The audio tap on the music bed (pre-mix), one tap frame per video frame
+    /// (`owb_react::TapPump::for_frames`); `None` without a music bed. Feed it frame k's bed
+    /// slice before the turn renders: it latches the document's `tap_modulators` once per
+    /// tap frame (`Layer::Track`) and offers the frame's eight `AudioEvent`s to the
+    /// project's `audio` trigger rows on the same clock.
+    tap: Option<owb_react::TapPump>,
+    /// Tap frames the music bed delivered so far (panel / tests).
+    tap_frames: u64,
 }
 
 impl LiveRunner {
@@ -4180,6 +4194,9 @@ impl LiveRunner {
             .project()
             .samples_per_frame(&Registry::default())
             .map_err(|err| format!("live: cannot play {path}: {err}"))?;
+        let tap = music
+            .as_ref()
+            .map(|_| owb_react::TapPump::for_frames(LIVE_FS, n));
 
         Ok(Self {
             show,
@@ -4212,6 +4229,8 @@ impl LiveRunner {
             take_ids,
             last_fire: None,
             take_out: None,
+            tap,
+            tap_frames: 0,
         })
     }
 
@@ -4424,6 +4443,21 @@ impl LiveRunner {
             for msg in source.drain_messages() {
                 self.show.on_midi(&msg, now_secs, self.quantise);
             }
+        }
+        // The audio tap reads the music bed, pre-mix: frame k's slice k·n .. k·n+n is the
+        // live music input, pushed before the turn renders so a latched modulator
+        // (`Layer::Track`) drives this frame's picture and the bed's onsets fire the
+        // project's `audio` trigger rows on the same clock. Without a bed the tap is idle.
+        if let (Some(pump), Some(bed)) = (self.tap.as_mut(), self.music.as_ref()) {
+            let frames = pump
+                .push(
+                    self.show.session_mut(),
+                    bed.frame(self.frames, self.n),
+                    2,
+                    self.quantise,
+                )
+                .map_err(|err| format!("live: audio tap: {err}"))?;
+            self.tap_frames += frames.len() as u64;
         }
         let mut frame = self.show.frame_now(now_secs)?;
         // The mixer: frame k (the count before this one) takes bed samples k·n .. k·n+n and
@@ -9127,6 +9161,7 @@ mod tests {
             fs: 96000.0,
             bpm: 120.0,
             mix: None,
+            tap_modulators: Vec::new(),
         };
         let graph = owb_project::rack::rack_graph(&req).expect("the Rack graph builds");
         let json = graph.to_json_pretty().expect("the graph prints");
@@ -11208,6 +11243,7 @@ mod tests {
             fs: req.stream_fs,
             bpm: req.bpm.unwrap_or(120.0),
             mix: None,
+            tap_modulators: Vec::new(),
         })
         .expect("the rack graph builds")
         .to_json()
@@ -11725,6 +11761,125 @@ mod tests {
         assert!(LiveRunner::prepare(&path, &orphan).is_err());
     }
 
+    /// The GUI live run's audio tap: the music bed (pre-mix) is the live music input. One
+    /// tap frame per video frame latches the document's `tap_modulators` (`Layer::Track`)
+    /// and fires the project's `audio` trigger rows — the app-side twin of the CLI dry-run
+    /// test `live_dry_music_bed_drives_the_tap_modulators_and_audio_rows`.
+    #[test]
+    fn live_runner_drives_the_tap_from_the_music_bed() {
+        use owb_graph::{Graph, Node};
+        use owb_project::{
+            to_project_json, AudioBand, AudioKind, AudioTrigger, Cue, Oscillation, Project,
+            TapFeature, TapModulator, Transition, Trigger, TriggerAction, TriggerOn,
+        };
+
+        // text -> fit -> scan, one 4-beat cue; `fit.margin` follows the high band and a
+        // high-band onset row jumps to the next cue.
+        let mut g = Graph::new();
+        let src = g.add_node(Node::new("src", "text").with_text("A"));
+        let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        let scan = g.add_node(Node::new("scan", "scan").with_params(vec![1_600.0]));
+        g.connect((src, 0), (fit, 0));
+        g.connect((fit, 0), (scan, 0));
+        let mut p = Project::new("live-tap");
+        p.bpm = 120.0;
+        p.oscillations = vec![Oscillation::new("a", g)];
+        p.cues = vec![Cue::new("a", 4.0, Transition::cut())];
+        p.tap_modulators = vec![TapModulator {
+            target: "fit.margin".into(),
+            feature: TapFeature::High,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        p.triggers = vec![Trigger::new(
+            TriggerOn::Audio(AudioTrigger {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::High),
+                threshold: 0.05,
+            }),
+            TriggerAction::Next,
+        )];
+        let project_path = std::env::temp_dir().join(format!(
+            "owb-gui-live-tap-{}.owb",
+            std::process::id()
+        ));
+        fs::write(
+            &project_path,
+            to_project_json(&p).expect("the fixture serialises"),
+        )
+        .expect("write the fixture");
+
+        // A 96 kHz bed: one 2 kHz click burst at sample 4000 (frame 2 at n = 1600, 60 fps),
+        // silence elsewhere.
+        let bed = std::env::temp_dir().join(format!(
+            "owb-gui-live-tap-bed-{}.wav",
+            std::process::id()
+        ));
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 96_000,
+            bits_per_sample: 24,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&bed, spec).expect("create the tap bed");
+        let scale = 8_388_608.0f64;
+        for i in 0..8 * 1_600usize {
+            let mut s = 0.0f64;
+            if (4_000..5_440).contains(&i) {
+                let t = (i - 4_000) as f64 / 96_000.0;
+                s = 0.9 * (-t / 0.004).exp() * (2.0 * std::f64::consts::PI * 2_000.0 * t).sin();
+            }
+            let sample = (s * scale).round() as i32;
+            w.write_sample(sample).unwrap();
+            w.write_sample(sample).unwrap();
+        }
+        w.finalize().expect("finalise the tap bed");
+
+        let options = LiveOptions {
+            dry: true,
+            music: Some(bed.to_string_lossy().into_owned()),
+            ..LiveOptions::default()
+        };
+        let mut runner = LiveRunner::prepare(project_path.to_str().unwrap(), &options)
+            .expect("the run prepares");
+        runner.start_transport();
+        let dt = runner.dt;
+        assert_eq!(runner.tap_frames, 0);
+
+        let mut margins = Vec::new();
+        for k in 0..4 {
+            runner
+                .turn(k as f64 * dt)
+                .expect("the frame renders")
+                .expect("a beat");
+            runner.advance(dt);
+            margins.push(runner.show.trigger_engine().param_value("fit.margin"));
+        }
+        assert_eq!(runner.tap_frames, 4, "one tap frame per video frame");
+        assert_eq!(
+            margins[0],
+            Some(0.0),
+            "silence latches the modulator's minimum"
+        );
+        assert_eq!(margins[1], Some(0.0));
+        let click_margin = margins[2].expect("the click frame latched a value");
+        assert!(
+            click_margin > 0.0,
+            "the click's high-band RMS drives fit.margin: {click_margin}"
+        );
+        assert!(
+            runner
+                .show
+                .control_log()
+                .iter()
+                .any(|event| event.source == "audio"),
+            "the band-scoped high onset row fired from the bed"
+        );
+
+        let _ = fs::remove_file(&project_path);
+        let _ = fs::remove_file(&bed);
+    }
+
     /// The preview pane draws the post-mix signal: `project_render` with `music` sums the
     /// live bed slice (frame k = `mixFrame`) into the frame before the tube.
     #[test]
@@ -11803,6 +11958,7 @@ mod tests {
             fs: 96_000.0,
             bpm: 120.0,
             mix: None,
+            tap_modulators: Vec::new(),
         }
     }
 

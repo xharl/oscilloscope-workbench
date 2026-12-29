@@ -158,10 +158,14 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
 - **Project layer** (`owb-project`): `.osc`/`.owb` documents, `ProjectEngine` (cues in beats,
   cut/blend/morph transitions, beat-driven motion), `Session` (trigger map, quantise,
   hold/resume, `/owb/session/*` OSC verbs), `MidiClockFollower`, `ShowRuntime` (scenes,
-  trigger table, quantised launches, JSONL control log) and the tap modulators (`TapModulator`).
-- **Audio tap** (`owb-react`): turns a live or replayed stereo stream (a WAV through
-  `owb show --tap`) into level, low/mid/high band energy, flux/onset and tempo/phase features
-  for the show's audio trigger rows and tap modulators — [`docs/live.md`](docs/live.md).
+  trigger table, quantised launches, JSONL control log) and the tap modulators
+  (`TapModulator`, in the document's `tap_modulators`, applied to the picture through the
+  parameter store's `Layer::Track`).
+- **Audio tap** (`owb-react`): turns the live music input (pre-mix: the `--music` bed, the
+  GUI live bed, the Rack's channel B, a WAV through `owb show --tap`) into level, low/mid/high
+  band energy, per-band flux/onset and tempo/phase features for the show's audio trigger rows
+  and tap modulators — `TapPump` couples `Tap` + `AudioBridge` + `Session` on the live clock —
+  [`docs/live.md`](docs/live.md).
 - **Mixer** (`owb-dsp` + `owb-project` + the Rack): the shape × music mixer — the `.owb` shape
   timeline summed with a stereo music bed (per-channel gains, fader laws, a 5 ms gain ramp
   live, the Rack's channel A × channel B with a WAV bed or a live input stream) —
@@ -243,7 +247,7 @@ The live program (`docs/live-design.md`) is built from these pieces:
 |---|---|---|
 | Rack | the live instrument in the app: the parameter registry, MIDI CC learn, the 3D / motion / morph stack, the Rack mixer (WAV bed or live input stream) and the audible play thread (`rack_play_*`) | [`docs/gui.md`](docs/gui.md) |
 | show | `owb show --dry` runs `ShowRuntime` headless (scenes, trigger table, quantised launches, JSONL control log); the app's **SEQ** runs the `.owb` timeline with **Go live** (cpal sink, MIDI clock or dry) and **Stage** output | [`docs/live.md`](docs/live.md) |
-| audio tap | `owb-react` — WAV replay and streaming feature extraction (level, bands, flux/onset, tempo/phase); `owb show --dry --tap <wav>` drives audio trigger rows and tap modulators | [`docs/live.md`](docs/live.md) §tap, §Audio tap acceptance |
+| audio tap | `owb-react` — WAV replay and streaming feature extraction (level, bands, per-band flux/onset, tempo/phase); the live runs (`owb project play --music`, the GUI live bed, the Rack's channel B) and `owb show --dry --tap <wav>` drive the audio trigger rows (full-band and band-scoped onsets) and the document's tap modulators | [`docs/live.md`](docs/live.md) §tap, §Audio tap acceptance |
 | standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show on the internal clock (`/`, `/stream.mjpg`, `/frame.jpg`) | [`docs/live.md`](docs/live.md) §Standalone preview |
 | mixer | `owb project play --music` / the GUI live run sum the shape timeline with a stereo bed (per-channel gains, 5 ms live ramp); the Rack's G MIXER applies the same `mix_into` to channel A × channel B | [`docs/mix.md`](docs/mix.md) |
 

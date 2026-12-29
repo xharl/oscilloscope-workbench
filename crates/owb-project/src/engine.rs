@@ -77,7 +77,9 @@ use crate::osc::{MixSource, OscCamera, OscMorph, OscMorphTarget, Oscillation};
 use crate::project::{automation_sample, Project, TransitionKind};
 use crate::scene::SceneState;
 
-/// The animated transform node of a graph, plus the parameters the graph was built with.
+/// The animated transform node of a graph, plus the parameters the graph was built with
+/// (kept in step with a live registry override by [`ProjectEngine::write_slot`], so motion's
+/// absolute `Set` writes carry the overridden base rather than undoing it).
 #[derive(Debug)]
 struct Transform {
     id: String,
@@ -975,6 +977,30 @@ pub struct ProjectEngine {
     /// frame path exactly as it was — a project without automation renders bit-identically
     /// to one written before the feature existed.
     automation_now: Option<BTreeMap<String, f64>>,
+    /// Registry overrides currently applied to the compiled plans
+    /// ([`ProjectEngine::apply_param_overrides`]), keyed by registry id, with the slots
+    /// each one replaced and the value those slots carried before the override.
+    param_overrides: BTreeMap<String, AppliedOverride>,
+}
+
+/// One registry override applied to the compiled plans: the value last written and, per
+/// compiled oscillation, the node slot it replaced plus the slot's pre-override value (so
+/// releasing the id restores the graph's authored parameter).
+#[derive(Debug, Clone, PartialEq)]
+struct AppliedOverride {
+    value: f64,
+    slots: Vec<AppliedSlot>,
+}
+
+/// One node slot an override wrote: `osc` indexes the compiled oscillation table, `node`
+/// the graph node id and `index` the slot in that node's parameter vector. `base` is what
+/// the slot carried before the first override (the value a release restores).
+#[derive(Debug, Clone, PartialEq)]
+struct AppliedSlot {
+    osc: usize,
+    node: String,
+    index: usize,
+    base: f64,
 }
 
 impl ProjectEngine {
@@ -1068,6 +1094,7 @@ impl ProjectEngine {
             mix_notes,
             last_mix: SHAPE_ONLY_GAINS,
             automation_now: None,
+            param_overrides: BTreeMap::new(),
         })
     }
 
@@ -1106,6 +1133,172 @@ impl ProjectEngine {
     /// The one frame budget every oscillation scans to.
     pub fn samples_per_frame(&self) -> u32 {
         self.n
+    }
+
+    /// How many registry ids currently override a compiled plan
+    /// ([`ProjectEngine::apply_param_overrides`]); `0` is the untouched-document state.
+    pub fn param_override_ids(&self) -> usize {
+        self.param_overrides.len()
+    }
+
+    /// Apply the live registry overrides — the session's non-base parameter-store layers
+    /// (trigger `param` rows, latched tap modulators, automation) — to every compiled
+    /// oscillation plan.
+    ///
+    /// The map is the full desired set, not a delta: an id in the map is written into the
+    /// node slot its [`crate::targets::target_for`] resolves to (clamped through the
+    /// registry spec, padding a short parameter vector with the module's defaults, the
+    /// `--param` / motion rule) and an id that is no longer in the map is released — its
+    /// slot is restored to the value the graph carried before the override, so a released
+    /// modulator hands the parameter back exactly as the layered store does.
+    ///
+    /// Ids with no graph slot (`motion.*`, `look.*`, an id whose node this graph lacks)
+    /// are accepted and ignored: an override the picture has no home for changes nothing.
+    /// A value already applied is not rewritten, so a steady modulator does not invalidate
+    /// the plan cache every frame.
+    ///
+    /// # Errors
+    ///
+    /// `Err` when `Plan::set_params` refuses a write (a param count the module does not
+    /// accept); nothing is rolled back then, and the next call with a valid set restores
+    /// the slots it can.
+    pub fn apply_param_overrides(
+        &mut self,
+        overrides: &BTreeMap<String, f64>,
+    ) -> Result<(), String> {
+        let stale: Vec<String> = self
+            .param_overrides
+            .keys()
+            .filter(|id| !overrides.contains_key(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            self.release_param_override(&id)?;
+        }
+        for (id, &value) in overrides {
+            self.set_param_override(id, value)?;
+        }
+        Ok(())
+    }
+
+    /// Write one override and remember the slots (and their pre-override values) the first
+    /// time the id is applied.
+    fn set_param_override(&mut self, id: &str, value: f64) -> Result<(), String> {
+        let Some(spec) = owb_params::table::registry().get(id) else {
+            return Ok(());
+        };
+        let value = owb_params::resolve(spec, value);
+        if let Some(applied) = self.param_overrides.get(id) {
+            if applied.value == value {
+                return Ok(());
+            }
+            let slots = applied.slots.clone();
+            for slot in &slots {
+                self.write_slot(slot.osc, &slot.node, slot.index, value)?;
+            }
+            if let Some(applied) = self.param_overrides.get_mut(id) {
+                applied.value = value;
+            }
+            return Ok(());
+        }
+        let mut slots = Vec::new();
+        for osc in 0..self.oscs.len() {
+            let Some(crate::targets::ParamTarget::Node { node, index }) =
+                crate::targets::target_for(&self.oscs[osc].graph, id)
+            else {
+                continue;
+            };
+            let base = self.slot_value(osc, &node, index);
+            self.write_slot(osc, &node, index, value)?;
+            slots.push(AppliedSlot {
+                osc,
+                node,
+                index,
+                base,
+            });
+        }
+        self.param_overrides
+            .insert(id.to_string(), AppliedOverride { value, slots });
+        Ok(())
+    }
+
+    /// Release one override: restore every slot it wrote to its pre-override value.
+    fn release_param_override(&mut self, id: &str) -> Result<(), String> {
+        let Some(applied) = self.param_overrides.remove(id) else {
+            return Ok(());
+        };
+        for slot in applied.slots {
+            self.write_slot(slot.osc, &slot.node, slot.index, slot.base)?;
+        }
+        Ok(())
+    }
+
+    /// The value a node slot currently carries in a compiled plan (the module default when
+    /// the vector is short or the node is unknown).
+    fn slot_value(&self, osc: usize, node: &str, index: usize) -> f64 {
+        let compiled = &self.oscs[osc];
+        if let Some(value) = compiled.plan.params(node).and_then(|p| p.get(index)) {
+            return *value;
+        }
+        compiled
+            .graph
+            .node_index(node)
+            .and_then(|i| Registry::builtin().describe(&compiled.graph.nodes[i].kind))
+            .and_then(|desc| desc.params.get(index).map(|spec| spec.default))
+            .unwrap_or(0.0)
+    }
+
+    /// Write one value into a compiled plan's node slot, padding a short parameter vector
+    /// with the module's own defaults (the `apply_motion_to_plan` rule) and skipping the
+    /// write when the vector already carries the value.
+    fn write_slot(
+        &mut self,
+        osc: usize,
+        node: &str,
+        index: usize,
+        value: f64,
+    ) -> Result<(), String> {
+        let compiled = &mut self.oscs[osc];
+        let mut params = compiled
+            .plan
+            .params(node)
+            .map(<[f64]>::to_vec)
+            .unwrap_or_default();
+        if params.len() <= index {
+            if let Some(node_index) = compiled.graph.node_index(node) {
+                let modules = Registry::builtin();
+                if let Some(desc) = modules.describe(&compiled.graph.nodes[node_index].kind) {
+                    while params.len() <= index {
+                        let slot = params.len();
+                        params.push(desc.params.get(slot).map_or(0.0, |spec| spec.default));
+                    }
+                }
+            }
+        }
+        if params.len() <= index {
+            params.resize(index + 1, 0.0);
+        }
+        if params[index] == value && compiled.plan.params(node) == Some(params.as_slice()) {
+            return Ok(());
+        }
+        params[index] = value;
+        compiled.plan.set_params(node, &params).map_err(|err| {
+            format!(
+                "oscillation {:?}: cannot override {node:?} slot {index}: {err}",
+                compiled.name
+            )
+        })?;
+        // Motion's per-frame transform write is an absolute `Set` over all twelve
+        // `xform.*` slots from `transform_params(spec, base)`; the base must carry the
+        // override or the next frame would undo it. Keeping `Transform::base` in step makes
+        // a modulated transform slot survive motion (``Add`` tracks add onto it) and lets a
+        // release restore the authored slot.
+        if let Some(xform) = compiled.xform.as_mut() {
+            if xform.id == node && index < xform.base.len() {
+                xform.base[index] = value;
+            }
+        }
+        Ok(())
     }
 
     /// How many `MorphPlan`s this engine has built so far (observability / tests only).
@@ -1743,6 +1936,7 @@ mod tests {
             cues,
             triggers: Vec::new(),
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         }
     }
 
@@ -4355,5 +4549,47 @@ mod tests {
             let got = auto_engine.frame_at(beat).expect("automated frame");
             assert_frames_bit_identical(&got, &want, &format!("inert id at beat {beat}"));
         }
+    }
+
+    #[test]
+    fn param_overrides_write_the_plan_and_release_restores_the_authored_value() {
+        let mut engine =
+            ProjectEngine::new(&project(vec![Cue::new("a", 8.0, Transition::cut())], false))
+                .expect("the project compiles");
+        let base = engine.frame_at(0.0).expect("the base frame renders");
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("xform.tx".to_string(), 0.45);
+        engine
+            .apply_param_overrides(&overrides)
+            .expect("the override writes");
+        assert_eq!(engine.param_override_ids(), 1);
+        let driven = engine.frame_at(0.0).expect("the overridden frame renders");
+        assert_ne!(base.xy, driven.xy, "xform.tx shifts the scanned signal");
+
+        // The same map again is a no-op: the plan cache is not invalidated per frame.
+        engine
+            .apply_param_overrides(&overrides)
+            .expect("a steady override is accepted");
+        assert_eq!(engine.frame_at(0.0).expect("steady").xy, driven.xy);
+
+        // Releasing the id restores the authored slot: the base frame, sample for sample.
+        engine
+            .apply_param_overrides(&BTreeMap::new())
+            .expect("the release restores");
+        assert_eq!(engine.param_override_ids(), 0);
+        let released = engine.frame_at(0.0).expect("the released frame renders");
+        assert_eq!(base.xy, released.xy, "release restores the authored value");
+
+        // An id with no graph slot is accepted and changes nothing.
+        let mut no_home = BTreeMap::new();
+        no_home.insert("look.exposure".to_string(), 2.0);
+        engine
+            .apply_param_overrides(&no_home)
+            .expect("an id with no graph slot is ignored");
+        assert_eq!(
+            engine.frame_at(0.0).expect("the no-home frame renders").xy,
+            base.xy
+        );
     }
 }

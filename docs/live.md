@@ -174,64 +174,101 @@ the order given before the engine/session is built:
   `action: "param"`, `quantise: "now"`, `target: <id>` and `row =
   project.triggers.len() + index`.
 
-## tap — WAV replay → `Tap` → `AudioBridge` → `AudioEvent`
+## tap — live music input → `Tap` → `AudioBridge` → `AudioEvent` / `TapModulator`
 
 The audio tap lives in `owb-react` and is plain data: no threads, no clock, no RNG, no I/O,
-no `unsafe`. It is fed one way today — `owb show --dry --tap <wav>` replays a WAV through it
-in lockstep — and the same state machine takes any stream of interleaved `f32` blocks.
+no `unsafe`. The live runs feed it the **live music input — channel B / the music bed,
+pre-mix** — never the post-mix frame: a tap on the output would include the generated shape
+and modulate itself.
 
 - **`Tap`** (`crates/owb-react/src/tap.rs`): `Tap::new(sample_rate, settings)` then
   `push_samples(interleaved, channels)` per block (any chunking: the frame grid and the
   filter state are continuous across calls). One `TapFrame` per video frame
   (`frame_len = round(fs / frame_rate)` samples; 800 samples at 48 kHz / 60 fps): broadband
-  level and peak, low/mid/high band RMS, positive band-energy flux, an onset flag, a tempo
+  level and peak, low/mid/high band RMS, positive band-energy flux **per band**
+  (`low_flux`, `mid_flux`, `high_flux`) and their sum `flux`, an onset flag, a tempo
   estimate and a beat phase. The tap emits one frame per `frame_len` samples, so a feature
   measured in a frame reaches the bridge **one visual frame** after the sample, plus the
   tap's documented ±1-frame onset quantisation; the bridge maps a frame synchronously and
   adds no latency of its own. When the action lands is the row's `quantise` (`scene` rows
   default to the next bar). Only the trailing partial analysis frame (< `frame_len`
   samples) is held and never emitted.
-- **Replay.** `owb show --dry --tap <wav>` reads the WAV and builds frames with
-  `owb_react::replay_wav(&bytes, TapSettings::default())` — `read_wav` then one
-  `Tap::new(rate, settings)` (file rate in `settings.sample_rate`) and one
-  `push_samples(interleaved, channels)` — and then runs each frame through
-  `AudioBridge::new(BridgeSettings::default())` → `ShowRuntime::on_audio(event,
-  Quantise::NextBeat)`. The tap is streaming and chunk-invariant, so the block size does
-  not change a frame.
-- **Bridge → events** (`crates/owb-react/src/bridge.rs`): `AudioBridge::events(&frames,
-  &mut out)` appends the five `AudioEvent`s per frame (`Onset/None` = clamped flux, then
-  `Level` for full, low, mid, high); `ShowRuntime::on_audio` matches them against the
-  project's `TriggerOn::Audio` rows at the row's quantise. The flux is full-band, so a
-  band-scoped onset row never fires from this tap (pinned by
-  `band_scoped_onset_rows_never_fire_from_this_tap`; contract note "Per-band onset
-  contract" in `bridge.rs`). Level rows cover the full band and the three bands, gated by
-  the row threshold and the bridge's hysteresis dead-band.
+- **Bridge → events** (`crates/owb-react/src/bridge.rs`): `AudioBridge::events(&frame)`
+  returns the **eight** `AudioEvent`s of one frame in fixed order: `Onset` full band
+  (`band: None`, clamped `flux`), the four `Level` events (full, low, mid, high, with the
+  hysteresis dead-band), then the three band-scoped `Onset` events (`band: Some(Low|Mid|
+  High)`, the clamped per-band flux). `Session::on_audio` / `ShowRuntime::on_audio` match
+  them against the project's `TriggerOn::Audio` rows at the row's quantise: full-band and
+  band-scoped onset rows both fire, level rows cover the full band and the three bands.
 - **Tap values as modulator sources** (`crates/owb-project/src/tap_mod.rs`):
-  `TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`;
-  `ShowRuntime::{set_tap_modulators, latch_tap}` writes `Layer::Track` through
-  `Session::set_track_param`, so a higher layer still wins and a released layer hands the
-  id back. Tap frames are the lock boundary: a modulated parameter changes only when a new
-  frame is latched, never mid-frame.
+  `TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`. The
+  modulators live in the document so a designed mapping survives save/load: the project's
+  `tap_modulators` in `.owb` (`Project::tap_modulators`) for the live show, and the
+  oscillation's `tap_modulators` in `.osc` (`Oscillation::tap_modulators`) for the Rack.
+  `Session::new` installs the document's list (`Session::{set_tap_modulators, tap_modulators,
+  latch_tap}`; `ShowRuntime` delegates to the session); each tap frame is latched once into
+  the parameter store's `Layer::Track` through `Session::set_track_param`, so a higher layer
+  still wins and a released layer hands the id back. Tap frames are the lock boundary: a
+  modulated parameter changes only when a new frame is latched, never mid-frame.
+- **The picture follows the latch.** `Session::frame_now` folds the store's non-base layers
+  (`layer::live_param_overrides`, resolved through `Base < Track < Automation < Trigger <
+  Manual`) into the engine (`ProjectEngine::apply_param_overrides`): each id is written into
+  the node slot its registry target names and released back to the authored value when the
+  layer lets go (a modulated transform slot also updates `Transform::base` so motion's
+  absolute `set` writes carry it). A trigger `param` row or a latched tap modulator
+  therefore drives the scanned X/Y signal — not just the store's readouts — on the timeline
+  and in a launched scene (`ShowRuntime::scene_frame`). In the Rack play thread the same
+  idea applies over the request's registry values (`RackRunner::tap_values`), under the CC
+  automation layer.
+- **The live pump** (`crates/owb-react/src/pump.rs`): `TapPump` couples `Tap` + `AudioBridge`
+  + `Session`. `TapPump::for_frames(fs, n)` sets `frame_rate = fs / n` so one tap frame is
+  exactly one video frame; `push(session, slice, channels, quantise)` feeds one frame's
+  music slice and, for every completed tap frame, latches the modulators once and delivers
+  the eight events to `Session::on_audio`. `deliver` is the replay path (frames from
+  `replay_wav`). Every live run calls it on its one clock, before the frame renders, on the
+  pre-mix music input:
+  - **CLI `owb project play --music <wav>`**: frame `k`'s bed slice `k·n .. k·n+n` is pushed
+    before frame `k` renders (`dry` and device runs); the summary gains `, tap N frames, M
+    audio fire(s)` and the header names the tap input. Without `--music` there is no live
+    music input and the tap is idle.
+  - **GUI live session** (`LiveRunner`): the same `TapPump` on `options.music` (the bed),
+    pushed in `turn()` before `session.frame_now`.
+  - **Rack play thread** (`RackRunner`): the channel-B source (a file bed slice or a
+    capture-stream read) is tapped pre-mix; `RackRequest::tap_modulators` (the `.osc`'s
+    list, carried by the webview) is latched into the request's registry values each tap
+    frame, and the preview draws the play thread's frame while a bed with modulators plays.
+  - **`owb show --dry --tap <wav>`**: the replay WAV is the music input; each tap frame is
+    latched (`ShowRuntime::latch_tap`) before `ShowRuntime::frame_now` and its events go to
+    `on_audio`. The tap never reads the rendered frame.
+- **Determinism.** No threads, clock, RNG or I/O in the tap/pump: the same music blocks in
+  the same order give the same frames, latched values and fired rows; a live run and a
+  replay of the same music drive the same picture.
 
 ## Audio tap acceptance
 
-Acceptance checklist for the audio tap (`owb-react` and `owb show --tap`). `ok` = the code
-or a test backs it; `not wired` = the code does not do this yet (and a test locks the
-current behaviour); `gate run` / `hardware run` = needs CI or a real audio device / a human.
+Acceptance checklist for the audio tap (`owb-react`, the live runs and `owb show --tap`).
+`ok` = the code or a test backs it; `not wired` = the code does not do this yet (and a test
+locks the current behaviour); `gate run` / `hardware run` = needs CI or a real audio device /
+a human.
 
 | Criterion | Status | Evidence |
 |---|---|---|
-| `owb-react` crate: WAV replay + frame-rate features (broadband level, low/mid/high band energy, flux/onset, tempo+phase) | ok | `crates/owb-react/src/tap.rs` (`Tap`, `TapFrame`, `TapSettings`), `wav.rs` (`read_wav`), `lib.rs` (`replay_wav`); tests `silence_gives_zero_level_and_no_onset`, `click_train_at_120_bpm_estimates_tempo`, `band_split_separates_a_low_and_a_high_tone`, `replay_is_deterministic`. |
+| `owb-react` crate: WAV replay + frame-rate features (broadband level, low/mid/high band energy, per-band flux/onset, tempo+phase) | ok | `crates/owb-react/src/tap.rs` (`Tap`, `TapFrame`, `TapSettings`), `wav.rs` (`read_wav`), `lib.rs` (`replay_wav`); tests `silence_gives_zero_level_and_no_onset`, `click_train_at_120_bpm_estimates_tempo`, `band_split_separates_a_low_and_a_high_tone`, `per_band_flux_tracks_each_band_separately`, `replay_is_deterministic`. |
 | the tap is plain data — no threads, clock, RNG, I/O or `unsafe`; blocks in any chunking give the same frames | ok | `crates/owb-react/src/lib.rs` module docs; `replay_is_bit_identical_across_chunking`. |
 | determinism: same WAV → identical frame stream, documented onset/tempo tolerance | ok | `crates/owb-react/src/tests.rs` `replay_is_bit_identical_across_chunking`, `click_onset_frame_is_the_containing_frame`; the tolerance statement lives in the `tap.rs` module docs ("Determinism and tolerance"). |
 | onset rows (`TriggerOn::Audio`, kind `Onset`, full band) fire against the row threshold | ok | `AudioBridge::events` in `crates/owb-react/src/bridge.rs` emits `AudioEvent { kind: Onset, band: None }` with the clamped flux; `bridge_feeds_a_trigger_engine_row`, `onset_event_carries_the_flux_and_no_band`. |
-| band-scoped onset rows (`band: Some(Low)`, `Some(Mid)`, `Some(High)`) | not wired | The tap's flux is full-band, so the bridge emits `Onset` only with `band: None` and a band-scoped onset row never fires — `band_scoped_onset_rows_never_fire_from_this_tap`; contract note "Per-band onset contract" in `bridge.rs`. |
-| level rows (full + low/mid/high) gated by the row threshold and the bridge's hysteresis dead-band | ok | `bridge_emits_five_events_per_frame_in_order`, `level_events_cover_full_band_and_the_three_bands`, `hysteresis_holds_the_previous_value_within_the_band`, `reset_clears_the_hysteresis_state`. |
+| band-scoped onset rows (`band: Some(Low)`, `Some(Mid)`, `Some(High)`) fire from their own band's flux | ok | `TapFrame::{low,mid,high}_flux`; `AudioBridge::events` emits the three band-scoped `Onset` events after the full-band and level events; `band_scoped_onset_rows_fire_from_their_own_band_flux` (fixture and a real 2 kHz click), `per_band_flux_tracks_each_band_separately`; contract note "Per-band onset contract" in `bridge.rs`. |
+| level rows (full + low/mid/high) gated by the row threshold and the bridge's hysteresis dead-band | ok | `bridge_emits_eight_events_per_frame_in_order`, `level_events_cover_full_band_and_the_three_bands`, `hysteresis_holds_the_previous_value_within_the_band`, `reset_clears_the_hysteresis_state`. |
 | latency documented: one visual frame | ok | Latency section in `bridge.rs` module docs and the "Latency" bullet of §tap above: `frame_len = round(fs / frame_rate)` samples, the bridge adds zero. |
-| tap values as modulator sources for registry params, locked at tap-frame boundaries | ok | `crates/owb-project/src/tap_mod.rs` (`TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`), `ShowRuntime::{set_tap_modulators, latch_tap}` writing `Layer::Track` through `Session::set_track_param`; tests `latch_tap_writes_track_layer_and_param_value_reads_it`, `track_layer_yields_to_the_layers_above_it`, `clear_track_params_releases_the_modulated_ids`. |
-| `owb show --dry --tap <wav>` drives audio rows and logs one tap line per frame in the JSONL control log | ok | `--tap` in `crates/owb-cli/src/cmd/show.rs`; `show_tap_wav_fires_audio_trigger_and_logs_each_frame` (the `onset/full` fire line plus 60 `source: "tap"` lines), `show_tap_without_audio_rows_exits_zero_and_only_adds_tap_lines`, `show_tap_bad_wav_is_a_usage_error_and_writes_nothing`. |
+| tap values as modulator sources for registry params, locked at tap-frame boundaries | ok | `crates/owb-project/src/tap_mod.rs` (`TapFeature`, `TapModulator`, `modulated_value`, `validate_tap_modulators`), `Session::{set_tap_modulators, latch_tap}` writing `Layer::Track` through `Session::set_track_param`; tests `latch_tap_writes_track_layer_and_param_value_reads_it`, `track_layer_yields_to_the_layers_above_it`, `clear_track_params_releases_the_modulated_ids`, `session_installs_the_documents_tap_modulators_and_latches_them`. |
+| tap modulators live in the document (`.owb` / `.osc`) and survive save/load | ok | `Project::tap_modulators` and `Oscillation::tap_modulators` (`skip_serializing_if = "Vec::is_empty"`, validated); `project_tap_modulators_round_trip_and_validate`, `osc_tap_modulators_round_trip_and_validate`, `rack_request_tap_modulators_round_trip_and_validate`; the webview carries the `.osc` list into `rack_graph` requests. |
+| feature → parameter drives the rendered picture (latched `Layer::Track` reaches the scanned frame) | ok | `ProjectEngine::apply_param_overrides` + `Session::apply_param_store` / `live_param_overrides`; `param_overrides_write_the_plan_and_release_restores_the_authored_value`, `a_latched_tap_modulator_drives_the_rendered_frame_and_hands_it_back`, `a_param_trigger_row_drives_the_rendered_frame`. |
+| the live run (CLI and GUI) pumps the tap from the live music input, one tap frame per video frame | ok | `owb_react::TapPump`; `owb project play --music` (`live.rs` `dry_run`/`live_run`); `LiveRunner::turn` (app); `RackRunner::pump_tap` (Rack channel B, file or capture); tests `live_dry_music_bed_drives_the_tap_modulators_and_audio_rows` (CLI), `pump::tests::push_latches_modulators_and_fires_the_bands_trigger_row_on_one_clock`, `pump::tests::for_frames_puts_one_tap_frame_on_each_video_frame`, app tests `tap_modulators_drive_the_played_frame_from_the_bed` / `live_runner_drives_the_tap_from_the_music_bed` (CI `app-linux`). |
+| the Rack preview shows the tapped modulation | ok | `rack_play` latches `RackRequest::tap_modulators` into its registry values (`tap_values` under the CC layer), publishes the post-mix frame; the webview asks for `liveFrames` when a file bed with modulators plays (`app.js`). Test `tap_modulators_drive_the_played_frame_from_the_bed` (CI `app-linux`). |
+| the project's `audio` trigger rows fire from the same tap stream (live runs and `owb show --tap`) | ok | `TapPump::push` → `Session::on_audio`; `owb show --tap` (`show.rs`); `live_dry_music_bed_drives_the_tap_modulators_and_audio_rows`, `show_tap_wav_fires_audio_trigger_and_logs_each_frame`, `show_tap_modulators_drive_the_picture_from_the_replay`. |
+| `owb show --dry --tap <wav>` logs one tap line per frame in the JSONL control log | ok | `--tap` in `crates/owb-cli/src/cmd/show.rs`; `show_tap_wav_fires_audio_trigger_and_logs_each_frame` (the `onset/full` fire line plus 60 `source: "tap"` lines), `show_tap_without_audio_rows_exits_zero_and_only_adds_tap_lines`, `show_tap_bad_wav_is_a_usage_error_and_writes_nothing`. |
 | CLI replay == library replay frame-for-frame | ok | `show_tap_stream_matches_replay_wav_frames`. |
-| tap **live** input: a real audio device feeding the tap | hardware run | Not CI: the tap is fed by the offline WAV replay today (`owb show --tap`); a live device feed is not wired (the app's live threads do not call `Tap::push_samples`). |
+| tap **live** input on real hardware (a device or loopback feeding the Rack channel B) | hardware run | Wired in all live runs (CLI `--music` bed, GUI live bed, Rack channel B file/capture); the CI tests are host-free (no audio device), so a human run with a real capture endpoint / loopback is still the acceptance step for a physical device. |
 
 ## Standalone preview: `owb scope`
 

@@ -12,3 +12,7 @@ publish = false
 # `owb-project` only for the `AudioEvent` / `AudioKind` / `AudioBand` trigger types the
 # bridge emits (task s6-03). No audio device, no other dependency.
 owb-project = { workspace = true }
+
+[dev-dependencies]
+# The pump tests build a small project (graph + cue) to drive a real `Session`.
+owb-graph = { workspace = true }

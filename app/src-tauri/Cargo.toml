@@ -39,6 +39,10 @@ owb-project = { path = "../../crates/owb-project" }
 owb-audio = { path = "../../crates/owb-audio" }
 # The mixer arithmetic (`MixGains`, `mix_into`) and the music bed (`owb_audio::music`).
 owb-dsp = { path = "../../crates/owb-dsp" }
+# The audio tap (`Tap`, `AudioBridge`, `TapPump`): the live runs feed it the music input
+# (pre-mix) so the document's `tap_modulators` drive registry parameters and the project's
+# `audio` trigger rows fire from the same tap stream.
+owb-react = { path = "../../crates/owb-react" }
 owb-control = { path = "../../crates/owb-control" }
 # Parameter registry: the GUI's parameter table, ranges and defaults come from
 # `owb-params` — one source of truth shared with the graph, host and show surfaces.

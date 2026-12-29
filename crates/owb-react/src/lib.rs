@@ -1,8 +1,9 @@
 //! `owb-react` — the audio tap: WAV replay and streaming feature extraction.
 //!
 //! The tap turns the music into one [`TapFrame`] per video frame: broadband level and
-//! peak, low/mid/high band RMS, positive band-energy flux, an onset flag, a tempo estimate
-//! and a beat phase. It never touches an audio callback: the caller feeds it samples with
+//! peak, low/mid/high band RMS, positive band-energy flux (full-band and per band), an
+//! onset flag, a tempo estimate and a beat phase. It never touches an audio callback: the
+//! caller feeds it samples with
 //! [`Tap::push_samples`] in `f32` blocks (any size), and the frame grid and filter state
 //! are continuous across calls.
 //!
@@ -29,10 +30,15 @@
 //!
 //! * [`tap`] — [`TapSettings`], [`Tap`], [`TapFrame`] and the exact feature formulas;
 //! * [`wav`] — the minimal std-only RIFF/WAVE reader ([`read_wav`]);
-//! * [`bridge`] — [`AudioBridge`]: one [`TapFrame`] → up to five
-//! [`owb_project::AudioEvent`]s for the project's `TriggerOn::Audio` rows (task s6-03).
+//! * [`bridge`] — [`AudioBridge`]: one [`TapFrame`] → eight
+//! [`owb_project::AudioEvent`]s for the project's `TriggerOn::Audio` rows (the full-band and
+//! per-band onset readings plus the four level readings);
+//! * [`pump`] — [`TapPump`]: the live coupling, one music block → a [`TapFrame`] → latched
+//! tap modulators + audio trigger rows on one [`owb_project::Session`] (the CLI, the GUI live
+//! run and the Rack play thread all drive it).
 
 pub mod bridge;
+pub mod pump;
 pub mod tap;
 pub mod wav;
 
@@ -40,6 +46,7 @@ pub mod wav;
 mod tests;
 
 pub use bridge::{AudioBridge, BridgeSettings};
+pub use pump::TapPump;
 pub use tap::{Tap, TapFrame, TapSettings};
 pub use wav::read_wav;
 

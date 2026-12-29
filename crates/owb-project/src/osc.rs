@@ -11,6 +11,7 @@
 //! "slow_frac": 0.04, "slow_tau_ms": 50.0 },
 //! "camera": { "mode": "ortho", "yaw": 12.5 },
 //! "cc_bindings": [ { "cc": 74, "param_id": "xform.tx" } ],
+//! "tap_modulators": [ { "target": "warp.amount", "feature": "low", "amount": 1.0, "offset": 0.0 } ],
 //! "notes": "optional text"
 //! }
 //! ```
@@ -34,6 +35,7 @@
 //! | `camera` | absent (the engine appends no camera node) |
 //! | `mix` | absent (the mixer is off: source `none`, law `smooth`, gains `0 dB`, xfade `0`, unmuted) |
 //! | `cc_bindings` | absent (empty — no MIDI CC bindings) |
+//! | `tap_modulators` | absent (empty — no audio-tap modulators; see [`crate::tap_mod`]) |
 //! | `notes` | absent |
 //!
 //! # Mixer
@@ -73,6 +75,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cc::CcBinding;
 use crate::project::Ease;
+use crate::tap_mod::{validate_tap_modulators, TapModulator};
 
 /// Format tag written into every `.osc` file.
 pub const OSC_FORMAT: &str = "owb.osc/1";
@@ -980,6 +983,13 @@ pub struct Oscillation {
     /// the key is not written, so existing documents round-trip byte-identical.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cc_bindings: Vec<CcBinding>,
+    /// Audio-tap modulators (`docs/live.md` §tap, [`crate::tap_mod`]): registry parameters
+    /// driven by the live music tap, one `{ target, feature, amount, offset }` row each.
+    /// This is the Rack's (`.osc`) modulator list — the Rack play thread latches it from
+    /// its channel-B music input (pre-mix). An absent or empty list writes no key, so
+    /// existing `.osc` documents round-trip byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tap_modulators: Vec<TapModulator>,
     /// The oscillation-level default camera ([`OscCamera`]).
     ///
     /// Absent (or the identity camera) leaves the graph untouched. A graph that already has
@@ -1007,6 +1017,7 @@ impl Oscillation {
             look: OscLook::default(),
             mix: None,
             cc_bindings: Vec::new(),
+            tap_modulators: Vec::new(),
             camera: None,
             morph: None,
             notes: None,
@@ -1050,6 +1061,8 @@ impl Oscillation {
             morph.validate(&who)?;
         }
         crate::cc::validate_cc_bindings(&self.cc_bindings, &who)?;
+        validate_tap_modulators(&owb_params::table::registry(), &self.tap_modulators)
+            .map_err(|err| format!("{who}: {err}"))?;
         Ok(())
     }
 }
@@ -1146,6 +1159,40 @@ mod tests {
         assert_eq!(back, osc);
         // Serialising again is stable, so a file does not drift on every save.
         assert_eq!(to_osc_json(&back).unwrap(), json);
+    }
+
+    #[test]
+    fn osc_tap_modulators_round_trip_and_validate() {
+        use crate::tap_mod::{TapFeature, TapModulator};
+
+        let mut osc = full();
+        osc.tap_modulators = vec![TapModulator {
+            target: "warp.amount".into(),
+            feature: TapFeature::High,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let json = to_osc_json(&osc).expect("the oscillation serialises");
+        assert!(json.contains("\"tap_modulators\""), "{json}");
+        let back = parse_osc(&json).expect("the document parses back");
+        assert_eq!(back, osc, "the modulator list survives save/load");
+        assert_eq!(to_osc_json(&back).unwrap(), json);
+
+        // An empty list writes no key: existing `.osc` files round-trip byte-identically.
+        let json = to_osc_json(&Oscillation::new("bare", graph())).unwrap();
+        assert!(!json.contains("tap_modulators"), "{json}");
+
+        // An unknown target is refused with the oscillation named.
+        let mut bad = Oscillation::new("bad", graph());
+        bad.tap_modulators = vec![TapModulator {
+            target: "nope.id".into(),
+            feature: TapFeature::Low,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let err = bad.validate().expect_err("an unknown target is refused");
+        assert!(err.contains("unknown parameter id \"nope.id\""), "{err}");
+        assert!(err.starts_with("oscillation \"bad\""), "{err}");
     }
 
     #[test]

@@ -140,6 +140,18 @@ fn assert_frames_bit_identical(a: &[TapFrame], b: &[TapFrame], what: &str) {
             "{what}: flux at frame {}",
             fa.index
         );
+        for (name, (a, b)) in [
+            ("low_flux", (fa.low_flux, fb.low_flux)),
+            ("mid_flux", (fa.mid_flux, fb.mid_flux)),
+            ("high_flux", (fa.high_flux, fb.high_flux)),
+        ] {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "{what}: {name} at frame {}",
+                fa.index
+            );
+        }
         assert_eq!(fa.onset, fb.onset, "{what}: onset at frame {}", fa.index);
         assert_eq!(
             fa.tempo_bpm.is_none(),
@@ -175,6 +187,9 @@ fn assert_frames_finite(frames: &[TapFrame], what: &str) {
                 && f.mid.is_finite()
                 && f.high.is_finite()
                 && f.flux.is_finite()
+                && f.low_flux.is_finite()
+                && f.mid_flux.is_finite()
+                && f.high_flux.is_finite()
                 && f.phase_01.is_finite()
                 && f.tempo_bpm.map_or(true, f64::is_finite),
             "{what}: frame {} carries a non-finite feature",
@@ -434,6 +449,42 @@ fn band_split_separates_a_low_and_a_high_tone() {
         high_frames.iter().all(|f| !f.onset),
         "a steady 6 kHz tone must not onset"
     );
+}
+
+#[test]
+fn per_band_flux_tracks_each_band_separately() {
+    // A 60 Hz tone starting from silence: the attack is low-band flux, not high.
+    let low_frames = run_mono(&sine(60.0, 1.0, 0.2), TapSettings::default());
+    let attack = low_frames[0];
+    assert!(
+        attack.low_flux > 0.3 && attack.low_flux > attack.high_flux,
+        "60 Hz attack: low_flux {} must dominate high_flux {}",
+        attack.low_flux,
+        attack.high_flux
+    );
+    assert_eq!(
+        attack.flux,
+        attack.low_flux + attack.mid_flux + attack.high_flux,
+        "the full-band flux is the sum of the three band fluxes"
+    );
+    let steady = low_frames[1];
+    assert!(
+        steady.low_flux < 0.01 && steady.mid_flux < 0.01 && steady.high_flux < 0.01,
+        "a steady tone has no per-band flux after the attack: {steady:?}"
+    );
+
+    // A 6 kHz tone: the attack is high-band flux, not low.
+    let high_frames = run_mono(&sine(6_000.0, 1.0, 0.2), TapSettings::default());
+    let attack = high_frames[0];
+    assert!(
+        attack.high_flux > 0.3 && attack.high_flux > attack.low_flux,
+        "6 kHz attack: high_flux {} must dominate low_flux {}",
+        attack.high_flux,
+        attack.low_flux
+    );
+    for frame in low_frames.iter().chain(high_frames.iter()) {
+        assert!(frame.low_flux >= 0.0 && frame.mid_flux >= 0.0 && frame.high_flux >= 0.0);
+    }
 }
 
 #[test]
@@ -1217,7 +1268,8 @@ fn indices_and_sanitised_settings_are_deterministic() {
 
 /// Hand-built [`TapFrame`] fixture. The tap clamps `level` and the three bands to `0..1`
 /// and `flux` to `0..3`; a fixture names the features directly (`peak` mirrors `level`, no
-/// tempo or phase).
+/// tempo or phase). The per-band fluxes default to `0.0` so a fixture that only names the
+/// full-band flux keeps the band-scoped onset readings silent.
 fn tap_frame(
     index: u64,
     level: f64,
@@ -1225,6 +1277,23 @@ fn tap_frame(
     mid: f64,
     high: f64,
     flux: f64,
+    onset: bool,
+) -> TapFrame {
+    tap_frame_bands(index, level, low, mid, high, flux, 0.0, 0.0, 0.0, onset)
+}
+
+/// [`tap_frame`] naming the three per-band flux values explicitly.
+#[allow(clippy::too_many_arguments)]
+fn tap_frame_bands(
+    index: u64,
+    level: f64,
+    low: f64,
+    mid: f64,
+    high: f64,
+    flux: f64,
+    low_flux: f64,
+    mid_flux: f64,
+    high_flux: f64,
     onset: bool,
 ) -> TapFrame {
     TapFrame {
@@ -1235,6 +1304,9 @@ fn tap_frame(
         mid,
         high,
         flux,
+        low_flux,
+        mid_flux,
+        high_flux,
         onset,
         tempo_bpm: None,
         phase_01: 0.0,
@@ -1246,8 +1318,8 @@ fn tap_frame(
 fn level_values(events: &[AudioEvent]) -> [f64; 4] {
     assert_eq!(
         events.len(),
-        5,
-        "one frame emits one onset plus four level events"
+        8,
+        "one frame emits four onset plus four level events"
     );
     [
         events[1].value,
@@ -1267,7 +1339,7 @@ fn audio_project(triggers: Vec<Trigger>) -> Project {
 }
 
 #[test]
-fn bridge_emits_five_events_per_frame_in_order() {
+fn bridge_emits_eight_events_per_frame_in_order() {
     // Real tap frames: a 120 bpm click train (onsets and attacks) and a steady 440 Hz tone.
     let click_frames = run_mono(&click_train(1.0), TapSettings::default());
     let tone_frames = run_mono(&sine(440.0, 1.0, 1.0), TapSettings::default());
@@ -1280,6 +1352,9 @@ fn bridge_emits_five_events_per_frame_in_order() {
         (AudioKind::Level, Some(AudioBand::Low)),
         (AudioKind::Level, Some(AudioBand::Mid)),
         (AudioKind::Level, Some(AudioBand::High)),
+        (AudioKind::Onset, Some(AudioBand::Low)),
+        (AudioKind::Onset, Some(AudioBand::Mid)),
+        (AudioKind::Onset, Some(AudioBand::High)),
     ];
 
     let mut bridge = AudioBridge::new(BridgeSettings::default());
@@ -1289,8 +1364,8 @@ fn bridge_emits_five_events_per_frame_in_order() {
         let events = bridge.events(frame);
         assert_eq!(
             events.len(),
-            5,
-            "frame {}: five events per frame",
+            8,
+            "frame {}: eight events per frame",
             frame.index
         );
         let shape: Vec<(AudioKind, Option<AudioBand>)> = events
@@ -1300,7 +1375,7 @@ fn bridge_emits_five_events_per_frame_in_order() {
         assert_eq!(
             shape.as_slice(),
             want_shape.as_slice(),
-            "frame {}: onset, full, low, mid, high in that order",
+            "frame {}: full onset, four levels, then the three band onsets in that order",
             frame.index
         );
 
@@ -1329,6 +1404,21 @@ fn bridge_emits_five_events_per_frame_in_order() {
                 kind: AudioKind::Level,
                 band: Some(AudioBand::High),
                 value: frame.high,
+            },
+            AudioEvent {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::Low),
+                value: frame.low_flux.clamp(0.0, 1.0),
+            },
+            AudioEvent {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::Mid),
+                value: frame.mid_flux.clamp(0.0, 1.0),
+            },
+            AudioEvent {
+                kind: AudioKind::Onset,
+                band: Some(AudioBand::High),
+                value: frame.high_flux.clamp(0.0, 1.0),
             },
         ];
         assert_eq!(
@@ -1412,7 +1502,7 @@ fn level_events_cover_full_band_and_the_three_bands() {
     assert_eq!(events[2].band, Some(AudioBand::Low));
     assert_eq!(events[3].band, Some(AudioBand::Mid));
     assert_eq!(events[4].band, Some(AudioBand::High));
-    for event in &events[1..] {
+    for event in &events[1..=4] {
         assert_eq!(event.kind, AudioKind::Level);
     }
     assert_eq!(events[1].value, frame.level, "full band is frame.level");
@@ -1568,7 +1658,7 @@ fn bridge_feeds_a_trigger_engine_row() {
     // flux ~0.30, too near 0.3 for a robust fixture) and level 0.8 crosses the 0.5 gate.
     let loud = tap_frame(5, 0.8, 0.4, 0.3, 0.2, 0.6, true);
     let events = bridge.events(&loud);
-    assert_eq!(events.len(), 5);
+    assert_eq!(events.len(), 8);
     let fires: Vec<_> = events
         .iter()
         .filter_map(|event| engine.on_audio(*event, Quantise::NextBar))
@@ -1605,7 +1695,7 @@ fn bridge_feeds_a_trigger_engine_row() {
     // A silent frame: flux 0 < 0.3 and level 0 < 0.5 -> nothing fires.
     let silent = tap_frame(6, 0.0, 0.0, 0.0, 0.0, 0.0, false);
     let quiet_events = bridge.events(&silent);
-    assert_eq!(quiet_events.len(), 5);
+    assert_eq!(quiet_events.len(), 8);
     for event in &quiet_events {
         assert!(
             engine.on_audio(*event, Quantise::NextBar).is_none(),
@@ -1620,65 +1710,112 @@ fn bridge_feeds_a_trigger_engine_row() {
 }
 
 #[test]
-fn band_scoped_onset_rows_never_fire_from_this_tap() {
-    // Contract note of bridge.rs: the tap's flux is full-band, so the bridge only ever
-    // emits `Onset` with `band: None`. The engine matches kind and band by equality, so a
-    // band-scoped onset row stays silent — even on a loud onset frame above its threshold.
-    let scoped = audio_project(vec![
-        Trigger::new(
-            TriggerOn::Audio(AudioTrigger {
-                kind: AudioKind::Onset,
-                band: Some(AudioBand::Low),
-                threshold: 0.05,
-            }),
-            TriggerAction::Next,
-        ),
-        Trigger::new(
-            TriggerOn::Audio(AudioTrigger {
-                kind: AudioKind::Onset,
-                band: Some(AudioBand::Mid),
-                threshold: 0.05,
-            }),
-            TriggerAction::Next,
-        ),
-        Trigger::new(
-            TriggerOn::Audio(AudioTrigger {
-                kind: AudioKind::Onset,
-                band: Some(AudioBand::High),
-                threshold: 0.05,
-            }),
-            TriggerAction::Next,
-        ),
-    ]);
-    let mut scoped_engine = TriggerEngine::new(&scoped);
+fn band_scoped_onset_rows_fire_from_their_own_band_flux() {
+    // One onset row scoped to each band plus the full-band row. The engine matches `kind`
+    // and `band` by equality, so a reading with band Some(Low) reaches only the low row
+    // (and the full-band row sees only the band None reading).
+    let rows = [
+        (Some(AudioBand::Low), 0usize),
+        (Some(AudioBand::Mid), 1),
+        (Some(AudioBand::High), 2),
+        (None, 3),
+    ];
+    let project = audio_project(
+        rows.iter()
+            .map(|&(band, _)| {
+                Trigger::new(
+                    TriggerOn::Audio(AudioTrigger {
+                        kind: AudioKind::Onset,
+                        band,
+                        threshold: 0.05,
+                    }),
+                    TriggerAction::Next,
+                )
+            })
+            .collect(),
+    );
     let mut bridge = AudioBridge::new(BridgeSettings::default());
-    let loud = tap_frame(0, 0.9, 0.9, 0.9, 0.9, 0.95, true);
-    let events = bridge.events(&loud);
-    for event in &events {
-        assert!(
-            scoped_engine.on_audio(*event, Quantise::NextBar).is_none(),
-            "a band-scoped onset row must not fire from a full-band flux: {event:?}"
-        );
-    }
-    assert!(scoped_engine.log().is_empty());
 
-    // Contrast: a full-band onset row with the same threshold fires on the same frame —
-    // the fixture does reach the engine; it is only the band scoping that never matches.
-    let full_band = audio_project(vec![Trigger::new(
-        TriggerOn::Audio(AudioTrigger {
-            kind: AudioKind::Onset,
-            band: None,
-            threshold: 0.05,
-        }),
-        TriggerAction::Next,
-    )]);
-    let mut full_engine = TriggerEngine::new(&full_band);
-    let fires: Vec<_> = events
+    // A low-band-only attack: low_flux 0.4, mid/high 0, full-band flux 0.4.
+    let low_hit = tap_frame_bands(0, 0.6, 0.5, 0.05, 0.05, 0.4, 0.4, 0.0, 0.0, true);
+    let low_events = bridge.events(&low_hit);
+    let mut engine = TriggerEngine::new(&project);
+    let fired: Vec<usize> = low_events
         .iter()
-        .filter_map(|event| full_engine.on_audio(*event, Quantise::NextBar))
+        .filter_map(|event| engine.on_audio(*event, Quantise::NextBar))
+        .map(|fire| fire.row)
         .collect();
-    assert_eq!(fires.len(), 1, "the full-band onset row fires once");
-    assert_eq!(fires[0].source, Some(0.95));
+    assert_eq!(
+        fired,
+        vec![3, 0],
+        "a low-band onset fires the full-band row (full-band event first) and the low row only"
+    );
+    let addresses: Vec<&str> = engine.log().iter().map(|e| e.address.as_str()).collect();
+    assert_eq!(addresses, ["onset/full", "onset/low"]);
+    assert_eq!(
+        engine.log()[1].value,
+        Some(0.4),
+        "the band row's source is the low-band flux"
+    );
+
+    // A mid/high attack fires only those band rows and the full-band row.
+    let high_hit = tap_frame_bands(1, 0.6, 0.05, 0.05, 0.5, 0.3, 0.0, 0.0, 0.3, true);
+    let high_events = bridge.events(&high_hit);
+    let fired: Vec<usize> = high_events
+        .iter()
+        .filter_map(|event| engine.on_audio(*event, Quantise::NextBar))
+        .map(|fire| fire.row)
+        .collect();
+    assert_eq!(
+        fired,
+        vec![3, 2],
+        "a high-band onset fires the full-band row and the high row only"
+    );
+
+    // A real tap's per-band fluxes carry the band split: a 2 kHz click lands in the high
+    // band, so its band-scoped high row fires from the real stream (and a low-scoped row
+    // set to the same threshold stays quiet on that frame).
+    let frames = run_mono(&click_at(1.0, 4_000), TapSettings::default());
+    let onset_frame = frames
+        .iter()
+        .find(|frame| frame.onset)
+        .expect("the click at sample 4000 onsets on frame 5");
+    assert_eq!(onset_frame.index, 5);
+    assert!(
+        (onset_frame.low_flux + onset_frame.mid_flux + onset_frame.high_flux) == onset_frame.flux,
+        "the full-band flux is the sum of the three band fluxes"
+    );
+    assert!(
+        onset_frame.high_flux > 0.05 && onset_frame.high_flux > onset_frame.low_flux,
+        "a 2 kHz click is a high-band attack: high {} low {} mid {}",
+        onset_frame.high_flux,
+        onset_frame.low_flux,
+        onset_frame.mid_flux
+    );
+    let mut bridge = AudioBridge::new(BridgeSettings::default());
+    let events = bridge.events(onset_frame);
+    let mut engine = TriggerEngine::new(&project);
+    let fired: Vec<usize> = events
+        .iter()
+        .filter_map(|event| engine.on_audio(*event, Quantise::NextBar))
+        .map(|fire| fire.row)
+        .collect();
+    assert!(
+        fired.contains(&2) && fired.contains(&3),
+        "the real click fires the high-band row and the full-band row: {fired:?}"
+    );
+    assert!(
+        !fired.contains(&0),
+        "the low-band row stays quiet on a high-band click: {fired:?}"
+    );
+
+    // The full-band row keeps the sum as its source (clamped to 0..1).
+    let full = engine
+        .log()
+        .iter()
+        .find(|line| line.address == "onset/full")
+        .expect("the full-band row fired");
+    assert_eq!(full.value, Some(onset_frame.flux.clamp(0.0, 1.0)));
 }
 
 #[test]
@@ -1730,7 +1867,7 @@ fn non_finite_readings_pass_through_without_moving_the_dead_band() {
         0.0,
         false,
     ));
-    for event in &dirty[1..] {
+    for event in &dirty[1..=4] {
         assert!(
             event.value.is_nan(),
             "a non-finite level passes through: {event:?}"

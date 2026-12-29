@@ -23,19 +23,23 @@
 //! `<beat> <note> [velocity]` line per note-on (`#` starts a comment, velocity defaults
 //! to 100). The notes go through [`ShowRuntime::on_midi`], so the project's trigger rows
 //! fire and the scene/param actions land on their quantise points.
-//! * `--tap <file.wav>` (s6-05) replays a WAV through the audio tap in lockstep with the
-//! show: the bytes go through `owb_react::replay_wav(bytes, TapSettings::default())` and
-//! tap frame `k` is due at `k · frame_len / fs` seconds on the show clock, where
-//! `frame_len = round(fs / 60)` samples at the show's `--fs` (`DEFAULT_FRAME_RATE`). At
-//! that step each frame's `AudioBridge::events` go through
-//! [`ShowRuntime::on_audio`] and due actions land through the same `frame_now` /
-//! `beat_now` step the note script uses. The tap changes nothing in the audio render
-//! (`--wav` / `--out` / `--length` keep their meaning), and a show with no `audio`
-//! trigger rows still accepts `--tap` (nothing fires). After the runtime's `ControlEvent`
-//! lines the control file gets one extra JSONL line per delivered tap frame:
-//! `{"source":"tap","index":…,"beat":…,"level":…,"low":…,"mid":…,"high":…,"flux":…,
-//! "onset":…,"tempo_bpm":…,"phase_01":…}`. A missing or malformed WAV is a usage error
-//! (exit 2) reported before any output file is written.
+//! * `--tap <file.wav>` replays a WAV through the audio tap in lockstep with the show —
+//! the replay's live music input: the bytes go through
+//! `owb_react::replay_wav(bytes, TapSettings::default())` and tap frame `k` is due at
+//! `k · frame_len / fs` seconds on the show clock, where `frame_len = round(fs / 60)`
+//! samples at the show's `--fs` (`DEFAULT_FRAME_RATE`). At that step each frame is latched
+//! once into the session's tap modulators ([`ShowRuntime::latch_tap`], `Layer::Track`), so
+//! the document's `tap_modulators` drive the picture, then its eight `AudioBridge::events`
+//! go through [`ShowRuntime::on_audio`] (the full-band and per-band onset rows plus the
+//! four level rows) and due actions land through the same `frame_now` / `beat_now` step
+//! the note script uses. The tap never reads the rendered (post-mix) frame: the replay is
+//! the pre-mix music signal, so a designed modulation cannot drive itself. A show with no
+//! `audio` trigger rows and no `tap_modulators` still accepts `--tap` (nothing happens);
+//! without `--tap` the show has no live music input and the tap is idle. After the
+//! runtime's `ControlEvent` lines the control file gets one extra JSONL line per delivered
+//! tap frame: `{"source":"tap","index":…,"beat":…,"level":…,"low":…,"mid":…,"high":…,
+//! "flux":…,"onset":…,"tempo_bpm":…,"phase_01":…}`. A missing or malformed WAV is a usage
+//! error (exit 2) reported before any output file is written.
 //! * `--length <bars>` bounds the render in bars of `meter[0]` beats (default: enough bars to
 //! cover one pass of the timeline). The frame grid is `n = samples_per_frame()` at `--fs`
 //! Hz, so frame `k` is rendered at `t = k · n / fs` and the show is
@@ -810,14 +814,24 @@ fn execute(args: &[String]) -> Result<Summary, Fail> {
             script_cursor += 1;
         }
         // Tap frames due at this step, after the note script (live-design §3.3: drain
-        // MIDI, OSC, triggers, tap). Each frame becomes five `AudioEvent`s through the
-        // bridge and goes to `ShowRuntime::on_audio`; `frame_now` below resolves any due
-        // action (`Now` on this step, a grid quantise on the step that reaches its beat).
+        // MIDI, OSC, triggers, tap). Each frame is latched once into the session's tap
+        // modulators (so the document's `tap_modulators` drive this frame's picture), then
+        // its eight `AudioEvent`s go through the bridge to `ShowRuntime::on_audio`;
+        // `frame_now` below resolves any due action (`Now` on this step, a grid quantise on
+        // the step that reaches its beat).
         let tap_step_start = tap_cursor;
         while tap_cursor < tap_frames.len()
             && tap_frame_secs(tap_cursor, tap_step, args.fs) <= now + TIME_EPS
         {
             let tap_frame = tap_frames[tap_cursor];
+            show.latch_tap(
+                tap_frame.level,
+                tap_frame.low,
+                tap_frame.mid,
+                tap_frame.high,
+                tap_frame.flux,
+            )
+            .map_err(|e| Fail::failed(format!("cannot latch tap frame {tap_cursor}: {e}")))?;
             for event in bridge.events(&tap_frame) {
                 show.on_audio(event, Quantise::NextBeat);
             }
@@ -923,7 +937,8 @@ mod tests {
     use owb_graph::{Graph, Node};
     use owb_project::{
         to_project_json, AudioKind, AudioTrigger, Cue, MotionMode, OscMotion, Oscillation, Project,
-        ProjectSettings, Scene, Transition, Trigger, TriggerAction, TriggerOn,
+        ProjectSettings, Scene, TapFeature, TapModulator, Transition, Trigger, TriggerAction,
+        TriggerOn,
     };
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1045,6 +1060,7 @@ mod tests {
                 TriggerAction::Scene("intro".into()),
             )],
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         };
         p.validate().expect("the show fixture must be valid");
         p
@@ -1089,6 +1105,7 @@ mod tests {
                 TriggerAction::Scene("verse".into()),
             )],
             automation: Vec::new(),
+            tap_modulators: Vec::new(),
         };
         p.validate().expect("the tap show fixture must be valid");
         p
@@ -1117,6 +1134,33 @@ mod tests {
         }
         writer.finalize().expect("finalise the tap WAV");
         path
+    }
+
+    /// A 1 s mono 48 kHz PCM16 WAV of pure silence (the silent music input for the tap).
+    fn write_silence_wav(scratch: &mut Scratch) -> PathBuf {
+        let path = scratch.path("wav");
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: SampleFormat::Int,
+        };
+        let mut writer = WavWriter::create(&path, spec).expect("create the silent tap WAV");
+        for _ in 0..48_000 {
+            writer.write_sample(0i16).expect("write a silent sample");
+        }
+        writer.finalize().expect("finalise the silent tap WAV");
+        path
+    }
+
+    /// Decode a rendered stereo WAV into one sample vector per `n`-sample frame.
+    fn wav_frames(path: &Path, n: usize) -> Vec<Vec<i32>> {
+        let mut reader = WavReader::open(path).expect("open the rendered WAV");
+        let samples: Vec<i32> = reader
+            .samples::<i32>()
+            .map(|sample| sample.expect("read a rendered sample"))
+            .collect();
+        samples.chunks(2 * n).map(|frame| frame.to_vec()).collect()
     }
 
     /// The `f64` value of `"key":<number>` on a JSONL line (`None` for `null`/missing).
@@ -2102,6 +2146,80 @@ mod tests {
             std::fs::read(&png_a).expect("tap PNG reads"),
             std::fs::read(&png_b).expect("plain PNG reads"),
             "the tap does not change the PNG"
+        );
+    }
+
+    #[test]
+    fn show_tap_modulators_drive_the_picture_from_the_replay() {
+        // The show's `tap_modulators` map the high-band RMS onto `fit.margin` (0..=0.5).
+        // Two replays of the same show — a silent music input and a click at sample 4000 —
+        // must render identical frames except the one frame the click's tap frame lands on:
+        // the modulator latches once per tap frame (`Layer::Track`) and the picture follows
+        // the feature.
+        let mut scratch = Scratch::new("tap-mod");
+        let mut p = show_project();
+        p.tap_modulators = vec![TapModulator {
+            target: "fit.margin".into(),
+            feature: TapFeature::High,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let input = write_project(&mut scratch, &p);
+        let silent = write_silence_wav(&mut scratch);
+        let click = write_click_wav(&mut scratch);
+        let (wav_s, png_s, log_s) = (
+            scratch.path("wav"),
+            scratch.path("png"),
+            scratch.path("jsonl"),
+        );
+        let (wav_c, png_c, log_c) = (
+            scratch.path("wav"),
+            scratch.path("png"),
+            scratch.path("jsonl"),
+        );
+        let a = run_show_tap(
+            &input,
+            &["--tap", silent.to_str().unwrap()],
+            &wav_s,
+            &png_s,
+            &log_s,
+        )
+        .expect("the silent replay renders");
+        let b = run_show_tap(
+            &input,
+            &["--tap", click.to_str().unwrap()],
+            &wav_c,
+            &png_c,
+            &log_c,
+        )
+        .expect("the click replay renders");
+        assert_eq!(a.tap, Some(60));
+        assert_eq!(b.tap, Some(60));
+        assert_eq!(a.control_events, 0, "no audio rows on this show");
+        assert_eq!(b.control_events, 0);
+
+        let n = 1_600usize;
+        let frames_silent = wav_frames(&wav_s, n);
+        let frames_click = wav_frames(&wav_c, n);
+        assert_eq!(frames_silent.len(), a.frames as usize);
+        assert_eq!(frames_click.len(), b.frames as usize);
+        let differing: Vec<usize> = frames_silent
+            .iter()
+            .zip(&frames_click)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            differing,
+            vec![5],
+            "the tap frame of the click (frame 5) is the one frame the modulator moves"
+        );
+        // And the modulated frame is the one the click's high-band reading maps to: the
+        // silence latched `fit.margin` to 0, the click latches it above 0.
+        assert_ne!(
+            frames_silent[5], frames_click[5],
+            "the high-band feature drives the picture"
         );
     }
 

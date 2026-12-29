@@ -81,7 +81,8 @@ use owb_dsp::mix::{MixGains, RampedGains};
 use owb_graph::{FrameCtx, Plan, Registry};
 use owb_project::osc::MixSource;
 use owb_project::rack::{frame_samples, mix_gains, rack_graph, RackRequest};
-use owb_project::apply_cc_overrides;
+use owb_project::{apply_cc_overrides, modulated_value, validate_tap_modulators, TapModulator};
+use owb_react::{Tap, TapFrame, TapSettings};
 
 use crate::CcRuntime;
 
@@ -548,6 +549,16 @@ pub(crate) struct RackRunner {
     capture_locked: bool,
     /// Where the post-mix frame is published for the live preview (`None` = no preview).
     live: Option<LiveFrameSlot>,
+    /// The snapshot's audio-tap modulators (`RackRequest::tap_modulators`, the Rack
+    /// document's `Oscillation::tap_modulators`).
+    tap_modulators: Vec<TapModulator>,
+    /// The tap on channel B (pre-mix), created on the first frame with a source and at
+    /// least one modulator, one tap frame per video frame (`frame_rate = fs / n`). Reset
+    /// when the source, bed, device or frame geometry changes.
+    tap: Option<Tap>,
+    /// The last tap frame's latched modulator values: the `Layer::Track` row over the
+    /// request's registry values, under the CC automation layer `sample_cc` applies on top.
+    tap_values: BTreeMap<String, f64>,
 }
 
 impl RackRunner {
@@ -624,6 +635,9 @@ impl RackRunner {
             capture_note: None,
             capture_locked,
             live,
+            tap_modulators: Vec::new(),
+            tap: None,
+            tap_values: BTreeMap::new(),
         };
         runner.adopt(request)?;
         let ramp = runner.ramp_samples();
@@ -645,6 +659,11 @@ impl RackRunner {
     /// them (no lock held across the render; the tap itself is lock-free).
     fn sample_cc(&mut self) {
         let mut values = self.request.values.clone();
+        // Tap modulators sit in the Track slot: above the request's registry values, below
+        // the CC automation layer applied on top (`Base < Track < Automation`).
+        for (id, value) in &self.tap_values {
+            values.insert(id.clone(), *value);
+        }
         if let Some(cc) = &self.cc {
             let bindings = cc.bindings();
             if !bindings.is_empty() {
@@ -674,6 +693,10 @@ impl RackRunner {
         if n == 0 {
             return Err("rack: samples per frame must be at least 1".to_string());
         }
+        // The document's tap modulators are validated before the snapshot commits, so a
+        // bad target keeps the previous snapshot playing (the graph builder's rule).
+        validate_tap_modulators(&owb_params::table::registry(), &request.tap_modulators)
+            .map_err(|err| format!("rack: {err}"))?;
         let mix = request.mix.clone();
         let source = mix.as_ref().map_or(MixSource::None, |m| m.source);
         let mix_file = mix.as_ref().and_then(|m| m.path.clone());
@@ -733,6 +756,16 @@ impl RackRunner {
             }
         }
         let fs_changed = (self.fs - fs).abs() > 1.0e-9;
+        // The tap follows the channel-B source and the frame geometry: a changed source,
+        // bed, device, frame size or rate restarts its filter/feature state (the new music
+        // input starts a fresh stream), and a snapshot with no modulators clears the
+        // latched values.
+        let tap_input_changed = fs_changed
+            || n != self.n
+            || source != self.source
+            || mix_file != self.mix_file
+            || mix_device != self.mix_device;
+        let tap_modulators = request.tap_modulators.clone();
         self.n = n;
         self.fs = fs;
         self.requested_fs = requested_fs;
@@ -740,6 +773,11 @@ impl RackRunner {
         self.mix_file = mix_file;
         self.mix_device = mix_device;
         self.request = request;
+        self.tap_modulators = tap_modulators;
+        if tap_input_changed || self.tap_modulators.is_empty() {
+            self.tap = None;
+            self.tap_values.clear();
+        }
         if fs_changed {
             let current = self.gains.current();
             let ramp = self.ramp_samples();
@@ -776,8 +814,24 @@ impl RackRunner {
         let k = self.next_frame;
         let n = self.n;
         let fs = self.fs;
-        // Top of the frame: sample the lock-free CC tap and apply the bindings to the
-        // registry values before the graph and the mixer gains are built.
+        // Channel B first: one frame of captured input (`source = stream`) is read before
+        // anything is built, because it is both the mixer input and the audio tap's live
+        // music input. The file bed's frame k is read the same way below.
+        if self.source == MixSource::Stream {
+            let want = n as usize * 2;
+            self.capture_buf.clear();
+            self.capture_buf.resize(want, 0.0);
+            if let Some(capture) = self.capture.as_mut() {
+                let _ = capture.read(&mut self.capture_buf);
+            }
+        }
+        // The audio tap reads channel B, never the post-mix frame: each completed tap frame
+        // latches the document's `tap_modulators` (`Layer::Track`) before the graph and the
+        // mixer gains are built.
+        self.pump_tap(k);
+        // Top of the frame: sample the lock-free CC tap and apply the bindings (over the
+        // latched tap values) to the registry values before the graph and the mixer gains
+        // are built.
         self.sample_cc();
         self.compile_for(k)?;
         let plan = self
@@ -797,14 +851,6 @@ impl RackRunner {
         // Channel B: the bed slice (file) or one frame of captured input (stream). The
         // capture read zero-fills a shortage and counts it, so a starved capture plays
         // channel A alone for the missing samples (and the count lands in the status).
-        if self.source == MixSource::Stream {
-            let want = frame.n as usize * 2;
-            self.capture_buf.clear();
-            self.capture_buf.resize(want, 0.0);
-            if let Some(capture) = self.capture.as_mut() {
-                let _ = capture.read(&mut self.capture_buf);
-            }
-        }
         let music: &[f32] = match self.source {
             MixSource::File => match self.bed.as_ref() {
                 Some((_, _, bed)) => bed.frame(k, frame.n),
@@ -821,6 +867,70 @@ impl RackRunner {
             live.publish(k, frame.n, &frame.xy);
         }
         Ok(frame)
+    }
+
+    /// Feed one frame of channel B (pre-mix) through the tap: every completed tap frame
+    /// latches the document's modulators into `tap_values` (one latch per tap frame, the
+    /// tap frame cadence is the lock boundary). No channel B or an empty modulator list
+    /// leaves the tap idle.
+    fn pump_tap(&mut self, k: u64) {
+        if self.tap_modulators.is_empty() || self.source == MixSource::None || self.n == 0 {
+            return;
+        }
+        if self.tap.is_none() {
+            self.tap = Some(Tap::new(
+                self.fs,
+                TapSettings {
+                    frame_rate: self.fs / f64::from(self.n),
+                    sample_rate: self.fs,
+                    ..TapSettings::default()
+                },
+            ));
+        }
+        let frames = {
+            let slice: &[f32] = match self.source {
+                MixSource::File => match self.bed.as_ref() {
+                    Some((_, _, bed)) => bed.frame(k, self.n),
+                    None => &[],
+                },
+                MixSource::Stream => &self.capture_buf,
+                MixSource::None => &[],
+            };
+            match self.tap.as_mut() {
+                Some(tap) if !slice.is_empty() => tap.push_samples(slice, 2),
+                _ => Vec::new(),
+            }
+        };
+        for frame in &frames {
+            self.latch_tap(frame);
+        }
+    }
+
+    /// Latch one tap frame: every modulator's native-unit value
+    /// ([`owb_project::modulated_value`] over the spec range) replaces the previous
+    /// frame's latch in `tap_values`; the next `sample_cc` reads them under the request's
+    /// registry values and below the CC layer.
+    fn latch_tap(&mut self, frame: &TapFrame) {
+        let registry = owb_params::table::registry();
+        let mut values = BTreeMap::new();
+        for modulator in &self.tap_modulators {
+            let Some(spec) = registry.get(&modulator.target) else {
+                continue;
+            };
+            let feature =
+                modulator.feature_of(frame.level, frame.low, frame.mid, frame.high, frame.flux);
+            values.insert(
+                modulator.target.clone(),
+                modulated_value(
+                    spec.min,
+                    spec.max,
+                    modulator.offset,
+                    modulator.amount,
+                    feature,
+                ),
+            );
+        }
+        self.tap_values = values;
     }
 
     fn ramp_samples(&self) -> u32 {
@@ -1605,6 +1715,7 @@ mod tests {
             fs: FS,
             bpm: 120.0,
             mix,
+            tap_modulators: Vec::new(),
         }
     }
 
@@ -2420,6 +2531,77 @@ mod tests {
         assert!(
             runner.gains.target() != before,
             "the gain target change goes through the ramp (not a second smoother)"
+        );
+    }
+
+    /// The Rack's audio-tap modulators (`RackRequest::tap_modulators`) read channel B,
+    /// pre-mix: one tap frame per video frame latches `Layer::Track` values over the
+    /// registry values before the graph is built, and the rendered frame is the graph built
+    /// with the latched value.
+    #[test]
+    fn tap_modulators_drive_the_played_frame_from_the_bed() {
+        let bed_file = TempWav::new("tapmod");
+        write_bed(bed_file.path(), FS as u32, 4_000);
+        let path = bed_file.text();
+        let bed = MusicBed::load(Path::new(&path), FS).expect("the bed loads");
+
+        let mut req = request(base_values(), Some(file_mix(&path, false)));
+        req.tap_modulators = vec![TapModulator {
+            target: "xform.tx".into(),
+            feature: owb_project::TapFeature::Level,
+            amount: 1.0,
+            offset: 0.0,
+        }];
+        let mut runner = RackRunner::prepare(req.clone(), 0).expect("the run prepares");
+        let frame = runner.next_frame().expect("frame 0 renders");
+
+        // Frame 0's bed slice was tapped and latched before the graph was built, so the
+        // played frame uses the level-mapped `xform.tx`, not the document's default.
+        let latched = *runner
+            .tap_values
+            .get("xform.tx")
+            .expect("the tap latched xform.tx");
+        let spec = owb_params::table::registry()
+            .get("xform.tx")
+            .expect("the xform.tx spec");
+        assert!(
+            latched > spec.min && latched < spec.max,
+            "the bed's level maps inside the spec range: {latched}"
+        );
+        assert_ne!(latched, base_values()["xform.tx"]);
+
+        let mut want_req = req.clone();
+        want_req.values.insert("xform.tx".to_string(), latched);
+        let want = offline_frame(&want_req, &bed, false);
+        assert_eq!(
+            frame.xy, want.xy,
+            "the latched tap value must reach the played samples"
+        );
+
+        // Without the modulators the same snapshot plays the unmodulated document frame.
+        let mut plain = req.clone();
+        plain.tap_modulators.clear();
+        let mut plain_runner = RackRunner::prepare(plain, 0).expect("the plain run prepares");
+        let base = plain_runner.next_frame().expect("frame 0 renders");
+        assert_ne!(base.xy, frame.xy, "the tap modulator changed the picture");
+
+        // The CC automation layer still sits above the latch: a CC bound to the same id
+        // wins on the next frame.
+        let cc = crate::CcRuntime::new();
+        cc.set_bindings(vec![owb_project::CcBinding::new(74, "xform.tx")])
+            .expect("the binding validates");
+        cc.tap().absorb(&owb_control::midi::MidiMsg::ControlChange {
+            channel: 0,
+            cc: 74,
+            value: 127,
+        });
+        let mut runner =
+            RackRunner::prepare_with_cc(req.clone(), 0, Some(cc)).expect("the run prepares");
+        runner.next_frame().expect("frame 0 renders");
+        assert_eq!(
+            runner.values_eff.get("xform.tx").copied(),
+            Some(owb_params::resolve(spec, spec.max)),
+            "CC (Automation) wins over the Track latch"
         );
     }
 
