@@ -12783,6 +12783,12 @@ mod tests {
         let mut r = req(test_graph("text", "HI"));
         r.preview = true;
         r.preview_resolution = Some(128);
+        // Warm the plan on the graph path first: the first `render_frame` compiles the
+        // plan and drops the simulator history by design (`ensure_plan`), so the tube
+        // comparison below is about the tube, not about that compile.
+        let mut warm = r.clone();
+        warm.frame = 0;
+        engine.render_frame(&warm, true).expect("the warm frame renders");
         let n = 160u32;
         let circle: Vec<f32> = (0..n)
             .flat_map(|i| {
@@ -12794,11 +12800,11 @@ mod tests {
             FrameBlock::new(frame, n, 96_000.0, xy, [0.5, 0.5, 0.25, 0.25], 1.5)
         };
         let f0 = engine
-            .preview_live_frame(&block(0, circle.clone()), &r, 128)
+            .preview_live_frame(&block(1, circle.clone()), &r, 128)
             .expect("the live frame renders");
         assert_eq!((f0.width, f0.height), (128, 128));
         assert!(f0.rgb, "the live preview is an RGB8 raster");
-        assert_eq!(f0.frame_index, 0);
+        assert_eq!(f0.frame_index, 1, "the block's own frame index");
         assert_eq!(f0.frame_n, n);
         assert_eq!(f0.eval_ms, 0.0, "no graph evaluation for the picture");
         assert_eq!(f0.beat, 1.5, "the block's beat, not a re-derived one");
@@ -12816,34 +12822,37 @@ mod tests {
         // A different xy draws a different raster: the block is what is drawn.
         let flat = vec![0.0f32; 2 * n as usize];
         let f1 = engine
-            .preview_live_frame(&block(1, flat.clone()), &r, 128)
+            .preview_live_frame(&block(2, flat.clone()), &r, 128)
             .expect("the flat frame renders");
-        assert_eq!(f1.frame_index, 1);
+        assert_eq!(f1.frame_index, 2);
         assert_ne!(f0.bytes, f1.bytes, "the raster follows the mixed xy");
 
         // One tube: the block is deposited in the Rack's own simulator, so the graph
         // path at the block's own frame is already current — no reset, no replay.
         let resets = engine.sim_resets;
         let same = engine
-            .preview_live_frame(&block(2, circle.clone()), &r, 128)
-            .expect("frame 2 renders");
-        assert_eq!(same.frame_index, 2);
-        let mut at2 = r.clone();
-        at2.frame = 2;
-        let paused = engine.render_frame(&at2, true).expect("the paused frame renders");
-        assert_eq!(paused.frame_index, 2);
+            .preview_live_frame(&block(3, circle.clone()), &r, 128)
+            .expect("frame 3 renders");
+        assert_eq!(same.frame_index, 3);
+        assert_eq!(engine.sim_resets, resets, "the live frames reset nothing");
+        let mut at3 = r.clone();
+        at3.frame = 3;
+        let paused = engine
+            .render_frame(&at3, true)
+            .expect("the paused frame renders");
+        assert_eq!(paused.frame_index, 3);
         assert_eq!(
             engine.sim_resets, resets,
             "the graph path reuses the tube the live frames filled"
         );
         assert_eq!(
             engine.seek_frames, 0,
-            "frame 2 was already deposited by the bus: nothing to replay"
+            "frame 3 was already deposited by the bus: nothing to replay"
         );
 
         // A malformed block (too few samples for `n`) is refused, not padded.
         let err = engine
-            .preview_live_frame(&block(3, flat[..4].to_vec()), &r, 128)
+            .preview_live_frame(&block(4, flat[..4].to_vec()), &r, 128)
             .err()
             .expect("a short xy is refused");
         assert!(err.contains("live frame"), "{err}");
