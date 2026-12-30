@@ -5911,13 +5911,15 @@ struct CcRuntimeInner {
     preview: Mutex<Option<preview::PreviewRequest>>,
     input: Mutex<Option<CcInputThread>>,
     input_error: Mutex<Option<String>>,
-    /// Clock / transport messages the reader thread is receiving, handed to a live
-    /// transport that follows the same port (so the MIDI device is opened once).
+    /// Clock / transport and note/CC messages the reader thread is receiving, handed to
+    /// a live transport that follows the same port (so the MIDI device is opened once;
+    /// issue #70 — control changes and notes must reach the live session too).
     clock: Mutex<Option<Arc<Mutex<Vec<MidiMsg>>>>>,
 }
 
 /// The pump a `clock: "midi"` live run reads when the app's MIDI-IN reader already
-/// owns the port: the clock/transport messages the reader thread forwards.
+/// owns the port: every message a live `Session::on_midi` acts on (clock/transport and
+/// note/CC trigger inputs, issue #70) the reader has seen since the run attached.
 struct SharedClockPump {
     queue: Arc<Mutex<Vec<MidiMsg>>>,
 }
@@ -6347,7 +6349,13 @@ impl CcRuntime {
             Ok(slot) => slot,
             Err(poisoned) => poisoned.into_inner(),
         };
-        slot.as_ref().map(|queue| SharedClockPump {
+        let queue = slot.as_ref()?;
+        // A run starts clean: messages the reader saw before GO LIVE (a stale note,
+        // a held CC, idle clock ticks) are not this run's input.
+        if let Ok(mut queued) = queue.lock() {
+            queued.clear();
+        }
+        Some(SharedClockPump {
             queue: Arc::clone(queue),
         })
     }
@@ -6368,10 +6376,48 @@ fn stop_cc_input(inner: &CcRuntimeInner, slot: &mut Option<CcInputThread>) {
     *clock = None;
 }
 
+/// True for the MIDI messages a live `Session::on_midi` acts on: clock/transport and
+/// the note/CC trigger inputs. The MIDI-IN reader forwards these to a `clock: "midi"`
+/// live run sharing the port (issue #70); well-formed messages the session ignores
+/// (aftertouch, program change, …) are not queued.
+fn live_input_message(msg: &MidiMsg) -> bool {
+    matches!(
+        msg,
+        MidiMsg::Clock
+            | MidiMsg::Start
+            | MidiMsg::Continue
+            | MidiMsg::Stop
+            | MidiMsg::NoteOn { .. }
+            | MidiMsg::NoteOff { .. }
+            | MidiMsg::ControlChange { .. }
+    )
+}
+
+/// Append one drained MIDI batch's live-session messages to the shared queue (bounded
+/// at 512, oldest dropped). The reader thread calls this for every batch, so a
+/// `clock: "midi"` live run on the same port gets clock, transport, note and CC events
+/// (issue #70).
+fn forward_live_input(queue: &Mutex<Vec<MidiMsg>>, msgs: &[MidiMsg]) {
+    if !msgs.iter().any(live_input_message) {
+        return;
+    }
+    let mut queue = match queue.lock() {
+        Ok(queue) => queue,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    queue.extend(msgs.iter().copied().filter(live_input_message));
+    // A live run that stops draining must not grow the queue forever.
+    let excess = queue.len().saturating_sub(512);
+    if excess > 0 {
+        queue.drain(0..excess);
+    }
+}
+
 /// Spawn the MIDI-IN reader: open the port (or the first available), then drain it
-/// into the shared tap every 2 ms. Clock and transport messages are forwarded to the
-/// clock queue a `clock: "midi"` live run follows on the same port. Opening happens on
-/// the caller's thread so a dead port or a missing MIDI subsystem is the caller's `Err`.
+/// into the shared tap every 2 ms. The messages a live session acts on (clock,
+/// transport, notes and CCs) are forwarded to the queue a `clock: "midi"` live run
+/// follows on the same port. Opening happens on the caller's thread so a dead port or
+/// a missing MIDI subsystem is the caller's `Err`.
 fn spawn_cc_reader(
     inner: Arc<CcRuntimeInner>,
     port: Option<String>,
@@ -6400,28 +6446,9 @@ fn spawn_cc_reader(
                 if busy {
                     let before = thread_inner.tap.sequence();
                     thread_inner.tap.absorb_messages(&msgs);
-                    let clockish: Vec<MidiMsg> = msgs
-                        .iter()
-                        .copied()
-                        .filter(|msg| {
-                            matches!(
-                                msg,
-                                MidiMsg::Clock | MidiMsg::Start | MidiMsg::Continue | MidiMsg::Stop
-                            )
-                        })
-                        .collect();
-                    if !clockish.is_empty() {
-                        let mut queue = match clock_queue.lock() {
-                            Ok(queue) => queue,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        queue.extend(clockish);
-                        // A live run that stops draining must not grow the queue forever.
-                        let excess = queue.len().saturating_sub(512);
-                        if excess > 0 {
-                            queue.drain(0..excess);
-                        }
-                    }
+                    // Issue #70: forward clock/transport AND note/CC to a shared-port
+                    // live run, not only the clock the runner needs to follow the beat.
+                    forward_live_input(&clock_queue, &msgs);
                     if thread_inner.tap.sequence() != before {
                         runtime.on_cc();
                     }
@@ -12845,6 +12872,184 @@ mod tests {
             2,
             "the refused edit changed nothing"
         );
+        let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    }
+
+    /// A tiny `.owb` for issue #70: one 8-beat cue and two `param` trigger rows — CC 24
+    /// sets `warp.amount` 0.5 and note 70 sets `xform.rz` 45 — so a shared-port live run
+    /// that receives clock, CC and note records both moves.
+    fn shared_input_project(tag: &str) -> std::path::PathBuf {
+        let mut g = Graph::new();
+        let src = g.add_node(Node::new("src", "text").with_text("OWB"));
+        let fit = g.add_node(Node::new("fit", "fit").with_params(vec![0.08]));
+        let scan = g.add_node(Node::new("scan", "scan").with_params(vec![128.0]));
+        g.connect((src, 0), (fit, 0));
+        g.connect((fit, 0), (scan, 0));
+        let mut project = Project::new("shared-input-test");
+        project.bpm = 120.0;
+        project.oscillations = vec![owb_project::osc::Oscillation::new("a", g)];
+        project.cues = vec![Cue::new("a", 8.0, Transition::cut())];
+        project.triggers = vec![
+            Trigger::new(
+                TriggerOn::Cc(24),
+                TriggerAction::Param(ParamAction {
+                    id: "warp.amount".into(),
+                    value: Some(0.5),
+                    range: None,
+                    curve: owb_project::ParamCurve::Linear,
+                }),
+            ),
+            Trigger::new(
+                TriggerOn::Note(70),
+                TriggerAction::Param(ParamAction {
+                    id: "xform.rz".into(),
+                    value: Some(45.0),
+                    range: None,
+                    curve: owb_project::ParamCurve::Linear,
+                }),
+            ),
+        ];
+        let text = owb_project::to_project_json(&project).expect("the fixture is valid");
+        let dir = std::env::temp_dir().join(format!("owb-gui-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create the scratch dir");
+        let path = dir.join("shared.owb");
+        fs::write(&path, text).expect("write the fixture");
+        path
+    }
+
+    /// #70: the shared-port queue keeps clock/transport, note and CC messages and drops
+    /// the ones a live session ignores; it stays bounded at 512 (oldest dropped).
+    #[test]
+    fn issue_70_forward_live_input_keeps_clock_notes_and_cc() {
+        let queue = Mutex::new(Vec::new());
+        let batch = vec![
+            MidiMsg::Other(0xE0),
+            MidiMsg::Start,
+            MidiMsg::Clock,
+            MidiMsg::ControlChange {
+                channel: 0,
+                cc: 24,
+                value: 127,
+            },
+            MidiMsg::NoteOn {
+                channel: 0,
+                note: 70,
+                velocity: 100,
+            },
+            MidiMsg::NoteOff {
+                channel: 0,
+                note: 70,
+                velocity: 0,
+            },
+        ];
+        forward_live_input(&queue, &batch);
+        assert_eq!(
+            queue.lock().expect("queue").as_slice(),
+            &[
+                MidiMsg::Start,
+                MidiMsg::Clock,
+                MidiMsg::ControlChange {
+                    channel: 0,
+                    cc: 24,
+                    value: 127
+                },
+                MidiMsg::NoteOn {
+                    channel: 0,
+                    note: 70,
+                    velocity: 100
+                },
+                MidiMsg::NoteOff {
+                    channel: 0,
+                    note: 70,
+                    velocity: 0
+                },
+            ],
+            "CC and note are forwarded with the clock; Other is not"
+        );
+        forward_live_input(&queue, &vec![MidiMsg::Clock; 600]);
+        assert_eq!(queue.lock().expect("queue").len(), 512, "bounded queue");
+    }
+
+    /// #70: a `clock: "midi"` live run on the shared port follows the clock AND receives
+    /// CC/note trigger rows through `SharedClockPump` -> `Session::on_midi`, so both
+    /// `param` rows fire and the armed take records their moves.
+    #[test]
+    fn issue_70_shared_pump_delivers_clock_cc_and_note_to_the_live_session() {
+        let path = shared_input_project("shared-pump");
+        let text = path.to_str().expect("UTF-8").to_string();
+        let mut runner = LiveRunner::prepare(
+            &text,
+            &LiveOptions {
+                clock: Some("midi".to_string()),
+                quantise: Some("now".to_string()),
+                ..LiveOptions::default()
+            },
+        )
+        .expect("the fixture prepares");
+        let queue = Arc::new(Mutex::new(Vec::new()));
+        runner.midi = Some((
+            Box::new(SharedClockPump {
+                queue: Arc::clone(&queue),
+            }) as Box<dyn MidiPump>,
+            "shared".to_string(),
+        ));
+        let take = Arc::new(Mutex::new(TakeSlot::default()));
+        runner.take_out = Some(Arc::clone(&take));
+        runner.recording = true;
+
+        forward_live_input(&queue, &[MidiMsg::Start]);
+        runner.turn(0.0).expect("start turn");
+        let period = 60.0 / (120.0 * 24.0);
+        for k in 1..=48u64 {
+            forward_live_input(&queue, &[MidiMsg::Clock]);
+            runner.turn(k as f64 * period).expect("clock turn");
+        }
+        let status = runner.snapshot(48.0 * period, true, None);
+        assert!(status.playing, "the shared clock runs the transport");
+        assert!(
+            (status.beat - 2.0).abs() < 1e-3,
+            "48 ticks = 2 beats at 120 bpm, got {}",
+            status.beat
+        );
+
+        let now = 49.0 * period;
+        forward_live_input(
+            &queue,
+            &[MidiMsg::ControlChange {
+                channel: 0,
+                cc: 24,
+                value: 127,
+            }],
+        );
+        runner.turn(now).expect("cc turn");
+        forward_live_input(
+            &queue,
+            &[MidiMsg::NoteOn {
+                channel: 0,
+                note: 70,
+                velocity: 100,
+            }],
+        );
+        runner.turn(now + period).expect("note turn");
+        assert_eq!(
+            runner.show.param_value("warp.amount"),
+            Some(0.5),
+            "the CC row wrote warp.amount"
+        );
+        assert_eq!(
+            runner.show.param_value("xform.rz"),
+            Some(45.0),
+            "the note row wrote xform.rz"
+        );
+        let ids: Vec<&str> = runner.take.iter().map(|mv| mv.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["warp.amount", "xform.rz"],
+            "the armed take recorded both trigger moves"
+        );
+        let status = runner.snapshot(now + period, true, None);
+        assert_eq!(status.take_moves, 2, "{status:?}");
         let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
     }
 

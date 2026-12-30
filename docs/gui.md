@@ -313,7 +313,10 @@ rewrites it unchanged.
   and value follow the echo without writing the registry, and the moving edit uses fast-seek
   while CCs or OSC writes arrive with one exact replay 300 ms after the last one. Settings → **MIDI IN**
   enables the input and selects the port (`midi_ports`; `settings.json` `midiInEnabled` /
-  `midiInPort`). CC 20–23 are reserved for the mixer; a custom `.osc`/graph follows a CC on the
+  `midiInPort`). When that reader owns the same port a `clock: "midi"` live run follows, it
+  forwards clock/transport and note/CC messages to the live session (`SharedClockPump`,
+  issue #70), so mapped trigger rows still fire and the take records. CC 20–23 are reserved
+  for the mixer; a custom `.osc`/graph follows a CC on the
   audible thread and knob echo, not the preview frame rebuilder.
 - **Export PNG** (`E` / the nameplate key path): `pick_save_path {defaultName, extension:'png'}`
   then `save_rendered_png {path, frame}` with the shown frame index; on SEQ/Stage it exports the
