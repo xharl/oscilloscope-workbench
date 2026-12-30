@@ -390,7 +390,9 @@ the same plate vocabulary.
   Disarmed or not live, a click answers on the status strip and nothing moves; a mapped
   controller note/CC still fires its row either way — the arm only gates the UI's own button.
   The arm is live state (not document data) and is sent to the running transport with
-  `live_arm`, so the run refuses a disarmed fire on its own side too.
+  `live_arm`, so the run refuses a disarmed fire on its own side too. The bay re-renders when a
+  run starts or stops (issue #69), so ARM-then-live arms the scene jacks immediately (and stop
+  drops the armed look/role) without toggling ARM again.
 - **Go live** (`#seqGoLive`): guarded `GO LIVE` (`#wbLiveStart`, `G`), lamp `#seqLiveLamp`,
   `STOP` (`#wbLiveStop`). **Live config** (`#seqLivePanel`): `#wbDry`, `#wbClock`
   (`internal` / `midi`), `#wbMidiPort` + `#wbRefreshPorts`, `#wbOscPort` (0 = off), `#wbQuantise`
