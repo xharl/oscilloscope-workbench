@@ -225,6 +225,20 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **A MIDI-clock live run on the Settings MIDI-IN port got clock/transport only (issue #70)** —
+  when Settings → MIDI IN owned the port a `clock: "midi"` live run shared it through
+  `SharedClockPump`, but `spawn_cc_reader` only queued `Clock | Start | Continue | Stop`:
+  CC/note messages went to the Rack CC tap only, so a trigger row (`cc 27 -> motion.amp`,
+  a `scene` note) never fired and the take stayed empty. The reader now queues every message
+  a live `Session::on_midi` acts on — clock/transport, note-on/off and control change — via
+  `live_input_message` / `forward_live_input` (queue still bounded at 512, oldest dropped),
+  and `SharedClockPump` clears the pre-run backlog when a run attaches so stale input is not
+  replayed into the new run. Tests:
+  `issue_70_forward_live_input_keeps_clock_notes_and_cc` (filtering + 512 bound) and
+  `issue_70_shared_pump_delivers_clock_cc_and_note_to_the_live_session` (shared pump follows
+  48 clock ticks to beat 2.0, delivers CC 24 and note 70 to `Session::on_midi`, both `param`
+  rows fire and the armed take records both moves; RED-checked by restoring the old
+  clock-only filter — both fail). `docs/gui.md` MIDI IN paragraph updated.
 - **Exported MP4s are tagged limited-range BT.709 and the lookup tables are platform-pinned
   (issue #46)** — `pipeline::VideoPipe` streamed full-range RGB24/gray into
   `libx264 -pix_fmt yuv420p` with no colour metadata, so swscale converted with its default
