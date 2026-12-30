@@ -40,6 +40,10 @@ harness = false
 name = "motion"
 harness = false
 
+[[bench]]
+name = "order"
+harness = false
+
 [profile.bench]
 debug = true
 

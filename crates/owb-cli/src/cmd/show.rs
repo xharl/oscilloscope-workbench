@@ -2210,10 +2210,16 @@ mod tests {
             .filter(|(_, (a, b))| a != b)
             .map(|(index, _)| index)
             .collect();
+        // The click's 4 ms exponential decay (2 kHz, 0.9 amplitude) spills a tiny
+        // high-band reading into the *next* tap frame (frame 6), so the modulator latches
+        // a small margin there too; since #38 re-laid the scan samples those small margin
+        // differences cross a 16-bit quantisation boundary and frame 6 differs as well
+        // (on the old fixed gap layout it rounded to identical samples). Every other
+        // frame — before the click and from frame 7 on — is untouched.
         assert_eq!(
             differing,
-            vec![5],
-            "the tap frame of the click (frame 5) is the one frame the modulator moves"
+            vec![5, 6],
+            "the tap frames of the click (5) and its decay tail (6) are the frames the modulator moves"
         );
         // And the modulated frame is the one the click's high-band reading maps to: the
         // silence latched `fit.margin` to 0, the click latches it above 0.
