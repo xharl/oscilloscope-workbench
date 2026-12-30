@@ -238,6 +238,28 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
   30 ms; pre-fix immediate reply fails on `recording: true`) and
   `issue_71_runner_sync_replies_after_the_disarm` (real drain path publishes the take before
   the reply). `docs/gui.md` API table and take-recorder paragraph updated.
+- **A cue thumbnail reply that landed during playback painted the tile mid-transport (issue #72)**
+  — `pumpSeqThumbs` checked `playing`/live before starting a request but never re-checked after
+  the `await`, so a request launched just before Space returned during playback and called
+  `seqThumbApplyDom`. The reply is still stored in the cache, but the pump now returns without
+  painting while `wbp().playing || liveActive()`, and `seqThumbApplyCached` re-applies the
+  visible page's cached entries from the idle pump when the transport stops — so the tile turns
+  up after stop without a second request. Verified in headless Chromium against `app/web` with
+  the mock Tauri bridge (8/8 checks): a held `project_thumbnail` reply resolved during playback
+  leaves the tile dark, stop paints it from the cache with no new cue-0 request, and the page
+  fills to 9/9; the same probe on pre-fix `app/web/app.js` fails the dark-tile check (7/8).
+  `docs/gui.md` updated.
+- **An armed scene jack stayed dead after GO LIVE until ARM was toggled again (issue #69)** —
+  `renderSeqJackBay` applies `.is-armed`, `role=button`, `tabindex` and the Enter/Space handler
+  only when `trigArm && liveActive()`, and `updateWbLiveUi` never re-rendered the bay, so
+  ARM-then-GO-LIVE left the jack with the state it had while the run was off (a mouse click still
+  reached `live_fire` since #73, but the armed look, button role and keyboard path were missing).
+  `updateWbLiveUi` now tracks the last live-run state the bay was rendered for (`bayLive`) and
+  re-renders the bay only on the start/stop transition, not on every 15 Hz status poll. Verified
+  in headless Chromium against `app/web` with the mock Tauri bridge: ARM→GO LIVE arms the scene
+  jack immediately (class/role/tabindex/click/Enter), stop removes them, live→ARM also arms, and
+  a MutationObserver sees zero bay rebuilds over 600 ms of polling; the pre-fix `app/web/app.js`
+  fails the two armed-attribute/keyboard checks. `docs/gui.md` updated.
 - **Exported MP4s are tagged limited-range BT.709 and the lookup tables are platform-pinned
   (issue #46)** — `pipeline::VideoPipe` streamed full-range RGB24/gray into
   `libx264 -pix_fmt yuv420p` with no colour metadata, so swscale converted with its default

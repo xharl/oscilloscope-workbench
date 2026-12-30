@@ -390,7 +390,9 @@ the same plate vocabulary.
   Disarmed or not live, a click answers on the status strip and nothing moves; a mapped
   controller note/CC still fires its row either way — the arm only gates the UI's own button.
   The arm is live state (not document data) and is sent to the running transport with
-  `live_arm`, so the run refuses a disarmed fire on its own side too.
+  `live_arm`, so the run refuses a disarmed fire on its own side too. The bay re-renders when a
+  run starts or stops (issue #69), so ARM-then-live arms the scene jacks immediately (and stop
+  drops the armed look/role) without toggling ARM again.
 - **Go live** (`#seqGoLive`): guarded `GO LIVE` (`#wbLiveStart`, `G`), lamp `#seqLiveLamp`,
   `STOP` (`#wbLiveStop`). **Live config** (`#seqLivePanel`): `#wbDry`, `#wbClock`
   (`internal` / `midi`), `#wbMidiPort` + `#wbRefreshPorts`, `#wbOscPort` (0 = off), `#wbQuantise`
@@ -1083,7 +1085,9 @@ deleted only after every row had a new anchor.
 - **SEQ deck thumbnails** (issue #22) are rendered on demand for the visible nine-cue page at the
   Settings preview raster, one request at a time on the render worker, and deferred while the SEQ
   transport plays, a live run owns the transport or a cue edit is in flight — a freshly edited
-  page shows the dark glass tile until the worker is free. Each thumbnail is the cue's first
+  page shows the dark glass tile until the worker is free. A reply that was already in flight when
+  playback started is cached but left dark and painted from the cache once the transport stops
+  (issue #72). Each thumbnail is the cue's first
   settled frame (`startBeat + transitionBeats`, single exposure), so a `blend` / `morph` tile
   shows the cue itself, not its literal first frame (the outgoing cue at amount 0). A cue whose
   transition spans its whole length has no settled beat and shows its last frame. The cache is
