@@ -42,66 +42,14 @@ sheet, `MotionSpec`), the SEQ cue tiles are rendered thumbnails, and Rack play i
 ring fill with a reported `latencyMs`. See [docs/live.md](docs/live.md) for the show and the
 tap; roadmap in [ROADMAP.md](ROADMAP.md).
 
-## Download (beta)
+## Install
 
-Installers for the current beta are on the
-[Releases page](https://github.com/xharl/oscilloscope-workbench/releases) (prerelease):
-
-| platform | file | how to install |
-|---|---|---|
-| Windows x86_64 | `owb-0.3.0-beta.1-windows-x86_64-setup.exe` | Double-click and follow the wizard (per-user, no administrator prompt; Start Menu shortcut; uninstall from *Settings → Apps*). |
-| Linux x86_64, Debian/Ubuntu | `owb-0.3.0-beta.1-linux-x86_64.deb` | `sudo apt install ./owb-0.3.0-beta.1-linux-x86_64.deb` (apt pulls the WebKitGTK runtime). |
-| Linux x86_64, other distros | `owb-0.3.0-beta.1-linux-x86_64.AppImage` | `chmod +x owb-0.3.0-beta.1-linux-x86_64.AppImage && ./owb-0.3.0-beta.1-linux-x86_64.AppImage` (needs FUSE 2: `libfuse2` / `fuse2`). |
-
-The installers install the desktop app (`owb-gui`). The `owb` CLI ships in the portable archives,
-`owb-0.3.0-beta.1-linux-x86_64.tar.gz` and `owb-0.3.0-beta.1-windows-x86_64.zip` (CLI + GUI +
-licenses, nothing to install: extract and run). Every file has a `.sha256` checksum beside it.
-
-The Windows installer is **not code-signed**, so SmartScreen shows *Windows protected your PC*
-on first launch: *More info → Run anyway* — the `.sha256` beside the file proves it is the exact
-archive published here. The Windows build needs the WebView2 runtime; the installer fetches it
-only if the machine lacks it. The Linux `.deb` declares WebKitGTK 4.1 and GTK 3; the AppImage
-bundles them.
-
-```sh
-# Linux portable archive
-tar -xzf owb-0.3.0-beta.1-linux-x86_64.tar.gz && cd owb-0.3.0-beta.1-linux-x86_64
-sha256sum -c ../owb-0.3.0-beta.1-linux-x86_64.tar.gz.sha256
-./owb selftest
-./owb render --text HELLO --out /tmp/hello.png --wav /tmp/hello.wav
-./owb-gui
-```
-
-## Build from source
-
-Rust 1.80+ (`rust-toolchain.toml` pins stable). The optional GUI NDI output feature
-(`cd app/src-tauri && cargo build --release --features ndi`) pulls `grafton-ndi` and needs Rust
-1.88 plus the NDI 6 runtime installed at run time.
-
-```sh
-# Linux (Debian/Ubuntu)
-sudo apt-get install -y build-essential pkg-config libasound2-dev \
-  libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-  librsvg2-dev libsoup-3.0-dev
-
-cargo build --release -p owb-cli                      # -> target/release/owb
-cd app/src-tauri && cargo build --release             # -> target/release/owb-gui
-```
-
-No root? `scripts/alsa-dev.sh` extracts the ALSA dev headers into a user prefix and prints the
-`PKG_CONFIG_PATH` line to export (CLI only). On Windows (MSVC toolchain, Build Tools, WebView2):
-[docs/windows.md](docs/windows.md).
-
-**The gate** (what CI checks):
-
-```sh
-cargo fmt --all -- --check
-cargo test --workspace
-cargo test -p owb-control --features link
-cargo run -q -p owb-cli -- selftest
-cargo run -q -p owb-cli --example crt_profile -- --res 256 --reps 1 --quick
-( cd app/src-tauri && cargo test --no-fail-fast )
-```
+Prebuilt installers for the current beta — Windows setup `.exe`, Linux `.deb` and `.AppImage`,
+plus the portable archives that carry the `owb` CLI — are on the
+[Releases page](https://github.com/xharl/oscilloscope-workbench/releases). Packages, runtime
+requirements and the build-from-source gate: [docs/installation.md](docs/installation.md).
+First frame, your own artwork, a timeline and the desktop app: [docs/getting-started.md](docs/getting-started.md).
+Every subcommand, its flags and worked examples: [docs/cli.md](docs/cli.md).
 
 ## What it does
 
@@ -154,34 +102,6 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
   6 `verb`), validation, layered precedence resolver, CC-learn map — the Rack, the CLI and the
   live session all read it.
 
-## Command line
-
-```sh
-owb selftest --golden tests/golden/sim
-owb render --text HELLO --out /tmp/hello.png --wav /tmp/hello.wav
-owb convert star.svg --out star.png --wav star.wav                 # any importer, one step
-owb osc render demo.osc --out osc.png --wav osc.wav                # one oscillation
-owb project render demo.owb --out beat.png --wav show.wav --beat 10
-owb project play demo.owb --music bed.wav                          # live shape + music bed
-owb show demo.owb --dry --out show.png --control show.jsonl        # headless show
-owb scope demo.owb --port 8099                                     # live preview, http://127.0.0.1:8099/
-owb play /tmp/hello.wav                                            # -> default ALSA/WASAPI device
-owb view /tmp/hello.wav                                            # live CRT preview over HTTP
-owb sim /tmp/hello.wav --out /tmp/hello-sim.png
-owb run project.json --frames 4 --out /tmp/frames --wav /tmp/p.wav
-owb bench --frames 10
-```
-
-`tests/data/showcase/showcase.owb` is a 9-cue / 68-beat project to try, and
-`examples/owb-showcase/owb-showcase.owb` is the flagship 17-cue / 292-beat demo (all five
-profiles, every importer and motion preset — see its [README](examples/owb-showcase/README.md)).
-`render` takes `--profile`, `--fs`, `--fps`, `--frames`, `--video out.mp4`, `--look` and
-repeatable `--param id=value`; `show` adds `--clock internal|midi`, `--bpm`, `--length <bars>`,
-`--events <note script>`, `--tap <wav>`, `--control <jsonl>`; `scope` and `view` serve an HTTP
-preview (`/`, `/stream.mjpg`, `/frame.jpg`). Formats, flags and engine semantics:
-[`docs/project.md`](docs/project.md), [`docs/live.md`](docs/live.md),
-[`docs/crt-display.md`](docs/crt-display.md); `--help` on any subcommand prints the full usage.
-
 ## Live surfaces
 
 | piece | what it is | reference |
@@ -192,18 +112,20 @@ preview (`/`, `/stream.mjpg`, `/frame.jpg`). Formats, flags and engine semantics
 | standalone preview | `owb scope <file.owb>` — HTTP MJPEG of the running show on the internal clock | [`docs/live.md`](docs/live.md) §Standalone preview |
 | mixer | `owb project play --music` / the GUI live run sum the shape timeline with a stereo bed; the Rack's G MIXER applies the same `mix_into` to channel A × channel B | [`docs/mix.md`](docs/mix.md) |
 
+Two sample documents ship with the repo: `tests/data/showcase/showcase.owb` (9 cues, 68 beats)
+and the flagship `examples/owb-showcase/owb-showcase.owb` (17 cues, 292 beats — every
+importer, profile and motion preset; see its [README](examples/owb-showcase/README.md)).
+
 The CLAP plugins (`owb-instrument`, `owb-show-plug`, `owb-mix-plug`, `owb-plug`) were retired and
 their crates removed (#18). DAW control is protocol-level: MIDI CC bindings, OSC
 (`/owb/session/*`, `/owb/param/*`), MIDI clock and audio in/out.
 
 ## Desktop GUI
 
-```sh
-cd app/src-tauri && cargo run --release
-```
-
-The Tauri v2 app is a zero-build static frontend (`app/web/`) over a Rust engine backend
-(`app/src-tauri/`, 57 commands). Three surfaces share the M1 TEK-2400 plate: **Rack** (the
+The Tauri v2 app runs from the installers ([docs/installation.md](docs/installation.md)) or from
+a source checkout (`cd app/src-tauri && cargo run --release`). It is a zero-build static
+frontend (`app/web/`) over a Rust engine backend (`app/src-tauri/`, 57 commands). Three
+surfaces share the M1 TEK-2400 plate: **Rack** (the
 instrument — panels A SOURCE, B SHAPE, C MOTION with the Motion Tracks sheet, D SCAN, E SCREEN ·
 LOOK, F OUTPUT, G MIXER around the CRT), **Sequencer (SEQ)** (the `.owb` deck: cue field, scene
 signal and look, triggers / jack bay, take recorder, Go live, live config, sequence deck with
@@ -252,6 +174,9 @@ and test helpers; `examples/` the showcase demo and the legacy-document fixture.
 
 ## Docs
 
+- [docs/cli.md](docs/cli.md) — the `owb` command line: every subcommand, its options and worked examples.
+- [docs/getting-started.md](docs/getting-started.md) — install check, first frame, `owb convert` on your own files, a `.owb` timeline, the live preview and the desktop app.
+- [docs/installation.md](docs/installation.md) — prebuilt packages and what each installs, checksums, runtime requirements, build from source, the CI gate.
 - [docs/gui.md](docs/gui.md) — desktop GUI: Rack / Sequencer (SEQ) / Stage, the mixer and MIDI CC learn, the sheets, edit classes and fast seek, the keyboard map, the full Tauri command contract, measured perf numbers, known limits.
 - [docs/live.md](docs/live.md) — live surfaces: the audio tap and its acceptance table, 3D geometry / morph / motion, `--param`, the `owb scope` standalone preview.
 - [docs/project.md](docs/project.md) — `.osc` / `.owb` document formats, the project engine, scenes and triggers, the runtimes, the `owb show` CLI, OSC paths.
