@@ -227,6 +227,9 @@
       // ── control recording + jack bay (#24): the bay's arm, the take the recorder
       // published on disarm (empty until then) ──
       trigArm: false,
+      // The bay's live-run state the DOM was last rendered for (#69): arm-then-live
+      // must re-render the scene jacks once the transport starts (and back on stop).
+      bayLive: false,
       take: [],
     },
   };
@@ -8211,6 +8214,14 @@
   function updateWbLiveUi() {
     const status = wbp().live;
     const running = Boolean(status && status.running);
+    // The jack bay's armed look and click role depend on both ARM and a live run
+    // (#69): a run starting/stopping changes what the scene jacks are, so re-render
+    // the bay on that transition only — this runs at the 15 Hz poll, and a rebuild
+    // each tick would drop focus and flicker the jacks.
+    if (wbp().bayLive !== running) {
+      wbp().bayLive = running;
+      renderSeqJackBay();
+    }
     const line = $('#wbLiveState');
     if (line) {
       if (running) {
