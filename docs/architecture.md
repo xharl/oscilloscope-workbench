@@ -59,8 +59,14 @@ Rule: **the audio callback is a jukebox, not a synth.** All DSP state lives in t
 the callback copies, ramps, limits, writes.
 
 One builder, one frame stream: the preview and the audio sink are two consumers of the same
-frames. (The live Rack currently renders the graph twice, one producer per consumer, with two
-tubes that can disagree — a defect against this contract, #36.)
+frames. The **frame bus** (`owb_project::FrameBus`, issue #36) is that stream: the audio thread
+— the Rack play thread (`rack_play::RackRunner`) or the live show thread (`LiveRunner`) — renders
+the frame, mixes channel B into it and publishes the post-mix block it feeds the DAC (`xy`, `n`,
+the frame index, the gains echo and the beat). The sink is the exact consumer (it blocks for ring
+room), the preview and the Stage read the newest block latest-wins through the surface's own tube
+(`Engine::preview_live_frame`, `Engine::project_live_frame`) and neither re-evaluates the graph or
+the document for the picture; a recorder is the bus's append consumer (`next_after`/
+`wait_next`). A preview that cannot keep up drops blocks — the sound never does.
 
 ## 4. Core data model
 

@@ -226,13 +226,18 @@ rewrites it unchanged.
   appends `· <fs> device (<requestedFs> requested)` (#39) —, `muted`, or `preview only — <error>`;
   the device name, underruns and any rejected-update error ride the line's title and
   `rack_play_status`). The mix block is saved with the `.osc`, applied by the Rack play thread
-  and the offline Rack render, and `source = stream` is captured live (`owb-audio::capture`)
-  with the playing preview drawing the play thread's last mixed frame (`liveFrames` on the
-  preview snapshot → `Engine::preview_live_frame`). The oscillation's `tap_modulators`
+  and the offline Rack render, and `source = stream` is captured live (`owb-audio::capture`).
+  **One frame bus (issue #36):** while the play thread runs it is the picture's producer — every
+  frame's post-mix block (`xy` = the slice the sink is fed, `n`, the frame index, the gains echo
+  and the beat) is published on `RackPlayHandle`'s `FrameBus`, and the preview snapshot's
+  `liveFrames` makes the preview thread draw the newest block (`Engine::preview_live_frame`)
+  through the Rack's own tube instead of evaluating the graph a second time. Latest-wins: a tick
+  with no new block sends nothing, a failed start (a custom graph, a dead device) leaves
+  `liveFrames` off and the preview on its own graph render. The oscillation's `tap_modulators`
   (issue #25) ride on the request (`RackRequest.tapModulators`) and are latched by the play
   thread from channel B — they are authored in the `.osc`/`.owb`, there is no Rack control for
-  them — and a `file` bed with a non-empty list turns `liveFrames` on too: only the play
-  thread's frames carry the latched values.
+  them — and because the preview draws the play thread's own frames, the latched values show
+  while a bed with modulators plays.
 - **CRT** (`#rackCrtSlot`): the bezel, `#scopeScreen` (`.screen-empty` with the `.boot-ring`
   spinner until the first frame sets `.has-frame`), `#scopeCanvas` (raw RGBA preview), the
   paused PNG path `#scopeImg`, OSD spans (`#osdChannel`, `#osdRes`, `#osdFrame`, `#osdProfile`,
@@ -712,7 +717,7 @@ unchanged, the other 28 are additive.
 | `live_take` | no args → `AutoMove { sample, id, value }[]`: the last finished take (empty until a `live_record` disarm publishes one). |
 | `live_ports` | no args → host MIDI input port names (`[]` when none). |
 | `live_devices` | no args → `LiveDevice { id, name, isDefault }[]` (output devices). |
-| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, stage, rack?, path?, project? }`; `stage` is true while the Stage view is up and forwards each frame to the Stage output sink (a no-op unless built with `ndi`). Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
+| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, stage, rack?, path?, project? }`; `stage` is true while the Stage view is up and forwards each frame to the Stage output sink (a no-op unless built with `ndi`). `liveFrames` (issue #36) makes the loop tick on the audio thread's frame bus — the Rack play thread's while it runs, the live show's while a live run is active — and draw the newest published post-mix block latest-wins through the surface's own tube instead of evaluating the graph/document; a tick with no new block sends nothing. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
 | `preview_update` | `{ req: PreviewRequest }` → `()` (Rust `cc_preview_update`, renamed). Replaces the preview snapshot and remembers the Rack snapshot for the CC watcher; no channel argument. |
 | `preview_stop` | no args → `Result<(), String>`; stops the preview thread. |
 | `preview_ack` | `{ frame }` → `()`; acknowledges the drawn frame so the preview pacing releases the next frame. |
@@ -748,12 +753,21 @@ saved `audioOutputDevice` setting when left on `default output`.
 
 - **Threading.** The run lives on its own `owb-live` thread; `cpal::Stream` is not `Send`, so the
   sink is opened and written there. The render worker never waits on a device. The thread
-  publishes a snapshot after every frame; the frontend polls `live_status` at ~15 Hz and renders
-  the reported beat. The loop is paced to the frame period (`n / 96000` s); while there is no
-  beat (stopped or MIDI clock not locked) a silence frame keeps the device fed.
+  publishes a snapshot after every frame; the frontend polls `live_status` at ~15 Hz for the
+  readouts (beat, cue, counters) — the **picture** is the frame bus. The loop is paced to the
+  frame period (`n / 96000` s); while there is no beat (stopped or MIDI clock not locked) a
+  silence frame keeps the device fed.
 - **Frame stream.** Each frame is `ProjectEngine::frame_at(beat)` from the session's own engine,
   with the project's own `samples_per_frame`. The preview is bounded by the 8192 samples/frame
   ceiling; no project in `tests/data` exceeds it.
+- **One frame bus (issue #36).** Every turn publishes the post-mix block it feeds the sink on
+  the show's `FrameBus`: `xy` (document mixer + music bed already summed), `n`, the frame index,
+  the gains echo (`[shape_x, shape_y, music_l, music_r]`) and the frame's own beat; a silence
+  frame publishes the zeroed block. The SEQ/Stage preview snapshot carries `liveFrames: true`
+  while a run is active, so the preview thread draws the newest block latest-wins through the
+  document's own tube (`Engine::project_live_frame` — no `frame_at`, no bed read, no second
+  tube) and the Stage output forwards the same frame. The bus is cleared when the run ends and
+  its `seq` never recycles, so the preview's cursor stays meaningful across runs.
 - **MIDI clock.** `clock:"midi"` opens `MidirSource` (a dead port errors listing the ports the
   host heard) and drains it non-blocking every turn; messages go to `Session::on_midi`, so
   `Start`/`Continue`/`Stop`/`Clock` drive the follower (24 ppqn, lock after 24 ticks) and

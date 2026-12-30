@@ -782,6 +782,14 @@
     return Number.isFinite(n) ? n : undefined;
   }
 
+  // The Rack's audible play thread is the picture's producer (issue #36): while it runs
+  // the preview draws the thread's published post-mix block instead of evaluating the
+  // graph a second time. A refused start (custom graph, dead device) leaves the preview
+  // on its own graph render, so the flag follows the thread's running state.
+  function rackLiveFrames() {
+    return Boolean(state.playing && state.rackPlay && state.rackPlay.running);
+  }
+
   // The current preview snapshot for `surface` (see `PreviewRequest` in preview.rs).
   // The nested request is the existing command request shape: `RenderRequest` for the
   // Rack, `ProjectRenderRequest` for the Show timeline.
@@ -800,15 +808,10 @@
       values: { ...state.paramValues },
       hasB: state.mix.source === 'file' || state.mix.source === 'stream',
       mute: Boolean(state.mix.mute),
-      // Captured-frame preview (issue #11): a playing Rack with a stream source draws
-      // the play thread's last mixed frame instead of re-evaluating the graph. A file bed
-      // with tap modulators draws the play thread's frame too: only those frames carry
-      // the latched modulator values (`Oscillation.tap_modulators`).
-      liveFrames:
-        surface === 'rack' &&
-        playing &&
-        (state.mix.source === 'stream' ||
-          (state.mix.source === 'file' && (state.tapModulators || []).length > 0)),
+      // One frame bus (issue #36): the preview draws the audio thread's published
+      // post-mix block — the Rack play thread's while it runs, the live show's while a
+      // live run is active — instead of evaluating the graph/document a second time.
+      liveFrames: surface === 'rack' ? rackLiveFrames() : liveActive(),
       // LOOP off: the preview thread stops on the last frame instead of wrapping it
       // behind the front end's back (the project surface loops from its document).
       loopPlay: surface === 'rack' ? Boolean(state.loop) : true,
@@ -1140,6 +1143,9 @@
       rp.status = status || null;
       if (status && typeof status.muted === 'boolean') rp.muted = status.muted;
       updateRackAudioLine();
+      // The thread is now the picture's producer: hand the preview a live-frames
+      // snapshot so it draws the published block instead of the graph (issue #36).
+      pushPlayingState('rack');
       scheduleRackPlayPoll(gen);
     } catch (err) {
       if (gen !== rp.gen) return;
@@ -1195,11 +1201,14 @@
     if (!status || typeof status !== 'object') return;
     if (status.running === false) {
       // The thread ended by itself (an error or a device that went away): the preview
-      // keeps its own timer and the line carries the reason.
+      // keeps its own timer and the line carries the reason. With the bus gone the
+      // preview goes back to the graph render (issue #36).
+      const wasLive = rackLiveFrames();
       rp.running = false;
       rp.status = status;
       rp.error = status.error || 'audio stopped';
       updateRackAudioLine();
+      if (wasLive) pushPlayingState('rack');
       return;
     }
     rp.status = status;
@@ -1210,8 +1219,9 @@
     updateRackAudioLine();
     // The playing preview follows the thread's frame: keep it on the frame the play
     // thread last rendered (a drift of a frame or two from the preview's own grid is
-    // corrected here).
-    if (state.playing && pv.active && pv.surface === 'rack') {
+    // corrected here). While the bus feeds the preview its frames are the thread's own,
+    // so there is nothing to correct (issue #36).
+    if (state.playing && pv.active && pv.surface === 'rack' && !rackLiveFrames()) {
       const shown = pv.lastHeader && pv.lastHeader.surface === 'rack'
         ? Number(pv.lastHeader.frame) : -1;
       if (shown !== frame) queuePreviewUpdate(buildPreviewSnapshot('rack'));
@@ -8150,15 +8160,10 @@
       previewResolution: wbp().playing || live ? Math.min(raster, 256) : null,
       reset: Boolean(reset),
     };
-    // Live with a music bed: the pane draws the post-mix signal — the same bed slice
-    // (frame k = the live frame counter − 1) the device was fed.
-    const ls = live ? wbp().live : null;
-    if (ls && ls.music) {
-      req.music = ls.music;
-      if (ls.mixShape) req.mixShape = ls.mixShape;
-      if (ls.mixMusic) req.mixMusic = ls.mixMusic;
-      req.mixFrame = Math.max(0, Math.round(Number(ls.frames) || 0) - 1);
-    }
+    // While a live run is active the pane draws the show's published post-mix block
+    // (`PreviewRequest.liveFrames`, issue #36): the request carries no music bed, because
+    // the live thread already evaluated the document and summed the bed — the preview
+    // never re-derives a slice of it. The snapshot's `beat` only seeds a paused frame.
     // Screen-class scene look overrides ride the existing `project_render`
     // override fields for a cue with no scene (a scene's look is in the document and
     // the frame renderer resolves it through `Project::appearance_at`).
@@ -8597,6 +8602,9 @@
       }
       hideError();
       updateWbLiveUi();
+      // The live thread is now the picture's producer (issue #36): the preview draws
+      // the show's published post-mix block from its frame bus.
+      await renderProjectFrame(true);
       wbMsg(
         `live: ${status.dry ? 'dry run (no device)' : 'audio device'}, ${status.clock} clock` +
           `${status.midiPort ? ` (${status.midiPort})` : ''}` +
@@ -8688,7 +8696,9 @@
       wbp().liveFrames = frames;
       wbp().beat = Number(status.beat) || 0;
       setProjectBeatUi();
-      renderProjectFrame(false);
+      // The picture is the live thread's published post-mix block (issue #36): the
+      // preview thread draws it latest-wins from the show's frame bus, so the poll only
+      // moves the readouts. Nothing is re-evaluated for the picture here.
     }
     wbp().liveTimer = setTimeout(() => wbLivePoll(gen), 66);
   }

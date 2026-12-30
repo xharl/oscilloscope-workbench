@@ -47,9 +47,9 @@ use owb_project::rack::{RackMix, RackSource};
 use owb_project::{
     apply_cc_overrides, automation_sample, check_imports, parse_project, prepare_project,
     resolve_import_paths, resolve_mix_paths, to_project_json, validate_cc_bindings, AutoMove,
-    CcBinding, Cue, Ease, MixLaw, MixSource, MotionPreset, MotionSpec, MotionTrack, OscLook,
-    OscMix, Project, ProjectEngine, Quantise, ShowClock, ShowRuntime, Transition, TransitionKind,
-    Trigger, TriggerAction,
+    CcBinding, Cue, Ease, FrameBlock, FrameBus, MixLaw, MixSource, MotionPreset, MotionSpec,
+    MotionTrack, OscLook, OscMix, Project, ProjectEngine, Quantise, ShowClock, ShowRuntime,
+    Transition, TransitionKind, Trigger, TriggerAction,
 };
 use owb_sim::{Coupling, CrtLook, CrtScratch, CrtTables, ScopeProfile, ScopeSim};
 
@@ -228,12 +228,6 @@ pub struct Engine {
     /// MIDI CC runtime shared with the app's MIDI-IN input and the preview/play threads;
     /// `None` in tests and whenever no MIDI input is configured.
     cc: Option<CcRuntime>,
-    /// Dedicated scope + RGB scratch for the live captured-frame preview
-    /// (`PreviewJob::RackLive`, issue #11): the play thread's stream frame is rasterised
-    /// through the scope look without touching the graph simulator's replay state.
-    live_sim: Option<owb_sim::ScopeSim>,
-    live_sim_key: Option<crate::preview::LiveSimKey>,
-    live_rgb: Vec<u8>,
     /// Fast-seek replay window cap in frames (issue #22, Settings **Replay tail**):
     /// `None` = [`DEFAULT_SEEK_TAIL`]; set through `Job::ReplayPolicy` from the saved
     /// settings. Applies only where `fast_seek` is already on; the exact path is unchanged.
@@ -1349,6 +1343,7 @@ struct PreviewState {
     sim: Option<ScopeSim>,
     key: Option<ProjectTubeKey>,
     deposited_beat: Option<f64>,
+    live_frame: Option<u64>,
     image: Vec<u8>,
     is_rgb: bool,
     res: u32,
@@ -1502,6 +1497,10 @@ struct ProjectSession {
     /// The beat whose frame is currently deposited in `sim` (a re-render of the same
     /// beat composites the cached energy instead of exposing the frame twice).
     deposited_beat: Option<f64>,
+    /// The frame index of the last live block deposited in `sim` (issue #36): the tube
+    /// resets at the start of a live run or when the producer rewinds, the way the graph
+    /// path resets on a rewind.
+    live_frame: Option<u64>,
 }
 
 /// What a project tube was built for. The look's **physics** is in the key (the phosphor
@@ -1572,6 +1571,7 @@ impl ProjectSession {
             sim: None,
             key: None,
             deposited_beat: None,
+            live_frame: None,
         })
     }
 
@@ -1942,13 +1942,11 @@ impl Engine {
         self.last_res = 0;
         self.last_image_frame = None;
         self.last_preview_downsampled = false;
-        self.live_sim = None;
-        self.live_sim_key = None;
-        self.live_rgb.clear();
         if let Some(session) = self.project.as_mut() {
             session.sim = None;
             session.key = None;
             session.deposited_beat = None;
+            session.live_frame = None;
         }
     }
 
@@ -3386,6 +3384,46 @@ impl Engine {
         &mut self,
         req: &ProjectRenderRequest,
     ) -> Result<(Vec<u8>, ProjectFrameMeta), String> {
+        self.project_frame_from(req, None)
+    }
+
+    /// The live show's published post-mix block (issue #36): deposit the block's `xy`
+    /// in the document's own tube — the frame the live thread fed the DAC — instead of
+    /// evaluating `frame_at(beat)` and summing the bed a second time. The block's beat
+    /// is the frame's own playhead, not the request's (the UI polls the status at 15 Hz).
+    pub fn project_live_frame(
+        &mut self,
+        block: &FrameBlock,
+        req: &ProjectRenderRequest,
+    ) -> Result<(Vec<u8>, ProjectFrameMeta), String> {
+        if !block.is_complete() {
+            return Err(format!(
+                "live frame needs {} samples for {} frames, got {}",
+                block.samples(),
+                block.n,
+                block.xy.len()
+            ));
+        }
+        let mut req = req.clone();
+        req.beat = block.beat;
+        // The tube resets at the start of a run (frame 0) or when the producer rewinds.
+        // The request's own `reset` is the paused-preview flag: a live snapshot carrying
+        // it would wipe the phosphor on every frame.
+        req.reset = match self.project.as_ref().map(|session| session.live_frame) {
+            Some(Some(last)) => block.frame <= last,
+            _ => true,
+        };
+        let frame = Frame::from_xy(block.frame, block.n, block.xy[..block.samples()].to_vec());
+        self.project_frame_from(&req, Some((&frame, block.gains)))
+    }
+
+    /// The project frame for `req`, from the engine's own evaluation (`live: None`) or
+    /// from a post-mix block the audio thread already built (`Some((frame, gains))`).
+    fn project_frame_from(
+        &mut self,
+        req: &ProjectRenderRequest,
+        live: Option<(&Frame, [f32; 4])>,
+    ) -> Result<(Vec<u8>, ProjectFrameMeta), String> {
         let total_start = Instant::now();
         if !req.beat.is_finite() {
             return Err(format!("beat must be finite, got {}", req.beat));
@@ -3470,16 +3508,24 @@ impl Engine {
                 })?,
         };
 
-        // 1. The frame, from the project engine (the CLI's oracle for the same beat).
-        let t_eval = Instant::now();
-        let mut frame = session.engine.frame_at(req.beat)?;
-        let eval_ms = t_eval.elapsed().as_secs_f64() * 1000.0;
+        // 1. The frame, from the project engine (the CLI's oracle for the same beat) —
+        // or the post-mix block the live thread published (issue #36): the producer
+        // already evaluated the document and mixed the bed, so nothing is re-evaluated.
+        let (mut frame, eval_ms) = match live {
+            Some((frame, _)) => (frame.clone(), 0.0),
+            None => {
+                let t_eval = Instant::now();
+                let frame = session.engine.frame_at(req.beat)?;
+                (frame, t_eval.elapsed().as_secs_f64() * 1000.0)
+            }
+        };
 
         // 1b. The music bed (`music`): the preview draws the post-mix signal. Frame k takes
         // bed samples k·n .. k·n+n with the live runner's own index (`mixFrame` = the live
         // frame count − 1), so the picture is the pair the device was fed; a scrubbed beat
         // with no live index falls back to floor(beat / bpf), bpf = n/LIVE_FS·bpm/60.
-        if let Some(path) = req.music.as_deref() {
+        if live.is_none() {
+            if let Some(path) = req.music.as_deref() {
             let gains = owb_dsp::mix::MixGains::new(
                 req.mix_shape.unwrap_or([1.0, 1.0]),
                 req.mix_music.unwrap_or([1.0, 1.0]),
@@ -3492,6 +3538,7 @@ impl Engine {
             };
             let bed = music_bed_for(music_bed, path)?;
             owb_dsp::mix::mix_into(&mut frame.xy, bed.frame(k, frame.n), gains);
+            }
         }
 
         // 2. The tube: the cue's look, the project's profile, the request's overrides.
@@ -3555,6 +3602,10 @@ impl Engine {
         };
         let crt_ms = t_crt.elapsed().as_secs_f64() * 1000.0;
         session.deposited_beat = Some(req.beat);
+        session.live_frame = match live {
+            Some((frame, _)) => Some(frame.index),
+            None => None,
+        };
 
         // Remember the project frame in the export slots `save_rendered_png` reads: on the
         // Show surface the export must write the frame the user is looking at, not the
@@ -3602,11 +3653,12 @@ impl Engine {
             transition_amount: pos.amount(cue.transition.ease),
             outgoing_cue: pos.outgoing,
             // The document mixer gains the cue's oscillation applied (the request-carried
-            // show bed path is reported from its own pairs instead).
-            gains: if req.music.is_some() {
-                None
-            } else {
-                Some(session.engine.last_mix_gains())
+            // show bed path is reported from its own pairs instead); a live block echoes
+            // the gains the audio thread actually applied.
+            gains: match live {
+                Some((_, echo)) => Some(echo),
+                None if req.music.is_some() => None,
+                None => Some(session.engine.last_mix_gains()),
             },
         };
         Ok((image, meta))
@@ -3708,18 +3760,20 @@ impl Engine {
     /// Swap the open document's preview tube and the Rack export slots out of the engine
     /// so a thumbnail render on a throwaway tube cannot disturb them (issue #22).
     fn take_preview_state(&mut self) -> PreviewState {
-        let (sim, key, deposited_beat) = match self.project.as_mut() {
+        let (sim, key, deposited_beat, live_frame) = match self.project.as_mut() {
             Some(session) => (
                 session.sim.take(),
                 session.key.take(),
                 session.deposited_beat.take(),
+                session.live_frame.take(),
             ),
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
         PreviewState {
             sim,
             key,
             deposited_beat,
+            live_frame,
             image: std::mem::take(&mut self.last_image),
             is_rgb: self.last_image_is_rgb,
             res: self.last_res,
@@ -3735,6 +3789,7 @@ impl Engine {
             session.sim = saved.sim;
             session.key = saved.key;
             session.deposited_beat = saved.deposited_beat;
+            session.live_frame = saved.live_frame;
         }
         self.last_image = saved.image;
         self.last_image_is_rgb = saved.is_rgb;
@@ -4147,6 +4202,9 @@ struct LiveRunner {
     tap: Option<owb_react::TapPump>,
     /// Tap frames the music bed delivered so far (panel / tests).
     tap_frames: u64,
+    /// The frame bus: every turn's post-mix frame (the slice the sink gets) is published
+    /// here for the preview and the Stage (issue #36). `None` in the host-free tests.
+    bus: Option<FrameBus>,
 }
 
 impl LiveRunner {
@@ -4302,6 +4360,7 @@ impl LiveRunner {
             take_out: None,
             tap,
             tap_frames: 0,
+            bus: None,
         })
     }
 
@@ -4401,6 +4460,11 @@ impl LiveRunner {
     /// Attach the command channel the workbench posts the desk's buttons to.
     fn set_commands(&mut self, commands: mpsc::Receiver<LiveCommand>) {
         self.commands = Some(commands);
+    }
+
+    /// Attach the frame bus the run publishes its post-mix frames on (issue #36).
+    fn set_bus(&mut self, bus: FrameBus) {
+        self.bus = Some(bus);
     }
 
     /// Publish a finished take for `live_take` (bumping the take counter).
@@ -4546,6 +4610,32 @@ impl LiveRunner {
         if let Some(bed) = &self.music {
             let target = frame.get_or_insert_with(|| Frame::new(0, self.n));
             owb_dsp::mix::mix_into(&mut target.xy, bed.frame(self.frames, self.n), self.mix_gains);
+        }
+        // The post-mix frame the device is fed goes on the frame bus (issue #36): the
+        // preview and the Stage draw this block instead of evaluating the document at the
+        // polled beat. With no beat the block is the zeroed frame the thread writes to the
+        // sink (the same `n`, so the tube draws the flat trace).
+        if let Some(bus) = &self.bus {
+            let beat = match self.show.beat_now(now_secs) {
+                Ok(Some(beat)) => beat,
+                _ => self.last_beat,
+            };
+            let (n, xy) = match &frame {
+                Some(f) => (f.n, f.xy.clone()),
+                None => (self.n, vec![0.0; self.n as usize * 2]),
+            };
+            let echo = if self.music.is_some() {
+                [
+                    self.mix_gains.shape[0],
+                    self.mix_gains.shape[1],
+                    self.mix_gains.music[0],
+                    self.mix_gains.music[1],
+                ]
+            } else {
+                // No channel B: the shape plays at unity, the music pair is silent.
+                [1.0, 1.0, 0.0, 0.0]
+            };
+            bus.publish(FrameBlock::new(self.frames, n, LIVE_FS, xy, echo, beat));
         }
         // The take records after the frame it belongs to: the beat the desk heard is the one
         // the move is stamped with (absolute time, so asking twice changes nothing).
@@ -4748,15 +4838,19 @@ struct LiveShared {
     commands: Mutex<Option<mpsc::Sender<LiveCommand>>>,
     /// The last finished take, read by `live_take`.
     take: Arc<Mutex<TakeSlot>>,
+    /// The show's frame bus (issue #36): the live thread publishes the post-mix block
+    /// the sink is fed, the preview reads it latest-wins.
+    frames: FrameBus,
 }
 
 impl LiveShared {
-    fn new() -> Self {
+    fn new(frames: FrameBus) -> Self {
         Self {
             stop: AtomicBool::new(false),
             status: Mutex::new(LiveStatus::default()),
             commands: Mutex::new(None),
             take: Arc::new(Mutex::new(TakeSlot::default())),
+            frames,
         }
     }
 
@@ -4866,6 +4960,11 @@ fn live_thread(
         Some(sink)
     };
 
+    // The show's frame bus (issue #36): a previous run's blocks are gone, and this run's
+    // turns publish the post-mix frame the sink is fed for the preview to draw.
+    let bus = shared.frames.clone();
+    bus.clear();
+    runner.set_bus(bus.clone());
     // The desk's buttons: the channel is created here, its sender published to the handle,
     // and the take slot shared so `live_take` reads what the recorder publishes.
     let (command_tx, command_rx) = mpsc::channel();
@@ -5002,6 +5101,7 @@ fn live_thread(
     };
     let final_status = runner.snapshot(now, false, error);
     publish_live_status(&shared, final_status);
+    bus.clear();
 }
 
 /// The app's one live transport. `live_start` refuses a second run by stopping the
@@ -5013,6 +5113,10 @@ pub struct LiveHandle {
     /// The app's MIDI CC runtime: a `clock: "midi"` run follows the port its reader
     /// already opened instead of opening the device twice.
     cc: Option<CcRuntime>,
+    /// The show's one frame bus: every run publishes its post-mix frames here and the
+    /// preview handle reads it (issue #36). One bus across runs so the preview's seq
+    /// cursor stays meaningful (the bus never recycles a seq).
+    frames: FrameBus,
 }
 
 #[derive(Default)]
@@ -5031,7 +5135,13 @@ impl LiveHandle {
         Self {
             slot: Arc::new(Mutex::new(LiveSlot::default())),
             cc,
+            frames: FrameBus::new(),
         }
+    }
+
+    /// The show's frame bus, shared with the preview handle (issue #36).
+    pub fn frame_bus(&self) -> FrameBus {
+        self.frames.clone()
     }
 
     /// Start a run and return its first snapshot. Blocks until the thread has opened
@@ -5040,7 +5150,7 @@ impl LiveHandle {
     /// back as this call's error instead of a run that silently plays nothing.
     fn start(&self, path: String, options: LiveOptions) -> Result<LiveStatus, String> {
         self.stop();
-        let shared = Arc::new(LiveShared::new());
+        let shared = Arc::new(LiveShared::new(self.frames.clone()));
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
         let thread_cc = self.cc.clone();
@@ -6844,10 +6954,13 @@ pub fn run() {
     let boot_tx = engine.sender().ok();
     let rack_play = rack_play::RackPlayHandle::with_cc(Some(cc.clone()));
     let live_frames = rack_play.live_frames();
+    let live_handle = LiveHandle::with_cc(Some(cc.clone()));
+    let show_frames = live_handle.frame_bus();
     let video_out = video_out::VideoOutHandle::new(false, owb_video_out::DEFAULT_NAME);
     let preview = preview::PreviewHandle::new(
         engine.sender().ok(),
         Some(live_frames),
+        Some(show_frames),
         std::sync::Arc::new(video_out.clone()),
     );
     let boot_video_out = video_out.clone();
@@ -6864,7 +6977,7 @@ pub fn run() {
         .manage(video_out)
         .manage(cc)
         .manage(rack_play)
-        .manage(LiveHandle::with_cc(Some(boot_cc.clone())))
+        .manage(live_handle)
         .manage(render::RenderHandle::default())
         .setup(move |app| {
             // Open the MIDI-IN input when the saved settings ask for it, and carry the
@@ -10949,7 +11062,7 @@ mod tests {
     /// so `live_status` never reports a dead run as running.
     #[test]
     fn live_ready_failure_publishes_a_stopped_status() {
-        let shared = Arc::new(LiveShared::new());
+        let shared = Arc::new(LiveShared::new(FrameBus::new()));
         let (ready_tx, ready_rx) = mpsc::channel();
         drop(ready_rx); // the command that asked for the run is gone
         let thread_shared = Arc::clone(&shared);
@@ -10975,7 +11088,7 @@ mod tests {
     #[test]
     fn live_stop_forces_a_stopped_status() {
         let handle = LiveHandle::new();
-        let shared = Arc::new(LiveShared::new());
+        let shared = Arc::new(LiveShared::new(FrameBus::new()));
         publish_live_status(
             &shared,
             LiveStatus {
@@ -12261,6 +12374,63 @@ mod tests {
         assert!(LiveRunner::prepare(&path, &orphan).is_err());
     }
 
+    /// One frame bus on the show side (issue #36): every turn publishes the post-mix
+    /// frame the device is fed — the same `xy` the caller writes to the sink, the frame
+    /// index, the gains echo the mixer applied and the frame's own beat. The block is
+    /// what the preview draws instead of evaluating the document at the polled beat.
+    #[test]
+    fn live_runner_publishes_the_post_mix_block_on_the_bus() {
+        let path = live_path();
+        let bed = std::env::temp_dir().join(format!(
+            "owb-gui-live-bus-bed-{}.wav",
+            std::process::id()
+        ));
+        write_bed_wav(&bed, 96_000, 4_000);
+        let options = LiveOptions {
+            dry: true,
+            music: Some(bed.to_string_lossy().into_owned()),
+            mix_shape: Some([0.0, 0.0]),
+            mix_music: Some([0.5, 0.25]),
+            ..LiveOptions::default()
+        };
+        let mut runner = LiveRunner::prepare(&path, &options).expect("the run prepares");
+        let bus = FrameBus::new();
+        runner.set_bus(bus.clone());
+        runner.start_transport();
+        let dt = runner.dt;
+        let f0 = runner
+            .turn(0.0)
+            .expect("frame 0 renders")
+            .expect("a beat at t = 0");
+        let published = bus.latest().expect("the turn publishes the block");
+        assert_eq!(published.seq, 1);
+        assert_eq!(published.frame, 0, "the producer's frame index");
+        assert_eq!(published.n, f0.n);
+        assert_eq!(published.fs, LIVE_FS);
+        assert_eq!(
+            published.xy, f0.xy,
+            "the block is the sample slice the sink is fed (bed summed, gains applied)"
+        );
+        assert_eq!(
+            published.gains,
+            [0.0, 0.0, 0.5, 0.25],
+            "the gains echo is the mixer's own pair"
+        );
+        assert_eq!(published.beat, 0.0);
+
+        runner.advance(dt);
+        let f1 = runner.turn(dt).expect("frame 1 renders").expect("a beat");
+        let next = bus.latest().expect("frame 1 publishes");
+        assert_eq!(next.seq, 2, "a new block per turn");
+        assert_eq!(next.frame, 1);
+        assert_eq!(next.xy, f1.xy);
+        assert!(next.beat > 0.0, "the block carries the frame's own beat");
+        // A reader in order sees both frames: one publish per turn.
+        assert_eq!(bus.next_after(0).expect("first").frame, 0);
+        assert_eq!(bus.next_after(1).expect("second").frame, 1);
+        let _ = std::fs::remove_file(&bed);
+    }
+
     /// The GUI live run's audio tap: the music bed (pre-mix) is the live music input. One
     /// tap frame per video frame latches the document's `tap_modulators` (`Layer::Track`)
     /// and fires the project's `audio` trigger rows — the app-side twin of the CLI dry-run
@@ -12602,12 +12772,13 @@ mod tests {
         assert_eq!(after.png_base64, again.png_base64);
     }
 
-    /// Captured-frame preview (issue #11): `Engine::preview_live_frame` rasterises the
-    /// play thread's mixed `xy` through the scope look directly (no graph evaluation):
-    /// the RGB frame follows the xy, is the requested preview raster, and a malformed
-    /// frame is refused rather than padded.
+    /// The one frame bus on the Rack side (issue #36): `Engine::preview_live_frame`
+    /// draws the play thread's post-mix block — `xy`, frame index, gains echo, beat —
+    /// with no graph evaluation, through the Rack's **own** tube (`self.sim`), so a
+    /// paused frame at the block's index is already current and replays nothing. A
+    /// malformed block is refused rather than padded.
     #[test]
-    fn live_preview_frame_renders_the_xy_through_the_scope_look() {
+    fn live_preview_frame_draws_the_block_through_the_rack_tube() {
         let mut engine = Engine::new();
         let mut r = req(test_graph("text", "HI"));
         r.preview = true;
@@ -12619,34 +12790,65 @@ mod tests {
                 [0.7 * t.cos(), 0.7 * t.sin()]
             })
             .collect();
+        let block = |frame: u64, xy: Vec<f32>| {
+            FrameBlock::new(frame, n, 96_000.0, xy, [0.5, 0.5, 0.25, 0.25], 1.5)
+        };
         let f0 = engine
-            .preview_live_frame(&circle, n, 0, &r, 128)
+            .preview_live_frame(&block(0, circle.clone()), &r, 128)
             .expect("the live frame renders");
         assert_eq!((f0.width, f0.height), (128, 128));
         assert!(f0.rgb, "the live preview is an RGB8 raster");
         assert_eq!(f0.frame_index, 0);
         assert_eq!(f0.frame_n, n);
+        assert_eq!(f0.eval_ms, 0.0, "no graph evaluation for the picture");
+        assert_eq!(f0.beat, 1.5, "the block's beat, not a re-derived one");
+        assert_eq!(
+            f0.gains,
+            Some([0.5, 0.5, 0.25, 0.25]),
+            "the gains echo rides the block"
+        );
         assert_eq!(f0.bytes.len(), 3 * 128 * 128);
         assert!(
             f0.bytes.iter().any(|b| *b > 0),
             "the mixed xy draws into the raster"
         );
 
-        // A different xy draws a different raster: the live frame is what is drawn.
+        // A different xy draws a different raster: the block is what is drawn.
         let flat = vec![0.0f32; 2 * n as usize];
         let f1 = engine
-            .preview_live_frame(&flat, n, 1, &r, 128)
+            .preview_live_frame(&block(1, flat.clone()), &r, 128)
             .expect("the flat frame renders");
         assert_eq!(f1.frame_index, 1);
         assert_ne!(f0.bytes, f1.bytes, "the raster follows the mixed xy");
 
-        // A malformed frame (too few samples for `frame_n`) is refused, not padded.
+        // One tube: the block is deposited in the Rack's own simulator, so the graph
+        // path at the block's own frame is already current — no reset, no replay.
+        let resets = engine.sim_resets;
+        let same = engine
+            .preview_live_frame(&block(2, circle.clone()), &r, 128)
+            .expect("frame 2 renders");
+        assert_eq!(same.frame_index, 2);
+        let mut at2 = r.clone();
+        at2.frame = 2;
+        let paused = engine.render_frame(&at2, true).expect("the paused frame renders");
+        assert_eq!(paused.frame_index, 2);
+        assert_eq!(
+            engine.sim_resets, resets,
+            "the graph path reuses the tube the live frames filled"
+        );
+        assert_eq!(
+            engine.seek_frames, 0,
+            "frame 2 was already deposited by the bus: nothing to replay"
+        );
+
+        // A malformed block (too few samples for `n`) is refused, not padded.
         let err = engine
-            .preview_live_frame(&flat[..4], n, 2, &r, 128)
+            .preview_live_frame(&block(3, flat[..4].to_vec()), &r, 128)
             .err()
             .expect("a short xy is refused");
         assert!(err.contains("live frame"), "{err}");
     }
+
     // ---- control recording and the jack bay (issue #24) --------------------------------
 
     /// A tiny recordable `.owb`: one oscillation, one 8-beat cue, one scene and two rows —
@@ -13061,6 +13263,7 @@ mod tests {
     fn issue_71_live_record_reply_is_the_post_command_status() {
         let (tx, rx) = mpsc::channel::<LiveCommand>();
         let shared = Arc::new(LiveShared {
+            frames: FrameBus::new(),
             stop: AtomicBool::new(false),
             status: Mutex::new(LiveStatus {
                 running: true,
@@ -13077,6 +13280,7 @@ mod tests {
                 thread: None,
             })),
             cc: None,
+            frames: FrameBus::new(),
         };
         let moves = vec![AutoMove::new(96_000, "warp.amount", 0.5)];
         let expected_take = moves.clone();

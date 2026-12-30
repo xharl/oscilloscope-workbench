@@ -8,9 +8,10 @@
 //! a 5 ms [`RampedGains`] ramp, then written to the output sink — `CpalSink`, whose SPSC
 //! ring paces the producer and whose stereo-linked resampler matches the device rate, or
 //! `NullSink` in `dry` mode for host-free tests. The frame loop is `k = 0, 1, 2, …`
-//! continuously: the Rack has no stop bar. The post-mix frame is also published into a
-//! [`LiveFrameSlot`] so the preview thread can draw the captured mix while a stream source
-//! plays.
+//! continuously: the Rack has no stop bar. The post-mix frame — the exact slice written to
+//! the sink — is published on the one frame bus ([`owb_project::FrameBus`], issue #36):
+//! the preview thread draws that block (latest-wins) instead of evaluating the graph a
+//! second time, and it carries the gains echo and the frame's beat.
 //!
 //! # Snapshot, mute, status
 //!
@@ -81,7 +82,7 @@ use owb_dsp::mix::{MixGains, RampedGains};
 use owb_graph::{FrameCtx, Plan, Registry};
 use owb_project::osc::MixSource;
 use owb_project::rack::{frame_samples, mix_gains, rack_graph, RackRequest};
-use owb_project::{modulated_value, validate_tap_modulators, TapModulator};
+use owb_project::{modulated_value, validate_tap_modulators, FrameBlock, FrameBus, TapModulator};
 use owb_react::{Tap, TapFrame, TapSettings};
 
 use crate::CcRuntime;
@@ -101,52 +102,6 @@ const RACK_RING_MIN_FRAMES: f64 = 4096.0;
 const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Longest one frame write waits for ring room before the device is declared wedged.
 const RING_WAIT: Duration = Duration::from_secs(5);
-
-// ---------------------------------------------------------------------------
-// Live mixed frame for the preview thread
-
-/// The last mixed frame the play thread rendered, shared with the preview thread so the
-/// scope can draw what the device was fed while a stream source is playing (issue #11:
-/// the captured-frame preview). The runner publishes the post-mix `xy` of every frame;
-/// the preview loop takes it when its snapshot asks for `liveFrames`.
-#[derive(Clone, Default)]
-pub struct LiveFrameSlot {
-    slot: Arc<Mutex<Option<LiveFrame>>>,
-}
-
-/// One published mixed frame: its absolute frame index and interleaved X/Y samples.
-#[derive(Debug, Clone, PartialEq)]
-pub struct LiveFrame {
-    pub frame: u64,
-    pub n: u32,
-    pub xy: Vec<f32>,
-}
-
-impl LiveFrameSlot {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Store `xy` as the newest mixed frame (the previous one is replaced).
-    pub fn publish(&self, frame: u64, n: u32, xy: &[f32]) {
-        let mut guard = lock_slot(&self.slot);
-        *guard = Some(LiveFrame {
-            frame,
-            n,
-            xy: xy.to_vec(),
-        });
-    }
-
-    /// The newest published mixed frame, if the play thread has rendered one.
-    pub fn latest(&self) -> Option<LiveFrame> {
-        lock_slot(&self.slot).clone()
-    }
-
-    /// Forget the published frame (the run ended).
-    pub fn clear(&self) {
-        *lock_slot(&self.slot) = None;
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -547,8 +502,9 @@ pub(crate) struct RackRunner {
     capture_note: Option<String>,
     /// A capture injected by a test is kept as-is across snapshot updates.
     capture_locked: bool,
-    /// Where the post-mix frame is published for the live preview (`None` = no preview).
-    live: Option<LiveFrameSlot>,
+    /// The frame bus: every frame's post-mix block (the slice the sink gets) is
+    /// published here for the preview (`None` = no bus attached).
+    live: Option<FrameBus>,
     /// The snapshot's audio-tap modulators (`RackRequest::tap_modulators`, the Rack
     /// document's `Oscillation::tap_modulators`).
     tap_modulators: Vec<TapModulator>,
@@ -590,7 +546,7 @@ impl RackRunner {
         request: RackRequest,
         from_frame: u64,
         capture: Option<CaptureSource>,
-        live: Option<LiveFrameSlot>,
+        live: Option<FrameBus>,
     ) -> Result<Self, String> {
         Self::prepare_at(request, from_frame, None, capture, live, None)
     }
@@ -605,7 +561,7 @@ impl RackRunner {
         from_frame: u64,
         cc: Option<CcRuntime>,
         capture: Option<CaptureSource>,
-        live: Option<LiveFrameSlot>,
+        live: Option<FrameBus>,
         device_rate: Option<f64>,
     ) -> Result<Self, String> {
         let muted = request.mix.as_ref().is_some_and(|mix| mix.mute);
@@ -864,8 +820,13 @@ impl RackRunner {
         self.last_frame = k;
         self.next_frame = k + 1;
         self.frames += 1;
-        if let Some(live) = &self.live {
-            live.publish(k, frame.n, &frame.xy);
+        if let Some(bus) = &self.live {
+            // The block is the frame the caller writes to the sink: same xy, same n, plus
+            // the gains the ramp settled on and the frame's beat (issue #36).
+            let gains = self.gains.current();
+            let echo = [gains.shape[0], gains.shape[1], gains.music[0], gains.music[1]];
+            let beat = self.frame_beat(k);
+            bus.publish(FrameBlock::new(k, frame.n, self.fs, frame.xy.clone(), echo, beat));
         }
         Ok(frame)
     }
@@ -959,6 +920,21 @@ impl RackRunner {
 
     fn muted(&self) -> bool {
         self.muted
+    }
+
+    /// The timeline beat of frame `k`: the Rack's frame-derived clock (`docs/gui.md`,
+    /// the play thread's beat echo — `k · n / fs · bpm / 60`, bpm default 120).
+    fn frame_beat(&self, k: u64) -> f64 {
+        let bpm = if self.request.bpm.is_finite() && self.request.bpm > 0.0 {
+            self.request.bpm
+        } else {
+            120.0
+        };
+        if self.fs > 0.0 && self.n > 0 {
+            k as f64 * (f64::from(self.n) / self.fs) * (bpm / 60.0)
+        } else {
+            0.0
+        }
     }
 
     fn fps(&self) -> f64 {
@@ -1266,7 +1242,7 @@ fn rack_play_thread(
     shared: Arc<RackPlayShared>,
     ready: mpsc::Sender<Result<RackPlayStatus, String>>,
     cc: Option<CcRuntime>,
-    live: LiveFrameSlot,
+    live: FrameBus,
 ) {
     let from_frame = options.from_frame.unwrap_or(0);
     live.clear();
@@ -1440,9 +1416,9 @@ pub struct RackPlayHandle {
     slot: Arc<Mutex<RackPlaySlot>>,
     /// The app's MIDI CC runtime (bound CCs drive the played frames); `None` = no CC.
     cc: Option<CcRuntime>,
-    /// The last mixed frame, shared with the preview thread for the captured-frame
-    /// preview while a stream source plays.
-    live: LiveFrameSlot,
+    /// The frame bus: the play thread publishes every post-mix block here and the
+    /// preview handle reads it latest-wins (issue #36).
+    live: FrameBus,
 }
 
 #[derive(Default)]
@@ -1461,13 +1437,13 @@ impl RackPlayHandle {
         Self {
             slot: Arc::new(Mutex::new(RackPlaySlot::default())),
             cc,
-            live: LiveFrameSlot::new(),
+            live: FrameBus::new(),
         }
     }
 
-    /// The live mixed-frame slot this player publishes into (shared with the preview
-    /// handle so the scope can draw the captured mix while a stream source plays).
-    pub fn live_frames(&self) -> LiveFrameSlot {
+    /// The frame bus this player publishes its post-mix frames on (shared with the
+    /// preview handle, which draws the newest block).
+    pub fn live_frames(&self) -> FrameBus {
         self.live.clone()
     }
 
@@ -2345,7 +2321,7 @@ mod tests {
         let request_stream = request(values.clone(), Some(stream_mix(None, false)));
 
         let (capture, mut prod) = scripted_capture();
-        let live = LiveFrameSlot::new();
+        let live = FrameBus::new();
         let mut runner = RackRunner::prepare_with_capture(
             request_stream.clone(),
             0,
@@ -2372,11 +2348,15 @@ mod tests {
             "xfade = 1 (channel B only): the frame is the captured stereo slice"
         );
 
-        // The live-frame slot carries the mixed frame for the preview thread.
+        // The frame bus carries the mixed frame the sink gets: same samples, the gains
+        // echo the ramp settled on (B only: shape 0, music 1) and the frame's beat.
         let published = live.latest().expect("the runner publishes the mixed frame");
         assert_eq!(published.frame, 0);
         assert_eq!(published.n, N);
+        assert_eq!(published.seq, 1);
         assert_eq!(published.xy, f0.xy);
+        assert_eq!(published.gains, [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(published.beat, 0.0);
 
         // Frame 1 with nothing pushed: the capture is dry → the mixer output is silence
         // (B only) and the runner reports the underrun in its capture status.
@@ -2607,20 +2587,49 @@ mod tests {
         );
     }
 
-    /// The live-frame slot starts empty, holds the newest frame, and clearing it returns
-    /// `None` (a stopped run leaves nothing for the preview to draw).
+    /// The bus the play thread publishes on: the newest block is what the preview
+    /// reads, each frame carries its own seq, and clearing on stop leaves nothing to draw
+    /// while the next run continues the seq (issue #36).
     #[test]
-    fn live_frame_slot_keeps_the_newest_frame_and_clears() {
-        let slot = LiveFrameSlot::new();
-        assert!(slot.latest().is_none());
-        slot.publish(0, 2, &[0.1, 0.2, 0.3, 0.4]);
-        slot.publish(1, 2, &[0.5, 0.6, 0.7, 0.8]);
-        let latest = slot.latest().expect("a published frame");
+    fn frame_bus_keeps_the_newest_block_and_clear_ends_the_run() {
+        let bus = FrameBus::new();
+        assert!(bus.latest().is_none());
+        bus.publish(FrameBlock::new(
+            0,
+            2,
+            96_000.0,
+            vec![0.1, 0.2, 0.3, 0.4],
+            [1.0, 1.0, 0.0, 0.0],
+            0.0,
+        ));
+        bus.publish(FrameBlock::new(
+            1,
+            2,
+            96_000.0,
+            vec![0.5, 0.6, 0.7, 0.8],
+            [1.0, 1.0, 0.0, 0.0],
+            0.25,
+        ));
+        let latest = bus.latest().expect("a published frame");
         assert_eq!(latest.frame, 1);
+        assert_eq!(latest.seq, 2);
         assert_eq!(latest.n, 2);
         assert_eq!(latest.xy, vec![0.5, 0.6, 0.7, 0.8]);
-        slot.clear();
-        assert!(slot.latest().is_none());
+        let first = bus
+            .next_after(0)
+            .expect("the first block is still in the window");
+        assert_eq!(first.frame, 0);
+        bus.clear();
+        assert!(bus.latest().is_none());
+        let again = bus.publish(FrameBlock::new(
+            0,
+            2,
+            96_000.0,
+            vec![0.0; 4],
+            [1.0, 1.0, 0.0, 0.0],
+            0.0,
+        ));
+        assert_eq!(again.seq, 3, "the seq is not recycled across runs");
     }
 
     /// The live ring is sized from the frame, not the 682.7 ms library default: 4

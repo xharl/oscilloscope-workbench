@@ -46,10 +46,11 @@ use tauri::State;
 
 use owb_core::frame::Frame;
 use owb_dsp::mix::{rack_gains, FaderLaw};
-use owb_sim::{ScopeProfile, ScopeSim};
+use owb_project::{FrameBlock, FrameBus};
+use owb_sim::{CrtLook, CrtTables, ScopeProfile};
 
 use crate::video_out::VideoOutHandle;
-use crate::{Engine, Job, ProjectRenderRequest, RenderRequest};
+use crate::{downsample_energy, Engine, Job, ProjectRenderRequest, RenderRequest};
 
 /// Header schema version.
 pub const HEADER_VERSION: u8 = 1;
@@ -131,8 +132,10 @@ pub struct PreviewRequest {
     /// Mixer mute: all four gains echo as zero.
     #[serde(default)]
     pub mute: bool,
-    /// Rack surface, playing, stream channel B: draw the play thread's last mixed frame
-    /// (the captured, post-mix `xy`) instead of re-evaluating the graph (issue #11).
+    /// Draw the audio thread's published post-mix block instead of evaluating the graph
+    /// or the document (issue #36). Rack: the play thread's newest block; Project: the
+    /// live show's. The block is read latest-wins from the surface's `FrameBus`; a tick
+    /// with no new block sends nothing.
     #[serde(default)]
     pub live_frames: bool,
     /// The Rack request (`surface == rack`).
@@ -243,18 +246,24 @@ pub struct PreviewFrame {
 /// One preview render job for the engine worker.
 pub enum PreviewJob {
     Rack(RenderRequest),
-    /// The play thread's last mixed frame (`source = stream`, issue #11): rasterise the
-    /// captured post-mix `xy` through the preview look instead of evaluating the graph.
-    /// `frame` is the preview loop's own tick counter (the header's frame index).
+    /// The Rack play thread's published post-mix block (issue #36): deposit the block's
+    /// `xy` in the Rack's own tube through the preview look instead of evaluating the
+    /// graph. The block carries the frame index, the gains echo and the beat.
     RackLive {
         req: RenderRequest,
-        xy: Vec<f32>,
-        frame_n: u32,
-        frame: u64,
+        block: FrameBlock,
     },
     Project {
         path: String,
         req: ProjectRenderRequest,
+    },
+    /// The live show's published post-mix block (issue #36): deposit the block's `xy`
+    /// in the document's own tube instead of evaluating the document at `beat` and
+    /// reading the bed a second time.
+    ProjectLive {
+        path: String,
+        req: ProjectRenderRequest,
+        block: FrameBlock,
     },
 }
 
@@ -538,106 +547,236 @@ fn error_note(msg: &str) -> String {
 // ---------------------------------------------------------------------------
 // Engine side (runs on the render worker, called from the Job arm in lib.rs)
 
-/// Cache key for the live captured-frame preview scope: the profile, the raster, the
-/// stream rate and the look parameters that reach the beam/phosphor model (clamped the
-/// way `make_look` clamps them). A look-only edit keeps the scope's tube state; a
-/// profile/raster/persistence change rebuilds it.
-pub(crate) type LiveSimKey = (String, u32, u64, Option<u64>, [Option<u64>; 3]);
-
-fn live_sim_key(req: &RenderRequest, res: u32) -> LiveSimKey {
-    let bits = |v: Option<f64>, lo: f64, hi: f64| {
-        v.filter(|x| x.is_finite())
-            .map(|x| x.clamp(lo, hi).to_bits())
-    };
-    (
-        req.profile.clone(),
-        res,
-        req.stream_fs.to_bits(),
-        bits(req.persistence, 0.0, 0.5),
-        [
-            bits(req.exposure, 0.1, 12.0),
-            bits(req.bloom, 0.0, 1.0),
-            bits(req.halo, 0.0, 0.5),
-        ],
-    )
-}
-
 impl Engine {
-    /// Render the Rack play thread's last mixed frame (`source = stream`) through the
-    /// preview look at `preview_res` — the captured-frame preview while a stream channel B
-    /// plays (issue #11). `xy` is the play thread's post-mix output, exactly what the
-    /// device was fed, so the scope shows the captured input too.
+    /// Draw the Rack play thread's published post-mix block through the Rack's **own**
+    /// tube (issue #36): the block carries the `xy` the sink was fed, its frame index,
+    /// the gains echo and the beat, and nothing here evaluates the graph or reads a
+    /// channel-B bed — the producer already did both.
     ///
-    /// A dedicated scope (`live_sim`) carries the beam/phosphor state across live
-    /// frames; the graph path's own replay state (`sim`) is untouched, so pausing
-    /// returns to the deterministic graph render with no corruption.
+    /// One tube: the same `sim` [`Engine::render_frame`] uses, with the same `sim_key` /
+    /// `last_frame` bookkeeping, so a live frame and the deterministic graph replay share
+    /// one phosphor state. Pausing at the frame the play thread last drew composites the
+    /// cached beam (`already_current`) instead of replaying from 0; a rewind or a tube
+    /// change resets in place exactly as the graph path does. Frames the preview could
+    /// not draw (latest-wins) are simply missing from the deposit history — a preview
+    /// drops, the sound never does.
     pub fn preview_live_frame(
         &mut self,
-        xy: &[f32],
-        frame_n: u32,
-        frame: u64,
+        block: &FrameBlock,
         req: &RenderRequest,
         preview_res: u32,
     ) -> Result<PreviewFrame, String> {
         let total_start = Instant::now();
-        let need = frame_n as usize * 2;
-        if frame_n == 0 || xy.len() < need {
+        if !block.is_complete() {
             return Err(format!(
-                "preview: live frame needs {need} samples for {frame_n} frames, got {}",
-                xy.len()
+                "preview: live frame needs {} samples for {} frames, got {}",
+                block.samples(),
+                block.n,
+                block.xy.len()
             ));
         }
+        // The block's own rate is authoritative for the tube: the play thread may have
+        // negotiated a device rate below the request's (issue #39), and the phosphor decay
+        // is time-based (`n / fs`), so the tube runs at the rate the frame was built at.
+        let req = if block.fs.is_finite() && block.fs > 0.0 && block.fs != req.stream_fs {
+            let mut r = req.clone();
+            r.stream_fs = block.fs;
+            std::borrow::Cow::Owned(r)
+        } else {
+            std::borrow::Cow::Borrowed(req)
+        };
+        let req = req.as_ref();
         if !(req.stream_fs.is_finite() && req.stream_fs > 0.0) {
             return Err("stream_fs must be finite and positive".into());
         }
+        let res = req.resolution.clamp(crate::MIN_RES, crate::MAX_RES);
+        let preview_res = preview_res.clamp(crate::MIN_RES, res);
+        let look = match req.look.as_str() {
+            "oracle" => "oracle",
+            _ => "scope",
+        };
         let profile_name = req.profile.clone();
         let mut profile = ScopeProfile::by_name(&profile_name)
             .ok_or_else(|| format!("unknown profile {profile_name:?}"))?;
         profile.fs = req.stream_fs;
-        profile.res = preview_res;
-        let key = live_sim_key(req, preview_res);
-        if self.live_sim_key.as_ref() != Some(&key) {
-            let look = Self::make_look(req, preview_res);
-            match self.live_sim.as_mut() {
-                Some(sim) if sim.res == preview_res => sim.reset_for(&profile, Some(look)),
-                _ => self.live_sim = Some(ScopeSim::with_look(&profile, look)),
+        profile.res = res;
+        let key = Self::sim_key(req, &profile_name, res, look);
+        // The tube resets on a key change, on the first frame after a reset/rewind, and
+        // when the producer rewinds (a new run starts at frame 0). The request's own
+        // `reset` is the front end's paused-preview flag and stays out of the live path.
+        let rewound = self.last_frame.is_some_and(|last| block.frame < last);
+        if self.sim_key.as_ref() != Some(&key) || self.last_frame.is_none() || rewound {
+            let sim_look = if look == "scope" {
+                Some(Self::make_look(req, res))
+            } else {
+                None
+            };
+            if self.sim.is_some() {
+                if let Some(sim) = self.sim.as_mut() {
+                    sim.reset_for(&profile, sim_look);
+                }
+                self.sim_resets += 1;
+            } else {
+                self.sim = Some(Self::build_sim(req, &profile, res, look)?);
             }
-            self.live_sim_key = Some(key);
+            self.sim_key = Some(key.clone());
+            self.last_frame = None;
         }
-        let sim = self
-            .live_sim
-            .as_mut()
-            .ok_or_else(|| "preview: no live simulator".to_string())?;
-        let sample = Frame::from_xy(frame, frame_n, xy[..need].to_vec());
+        if look == "scope" {
+            let refreshed = Self::make_look(req, res);
+            if let Some(sim) = self.sim.as_mut() {
+                sim.look = Some(refreshed);
+            }
+        }
+        let already_current = self.last_frame == Some(block.frame);
+        let preview_tables: Option<(CrtLook, Arc<CrtTables>)> =
+            if look == "scope" && preview_res < res {
+                let preview_look = Self::make_look(req, preview_res);
+                let tables = self.tables_for(&preview_look, preview_res);
+                Some((preview_look, tables))
+            } else {
+                None
+            };
+        let pause_tables: Option<(CrtLook, Arc<CrtTables>)> =
+            if look == "scope" && preview_tables.is_none() && already_current {
+                let pause_look = self
+                    .sim
+                    .as_ref()
+                    .and_then(|s| s.look.clone())
+                    .unwrap_or_else(|| CrtLook {
+                        res,
+                        ..CrtLook::default()
+                    });
+                let tables = self.tables_for(&pause_look, res);
+                Some((pause_look, tables))
+            } else {
+                None
+            };
+        let frame = Frame::from_xy(block.frame, block.n, block.xy[..block.samples()].to_vec());
         let t_crt = Instant::now();
-        sim.render_rgb_into(&sample, &mut self.live_rgb);
+        let composite_res;
+        let is_rgb;
+        {
+            let sim = self.sim.as_mut().ok_or("no simulator")?;
+            let out = &mut self.rgb_buf;
+            let scratch = if preview_tables.is_some() {
+                &mut self.crt_scratch_preview
+            } else {
+                &mut self.crt_scratch_pause
+            };
+            if look == "oracle" {
+                composite_res = res;
+                is_rgb = false;
+                if already_current {
+                    out.clear();
+                    out.resize((res * res) as usize, 0);
+                    sim.beam.tonemap_into(out);
+                } else {
+                    sim.render_into(&frame, out);
+                }
+            } else if let Some((preview_look, tables)) = preview_tables.as_ref() {
+                if !already_current {
+                    let o = sim.chain.process(&frame);
+                    let dt = frame.n as f64 / sim.fs;
+                    sim.beam.process_gated(&o.xy, o.z.as_deref(), o.n, dt);
+                }
+                let energy = sim.beam.energy();
+                let small = downsample_energy(energy, res as usize, preview_res as usize);
+                composite_res = preview_res;
+                is_rgb = true;
+                preview_look.render_with_into(tables, &small, out, scratch);
+            } else {
+                composite_res = res;
+                is_rgb = true;
+                if already_current {
+                    match pause_tables.as_ref() {
+                        Some((look, tables)) => {
+                            look.render_with_into(tables, sim.beam.energy(), out, scratch)
+                        }
+                        None => {
+                            let lk = sim.look.clone().unwrap_or_else(|| CrtLook {
+                                res,
+                                ..CrtLook::default()
+                            });
+                            let tables = CrtTables::build(&lk);
+                            lk.render_with_into(&tables, sim.beam.energy(), out, scratch);
+                        }
+                    }
+                } else {
+                    sim.render_rgb_into(&frame, out);
+                }
+            }
+        }
         let crt_ms = t_crt.elapsed().as_secs_f64() * 1000.0;
+        let bytes = if is_rgb {
+            self.rgb_buf.clone()
+        } else {
+            crate::encode_png_gray(res, &self.rgb_buf)?
+        };
+        // The export slots follow the tube: `save_rendered_png` writes the frame the user
+        // is looking at, and the stale-frame guard names the block's own index.
+        self.last_frame = Some(block.frame);
+        self.last_image.clear();
+        self.last_image.extend_from_slice(&self.rgb_buf);
+        self.last_image_is_rgb = is_rgb;
+        self.last_res = composite_res;
+        self.last_image_frame = Some(block.frame);
+        self.last_preview_downsampled = is_rgb && composite_res < res;
         let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
         let bpm = match req.bpm {
             Some(v) if v.is_finite() && v > 0.0 => v,
             _ => 120.0,
         };
-        let scope_fps = req.stream_fs / f64::from(frame_n);
         Ok(PreviewFrame {
-            bytes: self.live_rgb.clone(),
-            rgb: true,
-            width: preview_res,
-            height: preview_res,
-            frame_index: frame,
-            frame_n,
+            bytes,
+            rgb: is_rgb,
+            width: composite_res,
+            height: composite_res,
+            frame_index: block.frame,
+            frame_n: block.n,
             stream_fs: req.stream_fs,
-            scope_fps,
+            scope_fps: req.stream_fs / f64::from(block.n),
             total_ms,
             eval_ms: 0.0,
             crt_ms,
             advance_ms: 0.0,
-            sim_res: preview_res,
-            beat: 0.0,
+            sim_res: res,
+            beat: block.beat,
             bpm,
             total_beats: 0.0,
             looping: true,
-            gains: None,
+            gains: Some(block.gains),
         })
+    }
+
+    /// The preview frame that wraps a `project_frame_image` result (the graph path and
+    /// the live-show block share it, issue #36).
+    fn project_preview_frame(rgb: Vec<u8>, meta: crate::ProjectFrameMeta) -> PreviewFrame {
+        let scope_fps = if meta.frame_n > 0 {
+            meta.stream_fs / f64::from(meta.frame_n)
+        } else {
+            0.0
+        };
+        PreviewFrame {
+            bytes: rgb,
+            rgb: true,
+            width: meta.width,
+            height: meta.height,
+            frame_index: meta.frame_index,
+            frame_n: meta.frame_n,
+            stream_fs: meta.stream_fs,
+            scope_fps,
+            total_ms: meta.total_ms,
+            eval_ms: meta.eval_ms,
+            crt_ms: meta.crt_ms,
+            advance_ms: 0.0,
+            sim_res: meta.sim_resolution,
+            beat: meta.beat,
+            bpm: meta.bpm,
+            total_beats: meta.total_beats,
+            looping: meta.looping,
+            gains: meta.gains,
+        }
     }
 
     /// Render one preview frame for `job`. This is the engine worker's body for
@@ -679,17 +818,12 @@ impl Engine {
                     gains: None,
                 })
             }
-            PreviewJob::RackLive {
-                req,
-                xy,
-                frame_n,
-                frame,
-            } => {
+            PreviewJob::RackLive { req, block } => {
                 let preview_res = req
                     .preview_resolution
                     .unwrap_or(req.resolution)
                     .clamp(crate::MIN_RES, crate::MAX_RES);
-                self.preview_live_frame(&xy, frame_n, frame, &req, preview_res)
+                self.preview_live_frame(&block, &req, preview_res)
             }
             PreviewJob::Project { path, req } => {
                 let stale = !matches!(&self.project, Some(session) if session.path == path);
@@ -697,31 +831,15 @@ impl Engine {
                     self.project_open(&path)?;
                 }
                 let (rgb, meta) = self.project_frame_image(&req)?;
-                let scope_fps = if meta.frame_n > 0 {
-                    meta.stream_fs / f64::from(meta.frame_n)
-                } else {
-                    0.0
-                };
-                Ok(PreviewFrame {
-                    bytes: rgb,
-                    rgb: true,
-                    width: meta.width,
-                    height: meta.height,
-                    frame_index: meta.frame_index,
-                    frame_n: meta.frame_n,
-                    stream_fs: meta.stream_fs,
-                    scope_fps,
-                    total_ms: meta.total_ms,
-                    eval_ms: meta.eval_ms,
-                    crt_ms: meta.crt_ms,
-                    advance_ms: 0.0,
-                    sim_res: meta.sim_resolution,
-                    beat: meta.beat,
-                    bpm: meta.bpm,
-                    total_beats: meta.total_beats,
-                    looping: meta.looping,
-                    gains: meta.gains,
-                })
+                Ok(Self::project_preview_frame(rgb, meta))
+            }
+            PreviewJob::ProjectLive { path, req, block } => {
+                let stale = !matches!(&self.project, Some(session) if session.path == path);
+                if stale {
+                    self.project_open(&path)?;
+                }
+                let (rgb, meta) = self.project_live_frame(&block, &req)?;
+                Ok(Self::project_preview_frame(rgb, meta))
             }
         }
     }
@@ -745,9 +863,12 @@ struct PreviewHandleInner {
     state: Mutex<RunState>,
     wake: Condvar,
     stop: AtomicBool,
-    /// The Rack play thread's last mixed frame, for the captured-frame preview while a
-    /// stream source plays (`None` = no live preview).
-    live: Option<crate::rack_play::LiveFrameSlot>,
+    /// The Rack play thread's frame bus: the post-mix block the preview draws while the
+    /// Rack plays audibly (`None` = no live Rack preview).
+    rack_live: Option<FrameBus>,
+    /// The live show thread's frame bus: the document post-mix block the preview draws
+    /// while a live run is active (`None` = no live show preview).
+    show_live: Option<FrameBus>,
     /// Stage video output (issue #28): the preview loop forwards each Stage frame
     /// here while the snapshot's `stage` flag is set. A no-op unless the app was built
     /// with the `ndi` feature and the Settings OUTPUT toggle is on.
@@ -784,7 +905,8 @@ impl PreviewHandle {
     /// the whole app boot.
     pub(crate) fn new(
         engine: Option<Sender<Job>>,
-        live: Option<crate::rack_play::LiveFrameSlot>,
+        rack_live: Option<FrameBus>,
+        show_live: Option<FrameBus>,
         video_out: Arc<VideoOutHandle>,
     ) -> Self {
         Self {
@@ -793,7 +915,8 @@ impl PreviewHandle {
                 state: Mutex::new(RunState::default()),
                 wake: Condvar::new(),
                 stop: AtomicBool::new(false),
-                live,
+                rack_live,
+                show_live,
                 video_out,
             }),
         }
@@ -926,6 +1049,9 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
     let mut proj_clock = (120.0f64, 0.0f64, true);
     // One RGBA scratch buffer for the whole loop (the RGB8→RGBA8 conversion reuses it).
     let mut rgba_buf: Vec<u8> = Vec::new();
+    // The seq of the newest frame-bus block already drawn (issue #36): the preview is
+    // latest-wins, so a tick that finds no new block sends nothing.
+    let mut live_cursor: u64 = 0;
 
     loop {
         let now = Instant::now();
@@ -987,9 +1113,11 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                         deadline = now;
                     }
                     last_playing = playing_snapshot;
-                    pending_paused = !playing_snapshot;
+                    pending_paused = !playing_snapshot && !snap.live_frames;
                 }
-                let playing = snap.playing && !halted;
+                // A live-frames snapshot ticks on its own clock too: the audio thread is
+                // the producer and the loop draws whatever it publishes (issue #36).
+                let playing = (snap.playing || snap.live_frames) && !halted;
                 if pending_paused && !playing {
                     if in_flight.is_some() {
                         wait = Duration::from_millis(15);
@@ -1016,7 +1144,9 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                                     .as_ref()
                                     .map(|r| r.loop_frames.max(1))
                                     .unwrap_or(120);
-                                let end_after = !snap.loop_play && next_frame + 1 >= loop_frames;
+                                let end_after = !snap.live_frames
+                                    && !snap.loop_play
+                                    && next_frame + 1 >= loop_frames;
                                 action = Some(Action {
                                     snap,
                                     frame: next_frame,
@@ -1079,6 +1209,28 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 continue;
             }
         };
+        // The audio thread's newest post-mix block when the snapshot asks for live frames
+        // (issue #36): the Rack play thread's bus or the live show's. Latest-wins — the
+        // newest block is drawn and an unread one is dropped; a tick with no new block
+        // sends nothing and waits for the producer. Nothing else in this function
+        // evaluates the graph or the document for a live frame.
+        let live_block = if action.snap.live_frames {
+            let bus = match action.snap.surface {
+                PreviewSurface::Rack => inner.rack_live.as_ref(),
+                PreviewSurface::Project => inner.show_live.as_ref(),
+            };
+            match bus.and_then(|bus| bus.latest()) {
+                Some(block) if block.is_complete() && block.seq > live_cursor => Some(block),
+                _ => {
+                    deadline = next_deadline(deadline, Instant::now(), period);
+                    let st = lock(&inner.state);
+                    drop(wait_timeout(st, &inner.wake, Duration::from_millis(5)));
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         let job = match action.snap.surface {
             PreviewSurface::Rack => match action.snap.rack.as_ref() {
                 Some(rack) => {
@@ -1092,26 +1244,13 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                     req.preview = true;
                     req.debug = false;
                     req.frame = action.frame;
-                    // Captured-frame preview (issue #11): while a stream source plays, draw
-                    // the play thread's last mixed frame through the scope look. The paused
-                    // preview (and a scope-less look) keeps the deterministic graph render.
-                    let live = if action.snap.live_frames && rack.look == "scope" {
-                        inner
-                            .live
-                            .as_ref()
-                            .and_then(|slot| slot.latest())
-                            .filter(|frame| frame.n > 0 && frame.xy.len() >= 2 * frame.n as usize)
-                    } else {
-                        None
-                    };
-                    match live {
-                        Some(frame) => PreviewJob::RackLive {
-                            xy: frame.xy[..2 * frame.n as usize].to_vec(),
-                            frame_n: frame.n,
-                            frame: action.frame,
-                            req,
-                        },
-                        None => PreviewJob::Rack(req),
+                    // Live frames (issue #36): the play thread's post-mix block is the
+                    // picture — its own frame index, gains echo and beat, drawn through
+                    // the Rack's tube. Without a block the deterministic graph render at
+                    // `action.frame` (paused editing) is what runs.
+                    match (action.snap.live_frames, live_block.clone()) {
+                        (true, Some(block)) => PreviewJob::RackLive { req, block: (*block).clone() },
+                        _ => PreviewJob::Rack(req),
                     }
                 }
                 None => {
@@ -1139,9 +1278,16 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                         None
                     };
                     req.beat = action.beat;
-                    PreviewJob::Project {
-                        path: action.snap.path.clone().unwrap_or_default(),
-                        req,
+                    match (action.snap.live_frames, live_block.clone()) {
+                        (true, Some(block)) => PreviewJob::ProjectLive {
+                            path: action.snap.path.clone().unwrap_or_default(),
+                            req,
+                            block: (*block).clone(),
+                        },
+                        _ => PreviewJob::Project {
+                            path: action.snap.path.clone().unwrap_or_default(),
+                            req,
+                        },
                     }
                 }
                 None => {
@@ -1215,7 +1361,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 .unwrap_or_else(|| header_gains(&action.snap)),
             mute: action.snap.mute,
             cc: Vec::new(),
-            playing: action.snap.playing && !action.end_after && !halted,
+            playing: (action.snap.playing || action.snap.live_frames) && !action.end_after && !halted,
             total_ms: round_ms(frame.total_ms),
             eval_ms: round_ms(frame.eval_ms),
             crt_ms: round_ms(frame.crt_ms),
@@ -1250,6 +1396,12 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 .send_rgba(width, frame.height, rgba, action.snap.fps);
         }
         in_flight = Some((header.frame, sent_at));
+        let drew_live = if let Some(block) = &live_block {
+            live_cursor = block.seq;
+            true
+        } else {
+            false
+        };
         match action.snap.surface {
             PreviewSurface::Rack => {
                 let loop_frames = action
@@ -1258,13 +1410,21 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                     .as_ref()
                     .map(|r| r.loop_frames.max(1))
                     .unwrap_or(120);
-                last_rack_frame = Some(action.frame);
-                next_frame = (action.frame + 1) % loop_frames;
+                if drew_live {
+                    // The play thread owns the frame counter: the preview follows the
+                    // block's index instead of its own tick.
+                    last_rack_frame = Some(frame.frame_index);
+                    next_frame = (frame.frame_index + 1) % loop_frames;
+                } else {
+                    last_rack_frame = Some(action.frame);
+                    next_frame = (action.frame + 1) % loop_frames;
+                }
             }
             PreviewSurface::Project => {
                 proj_clock = (frame.bpm, frame.total_beats, frame.looping);
-                last_project_beat = Some(action.beat);
-                next_beat = action.beat;
+                let beat = if drew_live { frame.beat } else { action.beat };
+                last_project_beat = Some(beat);
+                next_beat = beat;
                 // The beat was computed for the tick time `now` (see `advance_beat` above);
                 // anchoring it at `sent_at` (after the render) lost the render time from
                 // every frame and made the preview transport run slow.
@@ -1273,7 +1433,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
             }
         }
         let now_after = Instant::now();
-        if action.snap.playing && !action.end_after {
+        if (action.snap.playing || action.snap.live_frames) && !action.end_after {
             deadline = next_deadline(deadline, now_after, period);
         } else {
             last_playing = false;
