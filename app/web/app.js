@@ -8997,10 +8997,30 @@
       img.draggable = false;
       img.src = entry.url;
       glass.appendChild(img);
+    } else if (img.dataset.thumbKey === key && glass.classList.contains('has-thumb')) {
+      return;
     }
     img.dataset.thumbKey = key;
     glass.classList.add('has-thumb');
     glass.title = seqThumbTitle(entry);
+  }
+
+  // Paint the visible deck's cached thumbnails onto its tiles without a request. A reply
+  // that landed while the transport played is stored but left dark (issue #72); once the
+  // deck is idle again the pump applies it from the cache. Idempotent: a tile already
+  // showing its entry is left untouched.
+  function seqThumbApplyCached() {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues.length) return;
+    const thumbs = wbp().thumbs;
+    if (!thumbs || !thumbs.size) return;
+    const raster = seqThumbRaster();
+    const start = wbp().page * SEQ_CUE_PAGE;
+    const slice = doc.cues.slice(start, start + SEQ_CUE_PAGE);
+    for (const cue of slice) {
+      const key = seqThumbKey(doc, cue, raster);
+      if (key && thumbs.has(key)) seqThumbApplyDom(Number(cue.index), key);
+    }
   }
 
   function seqThumbMissing() {
@@ -9038,6 +9058,7 @@
     if (!state.workbench || p.playing || liveActive() || seqEdits.inflight || p.dirty) return;
     p.thumbBusy = true;
     try {
+      seqThumbApplyCached();
       for (;;) {
         if (!state.workbench || wbp().playing || liveActive() || seqEdits.inflight || wbp().dirty) return;
         const next = seqThumbMissing()[0];
@@ -9064,6 +9085,10 @@
         const cur = wbp().doc;
         const cue = cur && cur.cues[next.cueIndex];
         if (!cur || !cue || seqThumbKey(cur, cue, next.raster) !== next.key) continue;
+        // A request launched just before Space (or GO LIVE) was pressed returns during
+        // playback: keep it cached, leave the tile dark, and let the pump paint it once the
+        // transport stops (issue #72).
+        if (wbp().playing || liveActive()) return;
         seqThumbApplyDom(next.cueIndex, next.key);
       }
     } finally {

@@ -225,6 +225,17 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **A cue thumbnail reply that landed during playback painted the tile mid-transport (issue #72)**
+  — `pumpSeqThumbs` checked `playing`/live before starting a request but never re-checked after
+  the `await`, so a request launched just before Space returned during playback and called
+  `seqThumbApplyDom`. The reply is still stored in the cache, but the pump now returns without
+  painting while `wbp().playing || liveActive()`, and `seqThumbApplyCached` re-applies the
+  visible page's cached entries from the idle pump when the transport stops — so the tile turns
+  up after stop without a second request. Verified in headless Chromium against `app/web` with
+  the mock Tauri bridge (8/8 checks): a held `project_thumbnail` reply resolved during playback
+  leaves the tile dark, stop paints it from the cache with no new cue-0 request, and the page
+  fills to 9/9; the same probe on pre-fix `app/web/app.js` fails the dark-tile check (7/8).
+  `docs/gui.md` updated.
 - **An armed scene jack stayed dead after GO LIVE until ARM was toggled again (issue #69)** —
   `renderSeqJackBay` applies `.is-armed`, `role=button`, `tabindex` and the Enter/Space handler
   only when `trigArm && liveActive()`, and `updateWbLiveUi` never re-rendered the bay, so
