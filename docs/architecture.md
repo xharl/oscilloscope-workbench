@@ -431,7 +431,7 @@ events for animation transforms and scene switches. Everything remains reproduci
 | Ableton Link (later) | shared tempo + beat phase on LAN | — | best phase lock with DAWs; C++ lib over FFI |
 | **MIDI file (SMF)** | tempo map | events | import as automation; export of a recorded performance |
 
-Out of scope: Art-Net/DMX (no use for an XY beam), NDI.
+Out of scope for control input: Art-Net/DMX (no use for an XY beam). NDI is a video output, not a control surface: the Stage view routes its frame to NDI behind the optional `ndi` build feature (issue #28; [`docs/live.md`](live.md) §Stage output path).
 
 ### 16.2 What a trigger can do
 
