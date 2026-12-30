@@ -1081,7 +1081,9 @@ deleted only after every row had a new anchor.
 - **SEQ deck thumbnails** (issue #22) are rendered on demand for the visible nine-cue page at the
   Settings preview raster, one request at a time on the render worker, and deferred while the SEQ
   transport plays, a live run owns the transport or a cue edit is in flight — a freshly edited
-  page shows the dark glass tile until the worker is free. Each thumbnail is the cue's first
+  page shows the dark glass tile until the worker is free. A reply that was already in flight when
+  playback started is cached but left dark and painted from the cache once the transport stops
+  (issue #72). Each thumbnail is the cue's first
   settled frame (`startBeat + transitionBeats`, single exposure), so a `blend` / `morph` tile
   shows the cue itself, not its literal first frame (the outgoing cue at amount 0). A cue whose
   transition spans its whole length has no settled beat and shows its last frame. The cache is
