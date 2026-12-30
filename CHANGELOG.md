@@ -225,6 +225,17 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **An armed scene jack stayed dead after GO LIVE until ARM was toggled again (issue #69)** —
+  `renderSeqJackBay` applies `.is-armed`, `role=button`, `tabindex` and the Enter/Space handler
+  only when `trigArm && liveActive()`, and `updateWbLiveUi` never re-rendered the bay, so
+  ARM-then-GO-LIVE left the jack with the state it had while the run was off (a mouse click still
+  reached `live_fire` since #73, but the armed look, button role and keyboard path were missing).
+  `updateWbLiveUi` now tracks the last live-run state the bay was rendered for (`bayLive`) and
+  re-renders the bay only on the start/stop transition, not on every 15 Hz status poll. Verified
+  in headless Chromium against `app/web` with the mock Tauri bridge: ARM→GO LIVE arms the scene
+  jack immediately (class/role/tabindex/click/Enter), stop removes them, live→ARM also arms, and
+  a MutationObserver sees zero bay rebuilds over 600 ms of polling; the pre-fix `app/web/app.js`
+  fails the two armed-attribute/keyboard checks. `docs/gui.md` updated.
 - **Exported MP4s are tagged limited-range BT.709 and the lookup tables are platform-pinned
   (issue #46)** — `pipeline::VideoPipe` streamed full-range RGB24/gray into
   `libx264 -pix_fmt yuv420p` with no colour metadata, so swscale converted with its default
