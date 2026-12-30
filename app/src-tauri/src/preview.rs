@@ -48,6 +48,7 @@ use owb_core::frame::Frame;
 use owb_dsp::mix::{rack_gains, FaderLaw};
 use owb_sim::{ScopeProfile, ScopeSim};
 
+use crate::video_out::VideoOutHandle;
 use crate::{Engine, Job, ProjectRenderRequest, RenderRequest};
 
 /// Header schema version.
@@ -109,6 +110,11 @@ pub struct PreviewRequest {
     /// last frame (`LOOP` off). The project surface carries its loop in the document.
     #[serde(default = "default_true")]
     pub loop_play: bool,
+    /// The Stage view is on screen: route this frame to the Stage video output too
+    /// (NDI behind the app's `ndi` feature, issue #28). `false` (the default, and what
+    /// an older payload means) leaves the transport exactly as it was.
+    #[serde(default)]
+    pub stage: bool,
     /// Composite raster of the preview frame.
     #[serde(default = "default_res")]
     pub preview_res: u32,
@@ -742,6 +748,10 @@ struct PreviewHandleInner {
     /// The Rack play thread's last mixed frame, for the captured-frame preview while a
     /// stream source plays (`None` = no live preview).
     live: Option<crate::rack_play::LiveFrameSlot>,
+    /// Stage video output (issue #28): the preview loop forwards each Stage frame
+    /// here while the snapshot's `stage` flag is set. A no-op unless the app was built
+    /// with the `ndi` feature and the Settings OUTPUT toggle is on.
+    video_out: Arc<VideoOutHandle>,
 }
 
 /// The app's preview state (one preview thread at a time): managed by [`crate::run`].
@@ -775,6 +785,7 @@ impl PreviewHandle {
     pub(crate) fn new(
         engine: Option<Sender<Job>>,
         live: Option<crate::rack_play::LiveFrameSlot>,
+        video_out: Arc<VideoOutHandle>,
     ) -> Self {
         Self {
             inner: Arc::new(PreviewHandleInner {
@@ -783,6 +794,7 @@ impl PreviewHandle {
                 wake: Condvar::new(),
                 stop: AtomicBool::new(false),
                 live,
+                video_out,
             }),
         }
     }
@@ -1228,6 +1240,15 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
         if channel.send(InvokeResponseBody::Raw(payload)).is_err() {
             return;
         }
+        // Stage video output (issue #28): while the Stage view is on screen, the frame
+        // just painted there also leaves through the output sink (NDI behind the `ndi`
+        // feature). A closed or feature-less sink returns immediately, so a build with
+        // the flag off sends exactly the bytes it sent before.
+        if action.snap.stage {
+            inner
+                .video_out
+                .send_rgba(width, frame.height, rgba, action.snap.fps);
+        }
         in_flight = Some((header.frame, sent_at));
         match action.snap.surface {
             PreviewSurface::Rack => {
@@ -1583,6 +1604,20 @@ mod tests {
         assert_eq!(rack.bpm, Some(120.0));
         assert!(rack.preview);
         assert!(req.project.is_none());
+    }
+
+    #[test]
+    fn preview_request_stage_flag_defaults_off_and_parses_true() {
+        // An older payload without `stage` keeps the Stage output closed.
+        let old: PreviewRequest =
+            serde_json::from_str(r#"{"surface":"rack","previewRes":256,"simRes":512}"#)
+                .expect("rack snapshot without `stage` parses");
+        assert!(!old.stage, "a missing stage flag is off");
+        let on: PreviewRequest = serde_json::from_str(
+            r#"{"surface":"project","stage":true,"previewRes":256,"simRes":512,"path":"/tmp/x.owb"}"#,
+        )
+        .expect("project snapshot with `stage` parses");
+        assert!(on.stage);
     }
 
     #[test]

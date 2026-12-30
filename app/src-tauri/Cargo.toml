@@ -8,6 +8,14 @@ repository = "https://github.com/xharl/oscilloscope-workbench"
 homepage = "https://github.com/xharl/oscilloscope-workbench#readme"
 publish = false
 
+[features]
+# Stage video output (issue #28). Off by default: the base build pulls no video
+# dependency and the Stage surface behaves exactly as before. `ndi` routes the Stage
+# frame to an NDI 6 sender (`grafton-ndi`, runtime loaded dynamically — no NDI SDK at
+# build time; needs Rust 1.88 when enabled).
+default = []
+ndi = ["owb-video-out/ndi"]
+
 [lib]
 name = "owb_gui_lib"
 path = "src/lib.rs"
@@ -51,6 +59,8 @@ owb-params = { path = "../../crates/owb-params" }
 # render` drives (engine, looks, WAV writer, CRT simulator, ffmpeg pipe) and the Rack's
 # own per-frame graph loop, behind a progress hook that can stop.
 owb-cli = { path = "../../crates/owb-cli" }
+# Stage video output (issue #28): the RGBA frame sink behind the optional `ndi` feature.
+owb-video-out = { path = "../../crates/owb-video-out" }
 
 [dev-dependencies]
 # The GUI live-music test writes a 24-bit stereo bed WAV.

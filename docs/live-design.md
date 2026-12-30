@@ -380,7 +380,9 @@ exposes `tick(now) → { frames, audio?, stage snapshot }`; deterministic in dry
   beat, quantise, fps); toggle key from the app; can open full-screen on the projector display.
 - Output resolution/rate = the preview raster (`preview_resolution`, default 256; pickable up
   to 512/768²) at 60 fps target. Export to video stays the offline Workbench.
-- **NDI / Spout / Syphon** — later, behind a flag; stage window now.
+- **NDI** — implemented (issue #28) behind the app's optional `ndi` build feature and the
+  Settings **OUTPUT** toggle; the Stage window is the base surface, NDI routes the same frame
+  while Stage is up. Spout / Syphon remain later.
 - Next scene's plan/plans are precompiled while the current one plays; transitions reuse the
   existing `blend`/`morph` crossfades; a hard cut is never a frame stall.
 
@@ -493,7 +495,7 @@ needed a plugin and that trade-off is accepted (`owb-audio::capture`).
 | D4 | Instrument state | embed graph JSON + params / file path reference | embed (relocatable, presets self-contained) | **RETIRED** |
 | D5 | "Cue from the audio" | host transport / MIDI from tracks / audio analysis | MIDI/OSC first, then the audio tap (host transport retired with the plugin) | **DECIDED** |
 | D6 | `owb-show` audio output | none (tap only) / pass-through | none (the music is the DAW's) | **RETIRED** |
-| D7 | Stage output | full-screen window / NDI-Spout now | window now, NDI/Spout later | **DECIDED** |
+| D7 | Stage output | full-screen window / NDI-Spout now | window default, NDI behind the `ndi` feature (issue #28, shipped) | **DECIDED** |
 | D8 | Plugin packaging | two plugins (instrument, show) / one combined | two entry points, shared crates | **RETIRED** |
 | D9 | Instrument editor preview | in the instrument pass / later | later (scope window standalone first) | **RETIRED** |
 | D10 | Naming | Cue = timeline row, Scene = named state, Trigger = event rule | as in §2 | **DECIDED** |

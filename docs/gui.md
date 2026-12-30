@@ -106,7 +106,7 @@ synthetic gradient). The SEQ capture uses the three-cue mock document; the lapto
 | [`images/owb-gui-sequencer.png`](images/owb-gui-sequencer.png) | SEQ: cue field, scene signal/Look, triggers, Go live, live config, sequence deck |
 | [`images/owb-gui-stage.png`](images/owb-gui-stage.png) | Stage: full-window bezel, glass and HUD |
 | [`images/owb-gui-render.png`](images/owb-gui-render.png) | Render sheet over Rack (source Rack loop, AV output, destination/progress) |
-| [`images/owb-gui-settings.png`](images/owb-gui-settings.png) | Settings sheet (AUDIO, MIDI IN, PLAYBACK, SCREEN, VERSION) |
+| [`images/owb-gui-settings.png`](images/owb-gui-settings.png) | Settings sheet (AUDIO, MIDI IN, PLAYBACK, OUTPUT, SCREEN, VERSION) |
 | [`images/owb-gui-drawer.png`](images/owb-gui-drawer.png) | Rack with the `D` drawer open (Debug trace visible) |
 
 The README hero `images/owb-gui.png` is the same Rack capture. The old `mockup-*.png` design
@@ -470,9 +470,15 @@ the same plate vocabulary.
   surface (`rack` or `show`) with state intact. From Rack, `Space`/`←`/`→`/`Home`/`M` mirror the
   Rack transport; from SEQ, `Space`, `←`/`→` step cues, `Home` beat 0, `G` live, `Digit1`–`9`
   jump to cues; `D` still opens the drawer and `?` the key map.
-- **Output path (D7)**: window output is the only surface today. NDI, Spout and recording are
-  out of scope here (D7 in [`docs/live-design.md`](live-design.md)) and would be another worker
-  target/presenter, not a renderer change. See [`docs/live.md`](live.md) §Stage output path.
+- **Output path (D7)**: the window is the Stage surface by default; the optional NDI output
+  (issue #28) routes the same frame to an NDI 6 sender while the Stage view is up. The build
+  feature `ndi` (`cd app/src-tauri && cargo build --release --features ndi`) compiles
+  `owb-video-out` with `grafton-ndi` (the runtime is loaded dynamically — no NDI SDK at build
+  time; needs Rust 1.88 and the NDI 6 runtime installed); the base build pulls no video
+  dependency and the transport is unchanged. Runtime control is Settings **OUTPUT**
+  (`videoOut` / `videoOutName`), and the preview request carries `stage: true` while the Stage
+  view is up, so the preview thread forwards the RGBA frame to the sink after the webview send.
+  Spout and recording stay out of scope. See [`docs/live.md`](live.md) §Stage output path.
 
 ### Sheets, overlays and the developer drawer
 
@@ -526,18 +532,23 @@ the same plate vocabulary.
   256/384/448/512/640/768, `#settingsPreviewFps` 1–60, `#settingsPreviewFpsValue`,
   `#settingsReplayTail` 0–600 frames — the fast-seek replay window cap, 0 = exact replay only —
   and `#settingsReplaySettle` 0–2000 ms, `#settingsReplaySettleValue` — the idle delay before a
-  moving signal edit settles on the exact frame, issue #22);
+  moving signal edit settles on the exact frame, issue #22); **OUTPUT** (`#settingsVideoOut`
+  NDI output toggle, `#settingsVideoOutName` source name, note `#settingsVideoOutNote` from
+  `video_out_status` — build without NDI / off / armed / live with frames sent / runtime error;
+  persisted as `videoOut` / `videoOutName`, issue #28);
   **SCREEN** (`#rackScreenGroups` over `look.exposure/bloom/halo/persistence`,
   `#rackAdvancedScreen` over `scan.blanking`, `#lookTabs` Scope/Oracle, `#selProfile`,
   `#btnTubeReset` Reset Look defaults — the same views as Rack panel E, kept in sync by
   `syncStaticControl()`); **VERSION** (`#settingsVersion`, filled from `boot()`). `#settingsSave`
   writes the raster/fps to the registry and posts `save_settings`
   (`audioOutputDevice`, `midiInEnabled`, `midiInPort`, `previewRes`, `previewFps`,
-  `replayTailFrames`, `replaySettleMs`), applies the MIDI-IN open/close to the CC runtime and
-  the replay tail to the render worker, then shows `saved` in `#settingsStatus`;
+  `replayTailFrames`, `replaySettleMs`, `videoOut`, `videoOutName`), applies the MIDI-IN
+  open/close to the CC runtime, the Stage output settings to the NDI sink and the replay tail
+  to the render worker, then shows `saved` in `#settingsStatus`;
   `#settingsReset` sets `render.raster` 512, `render.preview_fps` 10 and writes
   `{audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512,
-  previewFps: 10, replayTailFrames: 96, replaySettleMs: 300}`. Settings persist in `<app config dir>/settings.json` and load at boot via
+  previewFps: 10, replayTailFrames: 96, replaySettleMs: 300, videoOut: false,
+  videoOutName: 'OWB Stage'}`. Settings persist in `<app config dir>/settings.json` and load at boot via
   `get_settings`; `get_settings` returns the stored value unchanged, while the UI applies the
   nearest allowed raster to an old `previewRes: 1024` (768, and logs why) and clamps fps to
   1–60.
@@ -650,8 +661,8 @@ edits at the field level.
 `app/src-tauri/src/lib.rs` exposes the engine over Tauri IPC. The webview bridge is
 `window.__TAURI__.core.invoke(command, args)`; the names below are the **wire names** (two
 commands are Rust functions renamed to `preview_start`/`preview_update` so the front end sees the
-same names as before the CC echo wrapper). 56 commands total; the original 29 names are
-unchanged, the other 27 are additive.
+same names as before the CC echo wrapper). 57 commands total; the original 29 names are
+unchanged, the other 28 are additive.
 
 | Command | Request → response |
 |---|---|
@@ -661,8 +672,9 @@ unchanged, the other 27 are additive.
 | `set_param` | `{ id, value }` → clamped value. Unknown id is an error and changes nothing; a non-finite value resolves to the spec default; `xform.*` writes go through to the live transform/document; a screen-class id never reaches the audio. |
 | `reset_params` | no args → the fresh `get_params` map after every id is back at its spec default, the transform at identity and the cached plan dropped. The Rack `RESET` key. |
 | `rack_graph` | `{ req: RackRequest { source, values, frame, samples?, fs?, bpm?, mix?, tapModulators?, motionTracks? } }` → graph JSON (`owb_project::rack::rack_graph`, pure — no worker round-trip). Chain: `source → reflect → fit → xform → warp → project → scan`, every registry value written by id, `motion.*` preset tracks evaluated at the frame's beat (`motion.preset = custom` evaluates `motionTracks` — the oscillation's own `MotionSpec.tracks` — and ignores the preset bundles). `tapModulators` is the oscillation's `tap_modulators` list: the graph builder ignores it (the play thread latches them and the request is validated — one `{target, feature, amount, offset}` row per modulator). `source` is `{kind:'text', text, height?}` or `{kind:'import', nodeKind, path}`; `samples`/`fs`/`bpm` default 1600/96000/120. Only malformed requests error (empty text/path, non-finite `height`/`fs`/`bpm`, non-positive rates, an invalid tap modulator). |
-| `get_settings` | no args → `AppSettings { audioOutputDevice: string \\| null, midiInEnabled, midiInPort: string \\| null, previewRes, previewFps, replayTailFrames, replaySettleMs }` from `<app config dir>/settings.json`; missing/malformed file → defaults (`audioOutputDevice:null`, MIDI off, `previewRes:512`, `previewFps:10`, `replayTailFrames:96`, `replaySettleMs:300`; a malformed file is kept as `settings.json.bak`). |
-| `save_settings` | `{ settings }` → `()`; normalizes (`previewRes` 128–1024, `previewFps` 1–60, non-finite fps → 10, `replayTailFrames` 0–600, `replaySettleMs` 0–5000), writes atomically (temp sibling + rename), and applies the MIDI-IN enable/port to the CC runtime and the **Replay tail** cap to the render worker. |
+| `get_settings` | no args → `AppSettings { audioOutputDevice: string \| null, midiInEnabled, midiInPort: string \| null, previewRes, previewFps, replayTailFrames, replaySettleMs, videoOut, videoOutName }` from `<app config dir>/settings.json`; missing/malformed file → defaults (`audioOutputDevice:null`, MIDI off, `previewRes:512`, `previewFps:10`, `replayTailFrames:96`, `replaySettleMs:300`, `videoOut:false`, `videoOutName:"OWB Stage"`; a malformed file is kept as `settings.json.bak`). |
+| `save_settings` | `{ settings }` → `()`; normalizes (`previewRes` 128–1024, `previewFps` 1–60, non-finite fps → 10, `replayTailFrames` 0–600, `replaySettleMs` 0–5000, `videoOutName` trimmed / control characters dropped / empty → `OWB Stage` / 64 characters max), writes atomically (temp sibling + rename), and applies the MIDI-IN enable/port to the CC runtime, the **Replay tail** cap to the render worker and the Stage output toggle/name to the NDI sink (issue #28). |
+| `video_out_status` | no args → `{ compiled, enabled, active, name, framesSent, error: string \| null }` for the Settings OUTPUT note: `compiled` is false on a base build (no `ndi` feature), `active` is true once an NDI sender is attached and holding, `error` carries the last runtime failure (missing NDI runtime, refused sender, bad frame). |
 | `render` | `{ req: RenderRequest { graph, frame, profile, resolution, look, streamFs, samples, exposure?, bloom?, halo?, persistence?, animate?, loopFrames?, reset?, debug?, preview?, previewResolution?, fastSeek?, seedParams?, motionPreset?, motionAmp?, motionPeriodBeats?, motionPhase?, motionTracks?, bpm?, music?, mixShape?, mixMusic?, mixFrame?, ccApply?, ccValues?, ccSource?, ccMix? } }` → JSON `RenderResponse` (PNG base64 data URL + `mime`, width/height/RGB flag, `resolution` composite raster, `simResolution`, frame info, timings `totalMs`/`renderMs`/`evalMs`/`crtMs`/`encodeMs`/`advanceMs`, `imageBytes`, pipeline order, energy stats, optional `DebugData { n, xy, z, seamJump }`). Used for the paused debug trace (`debug:true`) and any PNG-path preview; `seedParams:true` only for custom/loaded graphs. |
 | `render_raw` | `{ req: RenderRequest }` → binary `tauri::ipc::Response`: `[u32 LE meta_len][meta JSON][RGB8]`; the raw preview payload (`preview` RGB8 only; oracle rejects preview). |
 | `save_rendered_png` | `{ path, frame? }` → `()`. Writes the last rendered frame as PNG; refuses a stale `frame` naming both frames; the job runs at the head of the worker queue. The app passes the shown project frame index on SEQ/Stage and the Rack frame on Rack; `project_frame_raw` records project frames in the same export slots. |
@@ -693,7 +705,7 @@ unchanged, the other 27 are additive.
 | `live_take` | no args → `AutoMove { sample, id, value }[]`: the last finished take (empty until a `live_record` disarm publishes one). |
 | `live_ports` | no args → host MIDI input port names (`[]` when none). |
 | `live_devices` | no args → `LiveDevice { id, name, isDefault }[]` (output devices). |
-| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, rack?, path?, project? }`. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
+| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, stage, rack?, path?, project? }`; `stage` is true while the Stage view is up and forwards each frame to the Stage output sink (a no-op unless built with `ndi`). Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
 | `preview_update` | `{ req: PreviewRequest }` → `()` (Rust `cc_preview_update`, renamed). Replaces the preview snapshot and remembers the Rack snapshot for the CC watcher; no channel argument. |
 | `preview_stop` | no args → `Result<(), String>`; stops the preview thread. |
 | `preview_ack` | `{ frame }` → `()`; acknowledges the drawn frame so the preview pacing releases the next frame. |
@@ -1086,8 +1098,14 @@ deleted only after every row had a new anchor.
   shows the cue itself, not its literal first frame (the outgoing cue at amount 0). A cue whose
   transition spans its whole length has no settled beat and shows its last frame. The cache is
   in-memory, keyed on a fingerprint of the frame's inputs, and does not survive an app restart.
-- **Stage** is the window surface only: NDI/Spout and recording are later work. There is no
-  plugin (the CLAP crates are retired, #18); `owb scope` is the standalone preview.
+- **Stage** has the optional NDI output (issue #28): the base build is the window surface only;
+  a build with `--features ndi` can route the Stage frame to an NDI 6 sender (Settings
+  **OUTPUT**), while the Stage view is up and the NDI runtime is installed (the feature build
+  needs Rust 1.88). Spout and recording remain out of scope. There is no plugin (the CLAP
+  crates are retired, #18); `owb scope` is the standalone preview.
+- **Settings sheet height.** The sheet's content is taller than an 880 px window (measured
+  1057 px with the OUTPUT section, 943 px without) and scrolls inside its card
+  (`overflow-y: auto`); it is not a fit-without-scroll layout at 1440×880.
 - **Unsigned binaries.** Installers are published since v0.3.0-beta.1 (NSIS setup `.exe`, `.deb`,
   `.AppImage`; no MSI, no macOS artifacts) and the binaries are unsigned — Windows SmartScreen
   needs *More info → Run anyway*. CI builds the Windows GUI exe on manual dispatch and both exes

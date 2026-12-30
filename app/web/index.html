@@ -818,6 +818,24 @@
         </div>
         <p class="insp-note subtle">Replay tail caps how far back a moving signal edit replays (0 = exact frame only); Exact settle is the idle ms before the exact frame replaces the fast-seek frame.</p>
       </section>
+      <section class="settings-section" aria-labelledby="settingsOutputHeading">
+        <div class="section-head">
+          <span id="settingsOutputHeading">OUTPUT</span>
+          <span class="master-note">Stage video out</span>
+        </div>
+        <div class="field-row">
+          <label class="mini-label" for="settingsVideoOut">NDI output</label>
+          <label class="settings-check">
+            <input type="checkbox" id="settingsVideoOut" />
+            <span>Send the Stage frame to NDI</span>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="mini-label" for="settingsVideoOutName">NDI source name</label>
+          <input type="text" id="settingsVideoOutName" maxlength="64" value="OWB Stage" />
+        </div>
+        <p class="insp-note subtle" id="settingsVideoOutNote">NDI output off.</p>
+      </section>
       <section class="settings-section" aria-labelledby="settingsScreenHeading">
         <div class="section-head">
           <span id="settingsScreenHeading">SCREEN</span>

@@ -74,7 +74,9 @@ sha256sum -c ../owb-0.3.0-beta.1-linux-x86_64.tar.gz.sha256
 
 ## Build from source
 
-Rust 1.80+ (`rust-toolchain.toml` pins stable).
+Rust 1.80+ (`rust-toolchain.toml` pins stable). The optional GUI NDI output feature
+(`cd app/src-tauri && cargo build --release --features ndi`) pulls `grafton-ndi` and needs Rust
+1.88 plus the NDI 6 runtime installed at run time.
 
 ```sh
 # Linux (Debian/Ubuntu)
@@ -200,7 +202,7 @@ cd app/src-tauri && cargo run --release
 ```
 
 The Tauri v2 app is a zero-build static frontend (`app/web/`) over a Rust engine backend
-(`app/src-tauri/`, 56 commands). Three surfaces share the M1 TEK-2400 plate: **Rack** (the
+(`app/src-tauri/`, 57 commands). Three surfaces share the M1 TEK-2400 plate: **Rack** (the
 instrument — panels A SOURCE, B SHAPE, C MOTION with the Motion Tracks sheet, D SCAN, E SCREEN ·
 LOOK, F OUTPUT, G MIXER around the CRT), **Sequencer (SEQ)** (the `.owb` deck: cue field, scene
 signal and look, triggers / jack bay, take recorder, Go live, live config, sequence deck with
@@ -271,8 +273,10 @@ and test helpers; `examples/` the showcase demo and the legacy-document fixture.
 - **CLAP plugins removed** — the instrument, show and mixer plugins were retired and their crates
   removed (#18). There is no MIDI-note play in the app; DAW control is protocol-level (MIDI CC,
   OSC `/owb/session/*` and `/owb/param/*`, MIDI clock, audio in/out).
-- **Stage output** is the window surface only: NDI/Spout and recording are later work
-  ([`docs/live.md`](docs/live.md) §Stage output path).
+- **Stage output** is the window surface by default; the optional NDI route (issue #28) needs a
+  build with `--features ndi` (Rust 1.88, NDI 6 runtime installed) and only runs while the Stage
+  view is up. Spout and recording are later work ([`docs/live.md`](docs/live.md) §Stage output
+  path).
 - **Audio tap** — the live runs feed it from the pre-mix music input: the CLI/GUI `--music` bed
   and the Rack's channel B (WAV bed or capture read). Full-band and band-scoped onset rows fire
   from their own band flux; tap modulators are authored in the `.osc` / `.owb` (no GUI editor) and
