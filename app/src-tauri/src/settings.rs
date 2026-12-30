@@ -36,6 +36,8 @@ const SETTINGS_FILE: &str = "settings.json";
 /// Where an unreadable/malformed `settings.json` is kept before the defaults take over:
 /// the file is renamed here instead of being silently overwritten by the next save.
 const SETTINGS_BACKUP_FILE: &str = "settings.json.bak";
+/// Default NDI source name for the Stage video output (issue #28).
+const DEFAULT_VIDEO_OUT_NAME: &str = owb_video_out::DEFAULT_NAME;
 
 /// App-wide settings persisted as `<app config dir>/settings.json`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +60,13 @@ pub struct AppSettings {
     /// Idle delay in milliseconds before a moving signal edit settles on the exact
     /// replay (0..=5000). Default 300.
     pub replay_settle_ms: u32,
+    /// Stage video output (issue #28): send the Stage frame to NDI while the Stage
+    /// view is up. Only a build with the `ndi` feature can open a sender; the toggle
+    /// persists either way.
+    pub video_out: bool,
+    /// NDI source name advertised by the Stage output (normalized: control characters
+    /// dropped, trimmed, empty → `OWB Stage`, at most 64 characters).
+    pub video_out_name: String,
 }
 
 impl Default for AppSettings {
@@ -70,6 +79,8 @@ impl Default for AppSettings {
             preview_fps: DEFAULT_PREVIEW_FPS,
             replay_tail_frames: DEFAULT_REPLAY_TAIL_FRAMES,
             replay_settle_ms: DEFAULT_REPLAY_SETTLE_MS,
+            video_out: false,
+            video_out_name: DEFAULT_VIDEO_OUT_NAME.to_string(),
         }
     }
 }
@@ -85,6 +96,7 @@ pub fn normalize(settings: &mut AppSettings) {
     };
     settings.replay_tail_frames = settings.replay_tail_frames.min(MAX_REPLAY_TAIL_FRAMES);
     settings.replay_settle_ms = settings.replay_settle_ms.min(MAX_REPLAY_SETTLE_MS);
+    settings.video_out_name = owb_video_out::normalize_name(&settings.video_out_name);
 }
 
 /// Load `settings.json` from `dir`; a missing, unreadable or malformed file (including an
@@ -155,6 +167,33 @@ mod tests {
         assert_eq!(settings.preview_fps, 10.0);
         assert_eq!(settings.replay_tail_frames, 96);
         assert_eq!(settings.replay_settle_ms, 300);
+        assert!(!settings.video_out);
+        assert_eq!(settings.video_out_name, "OWB Stage");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_out_settings_round_trip_and_default_off() {
+        let dir = scratch_dir("video-out");
+        let settings = AppSettings {
+            video_out: true,
+            video_out_name: "Desk Stage".into(),
+            ..AppSettings::default()
+        };
+        save(&dir, &settings).expect("save settings with video out");
+        let text = fs::read_to_string(dir.join("settings.json")).expect("read settings.json");
+        assert!(text.contains("\"videoOut\": true"), "{text}");
+        assert!(text.contains("\"videoOutName\": \"Desk Stage\""), "{text}");
+        let loaded = load(&dir);
+        assert!(loaded.video_out);
+        assert_eq!(loaded.video_out_name, "Desk Stage");
+
+        // An older settings file without the output keys keeps NDI off.
+        fs::write(dir.join("settings.json"), r#"{"previewRes": 256}"#).expect("write old settings");
+        let old = load(&dir);
+        assert!(!old.video_out);
+        assert_eq!(old.video_out_name, "OWB Stage");
+        assert_eq!(old.preview_res, 256);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -169,6 +208,8 @@ mod tests {
             preview_fps: 24.0,
             replay_tail_frames: 48,
             replay_settle_ms: 0,
+            video_out: true,
+            video_out_name: "Desk Stage".into(),
         };
         save(&dir, &settings).expect("save settings");
         assert_eq!(load(&dir), settings);
@@ -305,12 +346,18 @@ mod tests {
             preview_fps: 0.0,
             replay_tail_frames: 0,
             replay_settle_ms: 0,
+            video_out: false,
+            video_out_name: "  ".into(),
         };
         normalize(&mut low);
         assert_eq!(low.preview_res, 128);
         assert_eq!(low.preview_fps, 1.0);
         assert_eq!(low.replay_tail_frames, 0, "0 is the exact-replay setting");
         assert_eq!(low.replay_settle_ms, 0);
+        assert_eq!(
+            low.video_out_name, "OWB Stage",
+            "a blank name takes the default"
+        );
 
         let mut high = AppSettings {
             audio_output_device: None,
@@ -320,12 +367,19 @@ mod tests {
             preview_fps: 999.0,
             replay_tail_frames: 99_999,
             replay_settle_ms: 99_999,
+            video_out: true,
+            video_out_name: "x".repeat(200),
         };
         normalize(&mut high);
         assert_eq!(high.preview_res, 1024);
         assert_eq!(high.preview_fps, 60.0);
         assert_eq!(high.replay_tail_frames, 600);
         assert_eq!(high.replay_settle_ms, 5000);
+        assert_eq!(
+            high.video_out_name.chars().count(),
+            64,
+            "the NDI source name is capped at 64 characters"
+        );
 
         let mut inside = AppSettings {
             audio_output_device: None,
@@ -335,6 +389,8 @@ mod tests {
             preview_fps: 24.0,
             replay_tail_frames: 48,
             replay_settle_ms: 0,
+            video_out: false,
+            video_out_name: "OWB Stage".into(),
         };
         normalize(&mut inside);
         assert_eq!(inside.preview_res, 256);

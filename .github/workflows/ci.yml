@@ -61,6 +61,11 @@ jobs:
       # runner too. The multicast interop test is `#[ignore]`d; the unit tests run here.
       - name: Link feature builds and its tests pass
         run: cargo test -p owb-control --features link
+      # The optional NDI Stage output backend (issue #28): grafton-ndi loads the NDI
+      # runtime dynamically, so the feature builds on the runner without the NDI SDK; its
+      # unit tests cover the no-op config, frame validation and the missing-runtime path.
+      - name: NDI output feature builds and its tests pass
+        run: cargo test -p owb-video-out --features ndi
       - name: Simulator self-test (the acceptance gate)
         run: cargo run -q -p owb-cli -- selftest
       - name: CRT profile harness compiles and matches the library
@@ -93,6 +98,8 @@ jobs:
             app/src-tauri -> target
       - name: Tests
         run: cargo test --workspace
+      - name: NDI output feature builds and its tests pass
+        run: cargo test -p owb-video-out --features ndi
       - name: Simulator self-test (the acceptance gate)
         run: cargo run -q -p owb-cli -- selftest
       - name: CRT profile harness compiles and matches the library

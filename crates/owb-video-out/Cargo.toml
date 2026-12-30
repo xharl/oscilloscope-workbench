@@ -1,0 +1,20 @@
+[package]
+name = "owb-video-out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional Stage video output (NDI) for Oscilloscope Workbench"
+
+# The default build inherits the workspace MSRV. The optional `ndi` feature pulls in
+# `grafton-ndi`, which needs Rust 1.88; it is never compiled into a base build.
+rust-version.workspace = true
+
+[features]
+default = []
+# NDI 6 output through `grafton-ndi`: the crate loads the NDI runtime dynamically at
+# run time, so the feature builds without an NDI SDK installed and stays optional.
+ndi = ["dep:grafton-ndi"]
+
+[dependencies]
+grafton-ndi = { version = "3.1", optional = true }

@@ -14,9 +14,19 @@ per target (`rack`, `project`, `stage`), draws newest-wins once per animation fr
 `#stageView` with the 590×602 `#stageTube`, the 512×512 `#stageScreen`/`#stageCanvas` and the
 `#stageHud` / `#stageTag` / `#stageHint` / `#stageErr` overlays; entering Stage registers the
 `stage` target (the request carries `['project','stage']` from SEQ or `['rack','stage']` from
-Rack), and the canvas is contain-fitted in the glass. Window output is the only surface today
-— NDI, Spout and recording stay out of scope (D7 in `live-design.md`) and would be another
-presenter/worker target with no renderer change.
+Rack), and the canvas is contain-fitted in the glass.
+
+**NDI output (issue #28)** is the one video route out of the app. The preview request carries
+`stage: true` while the Stage view is up; after the webview send, the preview thread hands the
+same RGBA8 frame (width, height, preview fps) to `owb_video_out::StageOut`, which sends it as
+an NDI 6 frame (RGBA, rate = the preview fps) when the app was built with the `ndi` feature and
+the Settings **OUTPUT** toggle is on. The crate has no video dependency with the feature off —
+the call is a no-op and the transport is byte-identical — and the optional `grafton-ndi`
+dependency loads the NDI runtime dynamically (no SDK at build time; Rust 1.88 for that feature
+build). A missing runtime or refused sender is reported through `video_out_status` (`error`),
+never fatal; the sender name is `videoOutName` (default `OWB Stage`). Output stops when the
+Stage view exits (the snapshot's `stage` flag flips off). Spout and recording remain out of
+scope.
 
 ## Morph and 3D geometry
 

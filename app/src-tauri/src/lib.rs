@@ -58,6 +58,7 @@ pub mod preview;
 pub mod rack_play;
 pub mod render;
 pub mod settings;
+pub mod video_out;
 
 use settings::AppSettings;
 
@@ -5530,6 +5531,7 @@ async fn save_settings(
     app: tauri::AppHandle,
     cc: State<'_, CcRuntime>,
     handle: State<'_, EngineHandle>,
+    video_out: State<'_, video_out::VideoOutHandle>,
     mut settings: AppSettings,
 ) -> Result<(), String> {
     let dir = app
@@ -5539,6 +5541,7 @@ async fn save_settings(
     crate::settings::normalize(&mut settings);
     crate::settings::save(&dir, &settings)?;
     cc.apply_midi_settings(settings.midi_in_enabled, settings.midi_in_port.as_deref());
+    video_out.configure(settings.video_out, &settings.video_out_name);
     let tail_frames = settings.replay_tail_frames;
     on_worker(&handle, move |reply| Job::ReplayPolicy {
         tail_frames,
@@ -6814,7 +6817,13 @@ pub fn run() {
     let boot_tx = engine.sender().ok();
     let rack_play = rack_play::RackPlayHandle::with_cc(Some(cc.clone()));
     let live_frames = rack_play.live_frames();
-    let preview = preview::PreviewHandle::new(engine.sender().ok(), Some(live_frames));
+    let video_out = video_out::VideoOutHandle::new(false, owb_video_out::DEFAULT_NAME);
+    let preview = preview::PreviewHandle::new(
+        engine.sender().ok(),
+        Some(live_frames),
+        std::sync::Arc::new(video_out.clone()),
+    );
+    let boot_video_out = video_out.clone();
     let watch_preview = preview.clone();
     let watch_cc = cc.clone();
     let boot_cc = cc.clone();
@@ -6825,6 +6834,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(engine)
         .manage(preview)
+        .manage(video_out)
         .manage(cc)
         .manage(rack_play)
         .manage(LiveHandle::with_cc(Some(boot_cc.clone())))
@@ -6835,6 +6845,7 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 let saved = settings::load(&dir);
                 boot_cc.apply_midi_settings(saved.midi_in_enabled, saved.midi_in_port.as_deref());
+                boot_video_out.configure(saved.video_out, &saved.video_out_name);
                 if let Some(tx) = boot_tx {
                     let (reply, _ignored) = mpsc::channel();
                     let _ = tx.send(Job::ReplayPolicy {
@@ -6898,6 +6909,7 @@ pub fn run() {
             rack_graph,
             get_settings,
             save_settings,
+            video_out::video_out_status,
             render::render_capabilities,
             render::render_start,
             render::render_status,
@@ -11504,6 +11516,7 @@ mod tests {
             has_b: false,
             mute: false,
             live_frames: false,
+            stage: false,
             rack: None,
             path: None,
             project: None,

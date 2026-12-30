@@ -237,7 +237,11 @@ modules (the deck pages beyond nine).
      so; `CANCEL` mid-video leaves no partial file and shows `Cancelled — no files written`.
 2. **Settings (`S`).** `AUDIO`: output device list + Refresh + note (`live_devices`); `MIDI IN`:
    enable checkbox, input device, Refresh + note (`midi_ports`), persisted in `settings.json`;
-   `PLAYBACK`: preview raster 256/384/448/512/640/768, preview fps 1–60; `SCREEN`: look rows
+   `PLAYBACK`: preview raster 256/384/448/512/640/768, preview fps 1–60, replay tail/settle;
+   `OUTPUT`: NDI output checkbox + source name + status note from `video_out_status` — on a
+   base build the note reads "This build has no NDI output …"; on an `--features ndi` build
+   with the NDI 6 runtime installed the note goes from `NDI armed` to `NDI live — "<name>" ·
+   N frames sent` while Stage is up, and a missing runtime shows `NDI error — …`; `SCREEN`: look rows
    (`look.exposure/bloom/halo/persistence`), blanking, Look type Scope/Oracle, profile select,
    `RESET LOOK DEFAULTS`; `VERSION`; `SAVE` / `RESET TO DEFAULTS` / status. Save persists
    across restart; Reset returns `{System default, 512, 10}`; an old `previewRes: 1024` loads
@@ -284,8 +288,9 @@ On every surface a focused button/keycap must not swallow `Space`; `Esc` blurs a
 - **WebView2 at 125 %.** Set Windows display scaling to 125 % (or use `WEBVIEW2_ADDITIONAL_
   BROWSER_ARGUMENTS="--force-device-scale-factor=1.25"`), open the app at the maximum window
   size: the nameplate keys stay on one row, no surface scrolls sideways, the 26 px status strip
-  stays visible, the Render/Settings sheets fit without an internal scrollbar, and the drawer
-  scrolls only vertically. Repeat at 100 %.
+  stays visible, the Settings sheet scrolls only inside its card (its content is taller than
+  880 px — measured 1057 px with OUTPUT, 943 px before it; the card keeps `overflow-y: auto`),
+  and the drawer scrolls only vertically. Repeat at 100 %.
 - **Fullscreen.** `F` in Stage on Windows and Linux: the window fills the monitor (no window
   title bar), the tube re-centres and the HUD/hints stay inside the screen; `Esc` restores the
   previous surface at windowed size. If `set_fullscreen` is refused on the platform, the
@@ -306,7 +311,7 @@ caption in the docs noting they are real app captures once replaced.
 | `docs/images/owb-gui-sequencer.png` | SEQ, `tests/data/showcase/showcase.owb` open (cue field, scene panels, triggers, live config, three deck modules) | 1440×880 |
 | `docs/images/owb-gui-stage.png` | Stage from SEQ with the HUD visible | 1440×880 |
 | `docs/images/owb-gui-render.png` | Render sheet open over Rack (source Rack loop, AV output, destination/progress visible) | 1440×880 |
-| `docs/images/owb-gui-settings.png` | Settings sheet open (AUDIO, MIDI IN, PLAYBACK, SCREEN, VERSION) | 1440×880 |
+| `docs/images/owb-gui-settings.png` | Settings sheet open (AUDIO, MIDI IN, PLAYBACK, OUTPUT, SCREEN, VERSION) | 1440×880 |
 | `docs/images/owb-gui-drawer.png` | Rack with `D` drawer open (Debug trace canvas visible) | 1440×880 |
 
 Every image under `docs/images/` must be referenced by a doc: the set above plus
@@ -334,6 +339,7 @@ Every image under `docs/images/` must be referenced by a doc: the set above plus
 | HW16 | Rack `STREAM`: `SOURCE B` → `STREAM`, pick an input/loopback device, play | `#rackMixStreamStat` shows rate/channels/buffered ms, dropouts stay low; mixing another source into the device is audible in channel B; the scope shows the captured trace while playing | | |
 | HW17 | Rack `STREAM`: unplug the device mid-run / reopen a `.osc` naming a missing device | play thread reports the error in the `#rackAudioLine` title or `#mixStreamStat` note; a missing saved device falls back to the default input with `saved device not found — using default input`; no crash | | |
 | HW18 | Rack audible play latency (#35): play, then move a gain/fader knob | `rack_play_status.bufferedMs` sits at 1–2 frames (≈ 17–33 ms at 60 fps / 96 kHz, not the 682.7 ms ring capacity); `latencyMs` ≈ fill + device buffer (> 0, tens of ms) and the audio line shows `· <ms> ms`; the knob change is heard within a frame or two (no ~0.1 s lag); `underruns` stays flat after startup; with `n = 4096` the ring is 170.7 ms of capacity and the readout says so | | |
+| HW19 | Stage NDI output (issue #28; build with `--features ndi`, NDI 6 runtime installed) | enable Settings **OUTPUT**, enter Stage → an NDI receiver on the LAN (Studio Monitor) shows the Stage frame at the preview rate; `video_out_status` shows `active` with frames rising; exiting Stage stops output; a build without `ndi` or with the runtime removed reports the note/error and Stage still works | | |
 
 ## 9. What is NOT expected to work yet — do not file these
 

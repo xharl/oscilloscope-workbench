@@ -6,6 +6,26 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Added
 
+- **Stage NDI output behind an optional build feature (issue #28)** — `Stage` can now route its
+  frame to NDI (cross-platform, NDI 6) while the Stage view is up. New workspace crate
+  `owb-video-out` owns the frame sink: with its `ndi` feature off (the default) it has no video
+  dependency and `send_rgba` is a no-op, so the base build's preview transport and Stage are
+  byte-identical to before; with `ndi` on, `grafton-ndi` (optional dep, runtime loaded
+  dynamically — no NDI SDK at build time; Rust 1.88 for that feature build) sends the preview
+  thread's RGBA frame as an NDI frame at the preview fps. The app crate gains the `ndi` feature
+  (`cargo build --features ndi`), `settings.json` gains `videoOut` / `videoOutName` (default
+  off, `OWB Stage`; the name is sanitized in app and backend), Settings gains an **OUTPUT**
+  section (toggle, source name, note from the new `video_out_status` command — 57 commands
+  total), and `PreviewRequest` gains `stage: bool` (set while the Stage view is up) so the
+  preview thread forwards the frame right after the webview send; exiting Stage pushes the
+  flag off so a running preview stops outputting. A missing NDI runtime, refused sender, short
+  buffer or bad frame size is recorded in `video_out_status.error` instead of failing the app,
+  and a failed attach is retried only on the next settings change. Tested: 8 unit tests in
+  `owb-video-out` (both feature states, run in CI as `cargo test -p owb-video-out --features
+  ndi`), settings round-trip/old-file/normalize tests, `video_out` handle tests; the app crate
+  cross-checks with and without `--features ndi`. `docs/gui.md`, `docs/live.md`,
+  `docs/live-design.md` (D7) and `README.md` updated. Spout remains out of scope.
+
 - **OSC `/owb/param/<group>/<name>` writes in the live session and the Rack preview (issue #33)**
   — `owb-control::osc` already parsed the registry route into a `Param` event; now it is
   consumed. `Session::on_osc` (and `ShowRuntime`/the GUI live session) routes a write onto the

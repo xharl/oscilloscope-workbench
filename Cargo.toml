@@ -14,6 +14,7 @@ members = [
     "crates/owb-react",
     "crates/owb-project",
     "crates/owb-cli",
+    "crates/owb-video-out",
 ]
 exclude = ["app"]
 

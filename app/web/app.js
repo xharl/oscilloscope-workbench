@@ -235,7 +235,7 @@
   };
 
   // App-wide settings persisted by the backend (`get_settings` / `save_settings`).
-  const DEFAULT_SETTINGS = { audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512, previewFps: 10, replayTailFrames: 96, replaySettleMs: 300 };
+  const DEFAULT_SETTINGS = { audioOutputDevice: null, midiInEnabled: false, midiInPort: null, previewRes: 512, previewFps: 10, replayTailFrames: 96, replaySettleMs: 300, videoOut: false, videoOutName: 'OWB Stage' };
   let appSettings = { ...DEFAULT_SETTINGS };
 
   const IMPORT_KINDS = {
@@ -812,6 +812,10 @@
       // LOOP off: the preview thread stops on the last frame instead of wrapping it
       // behind the front end's back (the project surface loops from its document).
       loopPlay: surface === 'rack' ? Boolean(state.loop) : true,
+      // Stage video output (issue #28): while the Stage view is up the preview thread
+      // also forwards the frame to the NDI sink (a no-op unless the build has the
+      // `ndi` feature and the Settings OUTPUT toggle is on).
+      stage: Boolean(pv.stageActive),
     };
     if (surface === 'rack') {
       const custom = Boolean(state.customGraph);
@@ -4664,6 +4668,75 @@
     setText('#settingsReplaySettleValue', String(replaySettleMs()));
   }
 
+  // ── Stage video output (issue #28) ────────────────────────────────────────────
+  // The preview thread forwards the Stage frame to an NDI sender when the app is built
+  // with the `ndi` feature and the OUTPUT toggle is on (`videoOut` / `videoOutName` in
+  // settings.json). The name sanitizer mirrors the backend's: control characters
+  // dropped, trimmed, empty → `OWB Stage`, at most 64 characters. `video_out_status`
+  // feeds the note under the controls.
+  const VIDEO_OUT_DEFAULT_NAME = 'OWB Stage';
+
+  function normalizeVideoOutName(name) {
+    const cleaned = String(name == null ? '' : name).replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    const cut = Array.from(cleaned).slice(0, 64).join('').trimEnd();
+    return cut || VIDEO_OUT_DEFAULT_NAME;
+  }
+
+  function syncVideoOutSettingsUi() {
+    const chk = $('#settingsVideoOut');
+    if (chk) chk.checked = Boolean(appSettings.videoOut);
+    const nameIn = $('#settingsVideoOutName');
+    if (nameIn) {
+      nameIn.value = normalizeVideoOutName(appSettings.videoOutName);
+      nameIn.disabled = !chk || !chk.checked;
+    }
+  }
+
+  function initVideoOutSettingsUi() {
+    const chk = $('#settingsVideoOut');
+    if (!chk || chk.dataset.bound) return;
+    chk.dataset.bound = '1';
+    chk.addEventListener('change', () => {
+      const nameIn = $('#settingsVideoOutName');
+      if (nameIn) nameIn.disabled = !chk.checked;
+    });
+  }
+
+  async function refreshVideoOutStatus() {
+    const note = $('#settingsVideoOutNote');
+    if (!note) return;
+    let st = null;
+    try {
+      st = await invoke('video_out_status');
+    } catch (err) {
+      st = null;
+    }
+    if (!st || typeof st !== 'object') {
+      setText('#settingsVideoOutNote', 'NDI output status unavailable in this build');
+      return;
+    }
+    if (!st.compiled) {
+      setText('#settingsVideoOutNote',
+        'This build has no NDI output — build the app with --features ndi and install the NDI 6 runtime');
+      return;
+    }
+    if (st.error) {
+      setText('#settingsVideoOutNote', `NDI error — ${st.error}`);
+      return;
+    }
+    if (!st.enabled) {
+      setText('#settingsVideoOutNote', 'NDI output off');
+      return;
+    }
+    const frames = Number(st.framesSent) || 0;
+    if (st.active) {
+      setText('#settingsVideoOutNote',
+        `NDI live — "${st.name}" · ${frames} frame${frames === 1 ? '' : 's'} sent`);
+      return;
+    }
+    setText('#settingsVideoOutNote', `NDI armed — "${st.name}" · enter Stage to send frames`);
+  }
+
   // Apply persisted settings: the audio device lands in `appSettings`; the raster and
   // fps are the registry params (`render.raster`, `render.preview_fps`) — persisted
   // values are normalized to what the registry exposes (an old 1024 maps to the
@@ -4690,8 +4763,11 @@
       replaySettleMs: Number.isFinite(Number(s.replaySettleMs))
         ? Math.max(0, Math.min(5000, Math.round(Number(s.replaySettleMs))))
         : DEFAULT_SETTINGS.replaySettleMs,
+      videoOut: Boolean(s.videoOut),
+      videoOutName: normalizeVideoOutName(s.videoOutName),
     };
     syncMidiSettingsUi();
+    syncVideoOutSettingsUi();
     if (appSettings.audioOutputDevice === null ||
         !setSelectValue($('#wbDevice'), appSettings.audioOutputDevice)) {
       setSelectValue($('#wbDevice'), null);
@@ -4769,6 +4845,8 @@
     syncSettingsControls();
     ensureMidiSettingsUi();
     syncMidiSettingsUi();
+    initVideoOutSettingsUi();
+    syncVideoOutSettingsUi();
     setText('#settingsStatus', '');
     setText('#settingsAudioNote', '');
     setText('#settingsMidiNote', '');
@@ -4776,6 +4854,7 @@
     trapSheet(dlg);
     refreshSettingsAudioDevices();
     refreshSettingsMidiPorts();
+    refreshVideoOutStatus();
   }
 
   async function saveSettingsFromDialog() {
@@ -4823,11 +4902,15 @@
         previewFps: state.preview.playFps,
         replayTailFrames: replayTail,
         replaySettleMs: replaySettle,
+        videoOut: Boolean($('#settingsVideoOut') && $('#settingsVideoOut').checked),
+        videoOutName: normalizeVideoOutName($('#settingsVideoOutName') && $('#settingsVideoOutName').value),
       };
       await invoke('save_settings', { settings });
       appSettings = { ...settings };
       syncSettingsControls();
       syncMidiSettingsUi();
+      syncVideoOutSettingsUi();
+      refreshVideoOutStatus();
       setText('#settingsStatus', 'saved');
       // A device change while the Rack is audible restarts the play thread on the new
       // output (`rack_play_start` joins the previous run).
@@ -4858,11 +4941,15 @@
         previewFps: state.preview.playFps,
         replayTailFrames: DEFAULT_SETTINGS.replayTailFrames,
         replaySettleMs: DEFAULT_SETTINGS.replaySettleMs,
+        videoOut: false,
+        videoOutName: DEFAULT_SETTINGS.videoOutName,
       };
       await invoke('save_settings', { settings });
       appSettings = { ...settings };
       syncSettingsControls();
       syncMidiSettingsUi();
+      syncVideoOutSettingsUi();
+      refreshVideoOutStatus();
       const sel = $('#settingsAudioDevice');
       if (sel) sel.value = '';
       setText('#settingsStatus', 'reset to defaults');
@@ -10505,6 +10592,17 @@
     }
     // Clear the stage bitmap only on exit: a failed render keeps the last good frame.
     pv.stageActive = false;
+    // The Stage flag rides the preview snapshot; push it off so a running preview
+    // thread stops forwarding frames to the NDI output without waiting for the next
+    // render (the surface restore below re-renders anyway).
+    if (pv.active && pv.surface) {
+      try {
+        const snap = buildPreviewSnapshot(pv.surface, false);
+        if (snap) queuePreviewUpdate(snap);
+      } catch (err) {
+        // Best effort: the surface restore below rebuilds the snapshot.
+      }
+    }
     clearStageCanvas();
     hideStageError();
     const view = $('#stageView');
