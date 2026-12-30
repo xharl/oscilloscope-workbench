@@ -256,12 +256,16 @@ thread "owb-rack-play" (started by Play, stopped by Pause):
   state.mix.file` and the gain pairs from its own registry values when `source = file`.
 - **Stream source while paused**: the preview stays **generator-only** (there is no
   deterministic slice); the mixer group notes `preview shows channel A only while paused`.
-- **While playing with `source = stream`** the preview draws the play thread's last mixed
-  frame: the runner publishes every post-mix frame into a shared `LiveFrameSlot`, the
-  preview snapshot carries `liveFrames: true`, and the preview thread rasterises that `xy`
-  through the scope look at the preview raster (`Engine::preview_live_frame`, a dedicated
-  live simulator so the paused graph render keeps its own replay state). The scope shows
-  what the device was fed, captured channel B included. Paused keeps the rules above.
+- **While the play thread runs** (any channel-B source) the preview draws the play thread's
+  own frames — one frame bus (issue #36): the runner publishes every post-mix block (`xy` =
+  the slice the sink gets, `n`, the frame index, the gains echo, the beat) on
+  `RackPlayHandle`'s `FrameBus`, the preview snapshot carries `liveFrames: true`, and the
+  preview thread draws the newest block latest-wins through the Rack's own tube
+  (`Engine::preview_live_frame` — the same `sim` the paused graph render uses, so pausing at
+  the play thread's last frame composites the cached beam instead of replaying). The scope
+  shows exactly what the device was fed, captured channel B and the tap-modulated values
+  included; a tick with no new block sends nothing. Paused keeps the rules above, and a
+  refused/absent play thread leaves `liveFrames` off so the preview stays on the graph path.
 - **Muted**: the preview draws the silenced output — a flat trace at the centre (the beam
   at rest) — because mute is applied in the mix step, not in the device write. The
   `#audioState` / `#btnMute` state says `muted`.

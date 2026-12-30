@@ -184,6 +184,30 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Changed
 
+- **One frame bus: the picture is the audio thread's post-mix block (issue #36)** — the Rack
+  play thread and the live show thread were each one producer of the graph/document while the
+  preview re-evaluated the same surface for the picture (a second tube that could disagree). New
+  `owb_project::FrameBus` (`FrameBlock { seq, frame, n, xy, gains, beat }`): the audio thread
+  publishes the block it feeds the DAC — post-mix `xy`, the frame index, the gains echo and the
+  beat — the sink stays the exact (blocking) consumer, the preview and the Stage read it
+  latest-wins (`latest()` + a monotonic `seq` cursor, so a tick with no new block sends nothing),
+  and an append consumer reads every block in order (`next_after`/`wait_next`, a
+  `BUS_HISTORY`-block window whose `seq` gap names what it missed). `RackRunner` publishes on
+  `RackPlayHandle`'s bus for every frame; `LiveRunner::turn` publishes the frame it hands the
+  sink (a silence frame when the transport has no beat) on the show's bus, which `LiveHandle`
+  shares with the preview. `Engine::preview_live_frame` now deposits the block in the Rack's own
+  `sim` (the `live_sim`/`live_rgb` second tube is gone) and `Engine::project_live_frame` deposits
+  the show's block in the document's own tube instead of `frame_at` + a second bed read; both
+  return the block's gains echo, beat and frame index. The webview sets `liveFrames` while the
+  Rack play thread runs (`state.rackPlay.running`) or a live run is active, and the 15 Hz
+  `live_status` poll only moves the readouts. Tests: 7 `frame_bus` unit tests (latest-wins,
+  sequential order, ring gap, blocking wait, non-blocking publish, seq across `clear`),
+  `live_preview_frame_draws_the_block_through_the_rack_tube` (block drawn, echo carried, paused
+  frame at the block's index is already current — no reset, no replay),
+  `live_runner_publishes_the_post_mix_block_on_the_bus`, the Rack bus test, and the stream/tap
+  tests updated to read the block. `docs/architecture.md` §3, `docs/gui.md` and `docs/live.md`
+  updated.
+
 - **Docs aligned with the live-tap, take and motion work; README trimmed** — `docs/gui.md` now
   documents the Rack's audio-tap path (the play thread taps channel B pre-mix, latches
   `Oscillation.tap_modulators` once per tap frame, and the preview draws the play thread's

@@ -40,14 +40,19 @@ mixing, so a GUI run and a CLI run at the same frame agree sample for sample.
 The bed loader lives in `owb_audio::music::MusicBed` (shared by the CLI, the GUI and the
 Rack mixer).
 
-The SEQ preview pane draws the **post-mix** signal too: `live_status` publishes the bed path
-and gains (`music`, `mixShape`, `mixMusic`) plus the live frame counter, and the front end
-passes `music` / `mixShape` / `mixMusic` / `mixFrame` (= `frames − 1`) on its preview request
-(`preview_start`/`preview_update`, and on `project_render` when that command is used).
-`Engine::project_frame_image` — shared by `preview_frame` and `project_frame_raw` — loads the
-bed once per path (cached at 96 kHz) and runs the same `mix_into` with bed slice `k·n..k·n+n`
-before the tube — so the panel draws the pair the device is fed, not the shape alone. A
-scrubbed beat (no `mixFrame`) falls back to `floor(beat / bpf)`.
+The SEQ preview pane draws the **post-mix** signal too. **While a live run is active the pane
+draws the live thread's own post-mix block** (issue #36): `LiveRunner::turn` publishes the frame
+it hands the sink — `xy` (document mixer + bed summed), `n`, the frame index, the gains echo
+`[shape_x, shape_y, music_l, music_r]` and the beat — on the show's `FrameBus`, and the preview
+snapshot carries `liveFrames: true` so the preview thread rasterises the newest block through the
+document's own tube (`Engine::project_live_frame`). Nothing is re-evaluated for the picture: no
+`frame_at`, no second bed read. `live_status` still publishes the bed path and gains (`music`,
+`mixShape`, `mixMusic`) plus the live frame counter for the readouts.
+**While paused** the pane evaluates the document itself: `Engine::project_frame_image` (shared by
+`preview_frame` and `project_frame_raw`) loads the bed once per path (cached at 96 kHz) and runs
+the same `mix_into` with bed slice `k·n..k·n+n` before the tube when the request carries `music` /
+`mixShape` / `mixMusic` / `mixFrame` (= `frames − 1`); a scrubbed beat (no `mixFrame`) falls back
+to `floor(beat / bpf)`.
 
 ## Rack mixer — the oscillation document block
 
