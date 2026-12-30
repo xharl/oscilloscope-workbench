@@ -39,8 +39,6 @@ owb-control = { path = "crates/owb-control" }
 owb-project = { path = "crates/owb-project" }
 # the CLI replays WAVs through the audio tap (`owb show --dry --tap`).
 owb-react = { path = "crates/owb-react" }
-# Optional Stage video output (NDI behind the `ndi` feature, issue #28).
-owb-video-out = { path = "crates/owb-video-out" }
 
 # The CRT composite / beam are tight per-pixel loops over 1 M px planes: one codegen unit
 # and thin LTO let the compiler inline across `owb-sim` module boundaries (perf-profile.md
