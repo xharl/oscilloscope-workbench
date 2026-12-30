@@ -24,7 +24,7 @@ use std::time::Instant;
 use owb_core::geo::Geo;
 use owb_geom::morph::{MorphMode, MorphPlan};
 use owb_graph::{FrameCtx, Plan, Registry, Value};
-use owb_project::{parse_project, OscMotion, Oscillation, ProjectEngine, TransitionKind};
+use owb_project::{parse_project, MotionSpec, Oscillation, ProjectEngine, TransitionKind};
 use owb_scan::{scan_frame, Allocation, Blanking, OrderMode, ScanParams};
 use owb_sim::ScopeProfile;
 
@@ -39,7 +39,7 @@ struct Side {
     geo_id: String,
     scan_id: String,
     xform: Option<(String, Vec<f64>)>,
-    motion: OscMotion,
+    motion: MotionSpec,
     n: u32,
     fs: f64,
     bpm: f64,
@@ -87,7 +87,7 @@ impl Side {
             geo_id,
             scan_id,
             xform,
-            motion: osc.motion,
+            motion: osc.motion.clone(),
             n,
             fs,
             bpm,
@@ -108,7 +108,7 @@ impl Side {
         let Some((id, base)) = &self.xform else {
             return;
         };
-        let params = self.motion.transform_params(base, local_beat);
+        let params = owb_project::motion::transform_params(&self.motion, base, local_beat);
         let same = self
             .plan
             .params(id)

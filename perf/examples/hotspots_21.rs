@@ -23,7 +23,7 @@ use std::time::Instant;
 use owb_core::geo::Geo;
 use owb_geom::morph::{MorphMode, MorphPlan};
 use owb_graph::{FrameCtx, Plan, Registry, Value};
-use owb_project::{parse_project, OscMotion, Oscillation, Project, ProjectEngine, TransitionKind};
+use owb_project::{parse_project, MotionSpec, Oscillation, Project, ProjectEngine, TransitionKind};
 use owb_sim::ScopeProfile;
 
 /// Repeats per fixed-beat call (the min is reported).
@@ -39,7 +39,7 @@ struct Side {
     plan: Plan,
     geo_id: String,
     xform: Option<(String, Vec<f64>)>,
-    motion: OscMotion,
+    motion: MotionSpec,
     n: u32,
     fs: f64,
     bpm: f64,
@@ -86,7 +86,7 @@ impl Side {
             plan,
             geo_id,
             xform,
-            motion: osc.motion,
+            motion: osc.motion.clone(),
             n,
             fs,
             bpm,
@@ -107,7 +107,7 @@ impl Side {
         let Some((id, base)) = &self.xform else {
             return;
         };
-        let params = self.motion.transform_params(base, local_beat);
+        let params = owb_project::motion::transform_params(&self.motion, base, local_beat);
         let same = self
             .plan
             .params(id)

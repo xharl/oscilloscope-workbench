@@ -230,11 +230,16 @@ A **pure function of beat** (no wall clock, no RNG): `frame_at(beat) -> Result<F
      `out_local` for the outgoing one — same rule as step 2, so both keep animating for the whole
      window), a `MorphPlan` built between them (`owb_geom::morph::MorphMode` default), `eval(a)` →
      the morphed Geo → scanned with the incoming scan params. The read is the geometry node's
-     ancestor closure only (the scan does not run again). Rebuilt per evaluated beat
-     (deterministic); correspondence is computed from the current pair, so both sides keep
-     moving. At the endpoints (`a ≤ 0` / `a ≥ 1`) no correspondence is built: that side's own
-     Geo, motion included, is scanned, so `a = 0` is the outgoing side's frame at `out_local` and
-     `a = 1` the incoming side's at `in_local` (only the frame index stays the incoming cue's).
+     ancestor closure only (the scan does not run again). Cached in two levels (issue #42): the
+     **correspondence** (stroke pairing, direction, seam) is keyed on the pair's topology and
+     solved once from a canonical pose (each side at its own local beat 0), and the **plan
+     geometry** is re-fitted at the current pose whenever either side's points move — so a
+     static pair builds one plan for the window, a swaying pair keeps one correspondence for the
+     whole window, and the frame is always the current pose. A topology change (stroke count,
+     id, point count, closed flag) solves a new correspondence. At the endpoints (`a ≤ 0` /
+     `a ≥ 1`) no correspondence is built: that side's own Geo, motion included, is scanned, so
+     `a = 0` is the outgoing side's frame at `out_local` and `a = 1` the incoming side's at
+     `in_local` (only the frame index stays the incoming cue's).
 5. `ctx.frame` for the scan = `floor(local_beat_s · fs / n)` per side (so `scan`'s own frame-based
    behaviour follows the beat too).
 6. **scene overrides** (`docs/project.md` §6.1): when a cue names a scene, that cue's side
@@ -294,12 +299,14 @@ Recording inside a project is the `automation` track (§2); audio output and the
 belong to the hosts (`owb project play`, `owb show`, the app's Go live).
 
 **Cost note — dense geometry in morphs.** A cross-cue `morph` transition or a local
-`Oscillation.morph` resamples and aligns both sides per evaluated beat, so the cost scales
-with the stroke point count. In a cue with a cross-cue morph transition plus a local variant
-morph, an `import-parametric` curve at `n = 2048` with a `resample` node at `max_step = 0.002`
-measured 55–63 ms/frame in `frame_at`; retuning the curve to `n = 1024` and the `resample`
-step to `0.02` brought it to 5.4 ms/frame. Prefer coarser parametric density in morph-heavy
-cues.
+`Oscillation.morph` resamples both sides and re-fits each pair's similarity per evaluated
+beat, so the cost scales with the stroke point count. In a cue with a cross-cue morph
+transition plus a local variant morph, an `import-parametric` curve at `n = 2048` with a
+`resample` node at `max_step = 0.002` measured 55–63 ms/frame in `frame_at`; retuning the
+curve to `n = 1024` and the `resample` step to `0.02` brought it to 5.4 ms/frame. Prefer
+coarser parametric density in morph-heavy cues. (Those figures are pre-#42, when the
+assignment and the offset/direction search also re-ran every frame; since #42 only the
+geometry is re-fitted per frame and the search runs once per topology.)
 
 ## 4. MIDI clock follower (`owb-control`, module `clock`)
 

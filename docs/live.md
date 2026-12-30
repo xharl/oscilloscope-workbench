@@ -101,8 +101,11 @@ scope.
   and a `.osc` deserialises it to `None`.
 - **Endpoints** — `t = 0` returns A's pre-camera geometry (the source frame, byte-identical
   to no morph); `t = 1` returns B's geometry exactly (`MorphPlan::eval(1)` is not used at
-  the endpoint). A local morph plan is cached in a separate slot keyed on `mode` plus both
-  sides' geometry fingerprint and counted by `ProjectEngine::morph_plan_builds()`.
+  the endpoint). A local morph's correspondence is cached in its own slot, keyed on `mode`
+  plus both sides' topology and solved from the canonical pose (both sides at local beat 0);
+  the plan geometry is re-fitted per pose — counted by
+  `ProjectEngine::morph_plan_builds()`, the correspondence solves by
+  `ProjectEngine::morph_correspondence_solves()` (issue #42).
 - The correspondence itself is 3D: `owb_geom::morph::procrustes` takes the planar 2D
   closed form when both sides are coplanar (`z` constant, bit-identical goldens) and
   Horn's unit-quaternion 3D similarity otherwise, so a reflection is never fitted.

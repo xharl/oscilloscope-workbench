@@ -233,23 +233,30 @@ All parameterisable by modulators (functions of frame index):
   outputs z = 0. Scanner stays 2D.
 - **Warp** — bend, twist, taper, spherize, polar, noise displacement (displacement field;
   topology untouched).
-- **Morph** — two Geo inputs + `t` → interpolated Geo. Correspondence plan built once and
+- **Morph** — two Geo inputs + `t` → interpolated Geo. Correspondence built once and
   cached: stroke matching → equal point count by arc-length resampling → start-point and
   direction alignment → optional Procrustes (scale/rotate/translate) → unmatched strokes
   collapse to a point. Modes: `pair` (same topology), `auto` (exact assignment on a
-  composite cost, default, #42), `single` (concatenate each side into one stroke first). The
-  plan is keyed on the topology of both inputs (it survives a rigid transform of an input,
-  #42); 3D morph is the same in R³.
+  composite cost, default, #42), `single` (concatenate each side into one stroke first).
+  `auto` prices "unmatched" (one dummy row/column per stroke at `COLLAPSE_COST` /
+  `DROP_COST`, above the composite cost of position, length, extent and principal axis),
+  and each candidate start offset is scored by the residual left **after** its own
+  Procrustes fit (#42). The **correspondence** is keyed on the topology of both inputs and
+  solved from a canonical pose, so it survives a rigid transform **and** beat-driven motion
+  (#42); the plan geometry is re-fitted per pose from it. 3D morph is the same in R³.
 - **Fit / Align** — bbox fit to frame, centre, equal aspect.
 - **Extrude / Revolve** (later) — 2D → 3D wireframe.
 - **SelectByGroup / Style** — filter layers, assign weights (e.g. brighten a tool).
 - **Simplify / Resample / Smooth** — as before.
 
 Rules:
-- **Morph inputs must be topologically static.** Animate after the morph (transform the
-  result), never the morph inputs — otherwise correspondence re-solves every frame and the
-  figure flickers.
-- Morph cost is O(K) lerp per frame; the plan build is the one-time cost.
+- **Morph inputs may animate, but their topology must not change mid-window.** A stroke
+  added, removed, re-id'd or re-pointed between two frames of the same window is a new
+  correspondence: the plan re-solves and the figure can jump (#42). Beat-driven motion does
+  not — the correspondence is solved once per topology from a canonical pose and the
+  geometry is re-fitted per frame, so a swaying side keeps one correspondence.
+- Morph cost is O(K) lerp per frame and O(K) per pair to re-fit at a new pose; the
+  assignment and the offset/direction search are the one-time cost, paid once per topology.
 - The stroke-id contract survives every op: transform/warp/morph keep ids, so ordering and
   stable animation are preserved.
 - Video stays deferred (precomputed vector sequence); arbitrary bytes → novelty raster

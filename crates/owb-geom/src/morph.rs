@@ -5,21 +5,35 @@
 //! # Purpose
 //!
 //! `MorphPlan::build(a, b, mode)` solves the correspondence between two `Geo`s
-//! **once**; `eval(t)` then costs O(K) per frame. Inputs are required to be
-//! topologically static (architecture §9.3) — animate *after* the morph.
+//! **once**; `eval(t)` then costs O(K) per frame. The correspondence is
+//! **pose-free** (see "The correspondence" below), so the inputs may animate —
+//! beat-driven motion — as long as their **topology** holds across the window
+//! (architecture §9.3): a moving side keeps one correspondence, and the plan is
+//! re-fitted at each pose from it (`MorphPlan::build_with`).
 //!
 //! # Pipeline
 //!
 //! 1. **Match strokes** (`MorphMode`):
 //! - `Pair` — stroke `i` of `a` ↔ stroke `i` of `b`. If the stroke counts
 //! differ the request is not a pairing, so the plan falls back to `Auto`.
-//! - `Auto` — greedy nearest-centroid matching over all `(i, j)` candidate
-//! pairs, sorted by (squared centroid distance, i, j) so ties resolve to the
-//! lower indices. Every matched pair is kept; the surplus `a` strokes are
-//! *collapsed to a point* (they shrink to their own centroid). Surplus `b`
-//! strokes have no `a` stroke to attach to and therefore cannot appear in
-//! the output, whose topology is `a`'s; they are dropped (documented
-//! limitation, see "Topology" below).
+//! - `Auto` — a **minimum-cost assignment** of `a` strokes to `b` strokes,
+//! solved exactly (Hungarian / shortest augmenting path, `O(n³)` in
+//! `n = na + nb` strokes). The pairing cost is composite — squared centroid
+//! distance over the scene scale, relative arc-length difference, relative
+//! RMS-extent difference and the principal-axis disagreement (`pair_cost`) —
+//! so two strokes are paired for their whole shape, not for their centroids
+//! alone. **"Unmatched" is priced**, not leftover: the assignment is solved on
+//! a matrix augmented with one dummy column per `a` stroke (leaving it
+//! unmatched, `COLLAPSE_COST`) and one dummy row per `b` stroke (leaving it
+//! unmatched, `DROP_COST`), so the solver buys a collapse or a drop only when
+//! the pairing it replaces costs more than both prices together. Ties resolve
+//! to the lower indices. An unmatched `a` stroke is collapsed to its own
+//! centroid; an unmatched `b` stroke has no `a` stroke to attach to and cannot
+//! appear in the output, whose topology is `a`'s, so it is dropped (see
+//! "Topology" below). A pairing that cannot be costed (a non-finite
+//! coordinate) is priced above every collapse, so it is never preferred. Above
+//! `EXACT_ASSIGN_MAX` strokes the solver is skipped for the historical greedy
+//! nearest-centroid pairing — the documented limit of the exact path.
 //! - `Single` — each side is concatenated (stroke visit order; closed members
 //! repeat their first point so the loop is drawn before the jump) into one
 //! open stroke, then the two single strokes are matched. A side that is
@@ -41,18 +55,31 @@
 //! it as a loop would sample its midpoint and halve the stroke.
 //!
 //! 3. **Align each pair.** Direction (`forward` / `reversed`) and — for pairs
-//! that are closed on both sides — a cyclic start offset are searched at a
-//! coarse stride (`max(1, K_pair/32)`) and then refined at stride 1 around the
-//! winning coarse candidate. The cost is `Σ_i |a_i − b_σ(i)|²` with
-//! `σ(i) = start + dir·i (mod k)`. Candidates are visited in a fixed order
-//! (forward before reversed, ascending offset) and only a *strictly* smaller
-//! residual replaces the incumbent, so ties resolve to the first candidate and
-//! the result is deterministic. Open pairs have no meaningful cyclic offset
-//! (a shift would invent a join segment), so only reversal is tried.
+//! that are closed on both sides — a cyclic start offset are searched, and
+//! **every candidate is scored by the residual left *after* its own Procrustes
+//! solve**: `Σ_i |a_i − T(b_σ(i))|²` with `σ(i) = start + dir·i (mod k)` and
+//! `T` the similarity fitted for that candidate (step 4; the plain residual
+//! when no similarity is kept). Scoring the raw L2 residual before fitting —
+//! the pre-#42 rule — can pick an offset that a similarity transform would
+//! have made worse than another, and a high-frequency loop is where that
+//! happens. Up to `EXHAUSTIVE_ALIGN_MAX` points every offset of both
+//! directions is scored; above it the coarse stride (`max(1, K_pair/32)`) is
+//! scored the same way and refined at stride 1 around the winning coarse
+//! candidate. Candidates are visited in a fixed order (forward before
+//! reversed, ascending offset) and only a strictly smaller score replaces
+//! the incumbent, so ties resolve to the first candidate and the result is
+//! deterministic. Two candidates whose aligned residuals agree to within
+//! `FIT_TIE·max(raw)` are a **tie**, not a preference — a loop that a
+//! similarity fits at every offset (a circle) or a palindromic resampled
+//! segment has no post-alignment preference to express — and the plain raw
+//! residual decides between them (by more than the same tolerance, else the
+//! incumbent stays). Open pairs have no meaningful cyclic offset (a shift would
+//! invent a join segment), so only reversal is tried.
 //!
-//! 4. **Procrustes (optional).** For the chosen alignment a similarity
-//! `T(p) = s·R·p + t` (uniform scale, proper rotation `R` with
-//! `det(R) = +1`, translation) maps `b`'s aligned points onto `a`'s.
+//! 4. **Procrustes (optional).** Every candidate alignment is scored with its
+//! own similarity `T(p) = s·R·p + t` (uniform scale, proper rotation `R` with
+//! `det(R) = +1`, translation), which maps `b`'s aligned points onto `a`'s;
+//! the winner's fit is the one the pair keeps.
 //! - **Planar fast path.** When the aligned `a` and `b` points are planar
 //! in the sense the old code always assumed — every `z` of each side
 //! equals its first `z` bit-exactly (no epsilon) — the historical 2D
@@ -81,6 +108,20 @@
 //! lerp along the aligned correspondence. The output `Geo` carries `a`'s
 //! stroke structure (`id`, `weight`, `group`, `closed`, stroke order) and
 //! `a.version + 1`.
+//!
+//! # The correspondence (issue #42)
+//!
+//! Steps 1 and 3 — which `a` stroke pairs with which `b` stroke and each pair's
+//! direction and start offset — are what a [`Correspondence`] holds: the
+//! expensive, **pose-free** part of a plan. [`MorphPlan::correspondence`] solves
+//! it; [`MorphPlan::build_with`] turns it into a [`MorphPlan`] for any other pose
+//! of the same topology (resample both sides, fit each pair's similarity, no
+//! search); [`MorphPlan::build`] is the two composed. A caller whose geometries
+//! move — beat-driven motion — therefore solves the correspondence once and
+//! re-reads only the geometry, so the seam and the direction cannot flip from
+//! frame to frame while the topology holds. Solve it from a **canonical pose** to
+//! keep it a pure function of the document: the engine uses each side's geometry
+//! at its own local beat 0 (the argument is on its `TopologyKey`).
 //!
 //! # Endpoint invariant vs. Procrustes
 //!
@@ -111,8 +152,11 @@
 //! # Topology and edge cases
 //!
 //! - The output has exactly `a`'s strokes: `b`-only strokes cannot be shown
-//! without inventing geometry, so `Auto` drops them. `Single` deliberately
-//! changes topology to one stroke (that is the mode's contract).
+//! without inventing geometry, so `Auto` drops them, and an `a` stroke the
+//! assignment leaves unmatched collapses to its own centroid — both are priced
+//! decisions of the assignment (step 1), not a consequence of the stroke counts
+//! alone. `Single` deliberately changes topology to one stroke (that is the
+//! mode's contract).
 //! - Either input empty (or an empty `Single` side) ⇒ empty plan; `eval` returns
 //! an empty `Geo` (no panic, no placeholder body).
 //! - Strokes with 0/1 points, zero length, or non-finite coordinates never
@@ -137,9 +181,12 @@
 //!
 //! # Complexity
 //!
-//! Build is `O(K_pair · (2·K_pair/stride + 2·stride))` per pair for the search
-//! (≈ `O(K_pair)` with stride `K_pair/32`), plus one Procrustes pass (the 3D
-//! solve adds a constant-size 4×4 Jacobi eigensolve); `eval` is `O(K)` plus
+//! `Auto`'s assignment is `O((na + nb)³)` (a few ms at `EXACT_ASSIGN_MAX = 256`).
+//! Per pair the alignment search costs one Procrustes fit per candidate: `2·K`
+//! candidates exhaustively for `K ≤ EXHAUSTIVE_ALIGN_MAX`, otherwise
+//! `2·(K/stride) + 2·stride` candidates (≈ `O(K)` with stride `K/32`); the 3D
+//! solve adds a constant-size 4×4 Jacobi eigensolve. [`MorphPlan::build_with`]
+//! costs one Procrustes fit per pair and no search. `eval` is `O(K)` plus
 //! `O(strokes)` for the per-pair trig, which is resolved once per pair per
 //! `eval` rather than once per point (issue #55).
 use owb_core::geo::{Geo, Stroke, StrokeId, P3};
@@ -148,15 +195,15 @@ use owb_core::geo::{Geo, Stroke, StrokeId, P3};
 pub enum MorphMode {
     /// Same stroke topology: stroke i of a -> stroke i of b.
     Pair,
-    /// Nearest-centroid stroke matching (default).
+    /// Minimum-cost stroke assignment (default).
     Auto,
     /// Concatenate each side into one stroke first.
     Single,
 }
 
 impl Default for MorphMode {
-    /// The mode used when a caller names none: [`MorphMode::Auto`], the nearest-centroid
-    /// matching the mode's own doc marks as the default.
+    /// The mode used when a caller names none: [`MorphMode::Auto`], the exact assignment the
+    /// mode's own doc marks as the default.
     fn default() -> Self {
         Self::Auto
     }
@@ -436,25 +483,69 @@ impl SimParams {
 
 impl MorphPlan {
     pub fn build(a: &Geo, b: &Geo, mode: MorphMode) -> MorphPlan {
+        let corr = MorphPlan::correspondence(a, b, mode);
+        MorphPlan::build_with(a, b, mode, &corr)
+            .expect("a correspondence solved for this pair describes it")
+    }
+
+    /// Solve the **correspondence** for `(a, b, mode)`: the stroke assignment, each
+    /// pair's direction and its cyclic start offset — the expensive, pose-free part of
+    /// a plan (module docs, "The correspondence").
+    pub fn correspondence(a: &Geo, b: &Geo, mode: MorphMode) -> Correspondence {
+        let mode = effective_mode(a, b, mode);
+        let pairs = if a.strokes.is_empty() || b.strokes.is_empty() {
+            Vec::new()
+        } else {
+            match mode {
+                MorphMode::Single => single_matches(a, b),
+                MorphMode::Pair => paired_matches(a, b),
+                MorphMode::Auto => auto_matches(a, b),
+            }
+        };
+        Correspondence { mode, pairs }
+    }
+
+    /// Build the plan for `(a, b)` from an already solved [`Correspondence`]:
+    /// resample both sides and fit each pair's similarity at **this** pose, reusing
+    /// the cached pairing, direction and start offset instead of searching for them
+    /// again. `None` when `corr` does not describe this pair ([`Correspondence::fits`]).
+    pub fn build_with(
+        a: &Geo,
+        b: &Geo,
+        mode: MorphMode,
+        corr: &Correspondence,
+    ) -> Option<MorphPlan> {
+        if !corr.fits(a, b, mode) {
+            return None;
+        }
         // An empty side has nothing to correspond to; an empty plan keeps every
         // operation total and panics nowhere.
         let mut pairs = if a.strokes.is_empty() || b.strokes.is_empty() {
             Vec::new()
         } else {
-            match mode {
-                MorphMode::Single => build_single(a, b),
-                MorphMode::Pair if a.strokes.len() == b.strokes.len() => build_paired(a, b),
-                // `Pair` with mismatched counts is not a pairing: fall back.
-                MorphMode::Pair | MorphMode::Auto => build_auto(a, b),
+            match corr.mode {
+                // A `Single` side with no points concatenates to nothing: an empty plan
+                // (the correspondence is empty too — `fits` said so).
+                MorphMode::Single if corr.pairs.is_empty() => Vec::new(),
+                MorphMode::Single => build_single(a, b, corr.pairs[0]),
+                _ => a
+                    .strokes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sa)| {
+                        let m = corr.pairs[i];
+                        make_pair(sa, m.b.map(|j| &b.strokes[j]), m.start, m.rev)
+                    })
+                    .collect(),
             }
         };
         // A pair with no points is not geometry: `eval` must never emit a
         // zero-point stroke (issue #7).
         pairs.retain(|p| !p.from.is_empty());
-        MorphPlan {
+        Some(MorphPlan {
             pairs,
             version: a.version.saturating_add(1),
-        }
+        })
     }
 
     /// Interpolate at t in [0, 1]; t = 0 -> a, t = 1 -> b. Topology comes from a.
@@ -508,24 +599,361 @@ impl MorphPlan {
     }
 }
 
-// ---------------------------------------------------------------- plan builders
+// ---------------------------------------------------------------- correspondence
 
-/// `Pair`: same index on both sides.
-fn build_paired(a: &Geo, b: &Geo) -> Vec<PairPlan> {
+/// One `a` stroke's place in a [`Correspondence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PairMatch {
+    /// `b` stroke index, or `None` when this `a` stroke collapses to its centroid.
+    b: Option<usize>,
+    /// Index of the `b` point that corresponds to `from[0]`.
+    start: usize,
+    /// The correspondence runs through `b` backwards.
+    rev: bool,
+}
+
+/// The **correspondence** between two `Geo`s: which `a` stroke pairs with which `b`
+/// stroke and how each pair is aligned (direction and cyclic start offset) — no
+/// points (issue #42).
+///
+/// A correspondence is the expensive, pose-free half of a [`MorphPlan`]: the stroke
+/// assignment (`Auto` is a minimum-cost assignment with a priced collapse, module docs
+/// step 1) and the offset/direction search (step 3, scored after the Procrustes fit).
+/// [`MorphPlan::build_with`] turns it into a plan for any pose of the same topology, so
+/// a caller whose geometries move — beat-driven motion — solves the correspondence
+/// once and keeps it for the whole window while the geometry is re-read every frame.
+///
+/// It is derived from the two geometries' *shape*, so solve it from a canonical pose
+/// to keep it a pure function of the document: a correspondence solved from a swaying
+/// pose is only as stable as the sway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Correspondence {
+    /// The mode it was solved in — `Pair` with mismatched stroke counts is `Auto`.
+    mode: MorphMode,
+    /// One entry per `a` stroke, in `a`'s order.
+    pairs: Vec<PairMatch>,
+}
+
+impl Correspondence {
+    /// `true` when this correspondence still describes the `(a, b)` pair at `mode`:
+    /// the same effective mode and stroke topology, one entry per `a` stroke, every
+    /// `b` index in range and each `b` stroke claimed at most once.
+    pub fn fits(&self, a: &Geo, b: &Geo, mode: MorphMode) -> bool {
+        if effective_mode(a, b, mode) != self.mode {
+            return false;
+        }
+        let expected = if a.strokes.is_empty() || b.strokes.is_empty() {
+            // An empty side is an empty plan whatever the mode (module docs).
+            0
+        } else {
+            match self.mode {
+                MorphMode::Single => {
+                    if concat_side(a).is_some() && concat_side(b).is_some() {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => a.strokes.len(),
+            }
+        };
+        if self.pairs.len() != expected {
+            return false;
+        }
+        let nb = b.strokes.len();
+        let mut claimed = vec![false; nb];
+        for p in &self.pairs {
+            if let Some(j) = p.b {
+                if j >= nb || claimed[j] {
+                    return false;
+                }
+                claimed[j] = true;
+            }
+        }
+        true
+    }
+}
+
+/// `Pair` with mismatched stroke counts is not a pairing: it solves as `Auto`.
+fn effective_mode(a: &Geo, b: &Geo, mode: MorphMode) -> MorphMode {
+    match mode {
+        MorphMode::Pair if a.strokes.len() != b.strokes.len() => MorphMode::Auto,
+        other => other,
+    }
+}
+
+/// `Pair`: stroke `i` of `a` ↔ stroke `i` of `b`.
+fn paired_matches(a: &Geo, b: &Geo) -> Vec<PairMatch> {
     a.strokes
         .iter()
         .zip(b.strokes.iter())
-        .map(|(sa, sb)| make_pair(sa, Some(sb)))
+        .enumerate()
+        .map(|(i, (sa, sb))| {
+            let (start, rev) = align_pair(sa, Some(sb));
+            PairMatch {
+                b: Some(i),
+                start,
+                rev,
+            }
+        })
         .collect()
 }
 
-/// `Auto`: greedy nearest-centroid matching, surplus `a` strokes collapse.
-fn build_auto(a: &Geo, b: &Geo) -> Vec<PairPlan> {
+/// `Auto`: the minimum-cost assignment of `a` strokes to `b` strokes, each pair then
+/// aligned.
+fn auto_matches(a: &Geo, b: &Geo) -> Vec<PairMatch> {
+    let na = a.strokes.len();
+    let assigned = if a.strokes.len() + b.strokes.len() <= EXACT_ASSIGN_MAX {
+        assign_auto(a, b)
+    } else {
+        // Documented limit: above `EXACT_ASSIGN_MAX` strokes the cubic solver is
+        // skipped for the historical greedy nearest-centroid pairing.
+        greedy_auto(a, b)
+    };
+    (0..na)
+        .map(|i| {
+            let (start, rev) = align_pair(&a.strokes[i], assigned[i].map(|j| &b.strokes[j]));
+            PairMatch {
+                b: assigned[i],
+                start,
+                rev,
+            }
+        })
+        .collect()
+}
+
+/// `Single`: one concatenated stroke per side, one pair.
+fn single_matches(a: &Geo, b: &Geo) -> Vec<PairMatch> {
+    let (Some((pa, ca)), Some((pb, cb))) = (concat_side(a), concat_side(b)) else {
+        return Vec::new();
+    };
+    let k = pa.len().max(pb.len());
+    if k < 2 {
+        return vec![PairMatch {
+            b: Some(0),
+            start: 0,
+            rev: false,
+        }];
+    }
+    let from = resample(&pa, ca, k);
+    let to = resample(&pb, cb, k);
+    let (start, rev, _sim) = align(&from, &to, ca && cb);
+    vec![PairMatch {
+        b: Some(0),
+        start,
+        rev,
+    }]
+}
+
+/// The alignment (`start`, `rev`) the search picks for one stroke pair.
+fn align_pair(sa: &Stroke, sb: Option<&Stroke>) -> (usize, bool) {
+    let Some(sb) = sb else {
+        return (0, false);
+    };
+    let k = sa.pts.len().max(sb.pts.len());
+    if k < 2 {
+        return (0, false);
+    }
+    let from = resample(&sa.pts, sa.closed, k);
+    let to = resample(&sb.pts, sb.closed, k);
+    let cyclic = is_loop(&sa.pts, sa.closed) && is_loop(&sb.pts, sb.closed);
+    let (start, rev, _sim) = align(&from, &to, cyclic);
+    (start, rev)
+}
+
+// ---------------------------------------------------------------- stroke matching
+
+/// Weight of the squared centroid distance (over the scene scale) in [`pair_cost`].
+const W_POS: f64 = 0.5;
+/// Weight of the squared relative arc-length difference in [`pair_cost`].
+const W_LEN: f64 = 0.5;
+/// Weight of the squared relative RMS-extent difference in [`pair_cost`].
+const W_EXT: f64 = 0.5;
+/// Weight of the principal-axis disagreement in [`pair_cost`].
+const W_ORI: f64 = 0.5;
+
+/// Price of leaving an `a` stroke unmatched: it collapses to its own centroid.
+const COLLAPSE_COST: f64 = 1.0;
+/// Price of leaving a `b` stroke unmatched: it is dropped (the output is `a`'s
+/// topology).
+const DROP_COST: f64 = 1.0;
+/// Cost handed to the solver for a pairing that cannot be costed (a non-finite
+/// coordinate): finite, but dearer than every collapse or drop, so it is never
+/// preferred while any alternative exists.
+const UNMATCHABLE_COST: f64 = 1e9;
+/// Above `na + nb` strokes the cubic assignment is skipped for the greedy pairing;
+/// 256 strokes is ≈ 17M operations, a few milliseconds.
+const EXACT_ASSIGN_MAX: usize = 256;
+
+/// The shape descriptors `Auto` costs a stroke pair by.
+struct StrokeShape {
+    centroid: P3,
+    /// Arc length along the vertex chain (closing segment included for a loop).
+    length: f64,
+    /// RMS radius of the points about the centroid.
+    extent: f64,
+    /// Unit principal axis (largest-variance direction about the centroid); `None`
+    /// when the points have no spread to have an axis along.
+    axis: Option<[f64; 3]>,
+}
+
+/// The descriptors of one stroke: mean, length, RMS extent and principal axis.
+fn shape_of(s: &Stroke) -> StrokeShape {
+    let pts = &s.pts;
+    let c = centroid(pts);
+    let chain = chain_of(pts, s.closed);
+    let mut length = 0.0;
+    for w in chain.windows(2) {
+        length += dist(w[0], w[1]);
+    }
+    let mut var = 0.0;
+    let mut cov = [[0.0f64; 3]; 3];
+    for p in pts {
+        let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
+        for (r, row) in cov.iter_mut().enumerate() {
+            for (col, cell) in row.iter_mut().enumerate() {
+                *cell += d[r] * d[col];
+            }
+        }
+        var += d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    }
+    let extent = if pts.is_empty() {
+        0.0
+    } else {
+        (var / pts.len() as f64).sqrt()
+    };
+    let axis = if extent > 0.0 && extent.is_finite() {
+        principal_axis(cov)
+    } else {
+        None
+    };
+    StrokeShape {
+        centroid: c,
+        length,
+        extent,
+        axis,
+    }
+}
+
+/// `(x − y)² / (x + y)²` for two non-negative magnitudes: a scale-free difference in
+/// `[0, 1]`, `0` when both are zero (and NaN-free for finite input).
+fn rel_diff(x: f64, y: f64) -> f64 {
+    let sum = x.abs() + y.abs();
+    if sum > 0.0 {
+        let r = (x - y) / sum;
+        r * r
+    } else {
+        0.0
+    }
+}
+
+/// The composite cost of pairing `a` stroke `fa` with `b` stroke `fb`: position,
+/// arc length, RMS extent and principal axis. Every term is scale-free or normalised
+/// by the scene scale, so the costs of different pairs are comparable; a pairing whose
+/// numbers are not finite is [`UNMATCHABLE_COST`].
+fn pair_cost(fa: &StrokeShape, fb: &StrokeShape, scale: f64) -> f64 {
+    let d = dist(fa.centroid, fb.centroid) / scale;
+    let pos = W_POS * d * d;
+    let len = W_LEN * rel_diff(fa.length, fb.length);
+    let ext = W_EXT * rel_diff(fa.extent, fb.extent);
+    let ori = match (fa.axis, fb.axis) {
+        // An axis line has no direction: a reversed axis is the same axis.
+        (Some(u), Some(v)) => {
+            let dot = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]).abs();
+            W_ORI * (1.0 - dot)
+        }
+        _ => 0.0,
+    };
+    let cost = pos + len + ext + ori;
+    if cost.is_finite() {
+        cost
+    } else {
+        UNMATCHABLE_COST
+    }
+}
+
+/// Length scale of the two geometries together: the largest side of the union
+/// bounding box over their finite points, or `1.0` when there is none.
+fn scene_scale(a: &Geo, b: &Geo) -> f64 {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    let mut any = false;
+    for geo in [a, b] {
+        for stroke in &geo.strokes {
+            for p in &stroke.pts {
+                for c in 0..3 {
+                    if p[c].is_finite() {
+                        lo[c] = lo[c].min(p[c]);
+                        hi[c] = hi[c].max(p[c]);
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+    if !any {
+        return 1.0;
+    }
+    let span = (0..3)
+        .map(|c| if hi[c] >= lo[c] { hi[c] - lo[c] } else { 0.0 })
+        .fold(0.0, f64::max);
+    if span > 0.0 && span.is_finite() {
+        span
+    } else {
+        1.0
+    }
+}
+
+/// `Auto`: the minimum-cost assignment of `a` strokes to `b` strokes with a priced
+/// collapse and drop. Returns, per `a` stroke, its matched `b` stroke or `None`.
+///
+/// Rows are the `a` strokes followed by one dummy row per `b` stroke (a dropped `b`);
+/// columns are the `b` strokes followed by one dummy column per `a` stroke (a collapsed
+/// `a`). A dummy row in a real column pays [`DROP_COST`], a real row in a dummy column
+/// pays [`COLLAPSE_COST`], and dummy × dummy is free — it decides nothing about a real
+/// stroke. Every real row is placed exactly once and every real column filled exactly
+/// once, so the total is the sum of the pairs' costs plus the prices of the strokes
+/// left over, and the solver minimises it exactly.
+fn assign_auto(a: &Geo, b: &Geo) -> Vec<Option<usize>> {
     let na = a.strokes.len();
     let nb = b.strokes.len();
-    if na == 0 || nb == 0 {
-        return Vec::new();
+    let scale = scene_scale(a, b);
+    let fa: Vec<StrokeShape> = a.strokes.iter().map(shape_of).collect();
+    let fb: Vec<StrokeShape> = b.strokes.iter().map(shape_of).collect();
+    let n = na + nb;
+    let mut cost = vec![vec![0.0f64; n]; n];
+    for i in 0..na {
+        for j in 0..nb {
+            cost[i][j] = pair_cost(&fa[i], &fb[j], scale);
+        }
+        for j in 0..na {
+            cost[i][nb + j] = COLLAPSE_COST;
+        }
     }
+    for i in 0..nb {
+        for cell in cost[na + i].iter_mut().take(nb) {
+            *cell = DROP_COST;
+        }
+    }
+    let cols = min_cost_assignment(&cost);
+    (0..na)
+        .map(|i| {
+            let j = cols[i];
+            if j < nb {
+                Some(j)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// `Auto` above the exact solver's size limit: the historical greedy nearest-centroid
+/// pairing — every `(i, j)` candidate sorted by (squared centroid distance, i, j), each
+/// stroke used at most once, so ties resolve to the lower indices.
+fn greedy_auto(a: &Geo, b: &Geo) -> Vec<Option<usize>> {
+    let na = a.strokes.len();
+    let nb = b.strokes.len();
     let ca: Vec<P3> = a.strokes.iter().map(|s| centroid(&s.pts)).collect();
     let cb: Vec<P3> = b.strokes.iter().map(|s| centroid(&s.pts)).collect();
     let mut cand: Vec<(f64, usize, usize)> = Vec::with_capacity(na * nb);
@@ -548,13 +976,81 @@ fn build_auto(a: &Geo, b: &Geo) -> Vec<PairPlan> {
             matched[i] = Some(j);
         }
     }
-    (0..na)
-        .map(|i| make_pair(&a.strokes[i], matched[i].map(|j| &b.strokes[j])))
-        .collect()
+    matched
 }
 
-/// `Single`: one stroke per side.
-fn build_single(a: &Geo, b: &Geo) -> Vec<PairPlan> {
+/// Minimum-cost **assignment** on a square cost matrix: Hungarian / shortest
+/// augmenting path with potentials, `O(n³)`, deterministic.
+///
+/// Returns `col_of_row[r]` = the column assigned to row `r`. Rows are added in order;
+/// the augmenting path always relaxes the lowest-numbered column that achieves the
+/// minimum slack, so ties resolve to the lower indices and the same matrix always
+/// gives the same answer.
+fn min_cost_assignment(cost: &[Vec<f64>]) -> Vec<usize> {
+    let n = cost.len();
+    // 1-indexed: `p[j]` is the row matched to column `j` (`0` = free), `way[j]` the
+    // column the augmenting path reached `j` from.
+    let mut u = vec![0.0f64; n + 1];
+    let mut v = vec![0.0f64; n + 1];
+    let mut p = vec![0usize; n + 1];
+    let mut way = vec![0usize; n + 1];
+    for i in 1..=n {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![f64::INFINITY; n + 1];
+        let mut used = vec![false; n + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let row = &cost[i0 - 1];
+            let mut delta = f64::INFINITY;
+            let mut j1 = 0usize;
+            for j in 1..=n {
+                if !used[j] {
+                    let cur = row[j - 1] - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=n {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else if j > 0 {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+    let mut col_of_row = vec![0usize; n];
+    for j in 1..=n {
+        col_of_row[p[j] - 1] = j - 1;
+    }
+    col_of_row
+}
+
+// ---------------------------------------------------------------- plan builders
+
+/// `Single`: one stroke per side, aligned by the pair's cached `(start, rev)`.
+fn build_single(a: &Geo, b: &Geo, m: PairMatch) -> Vec<PairPlan> {
     let (Some((pa, ca)), Some((pb, cb))) = (concat_side(a), concat_side(b)) else {
         return Vec::new();
     };
@@ -562,7 +1058,10 @@ fn build_single(a: &Geo, b: &Geo) -> Vec<PairPlan> {
     let k = pa.len().max(pb.len());
     let from = resample(&pa, ca, k);
     let to = resample(&pb, cb, k);
-    let (start, rev, sim) = align(&from, &to, ca && cb);
+    let cyclic = ca && cb;
+    let start = if cyclic && k > 0 { m.start % k } else { 0 };
+    let rev = m.rev && k >= 2;
+    let sim = procrustes(&from, &to, start, rev);
     vec![PairPlan {
         from,
         to,
@@ -610,19 +1109,19 @@ fn concat_side(geo: &Geo) -> Option<(Vec<P3>, bool)> {
     Some((pts, closed))
 }
 
-/// Equalise one pair and align it. `sb == None` collapses `sa` to its centroid.
-fn make_pair(sa: &Stroke, sb: Option<&Stroke>) -> PairPlan {
+/// Equalise one pair and fit it at the cached alignment. `sb == None` collapses `sa`
+/// to its centroid.
+fn make_pair(sa: &Stroke, sb: Option<&Stroke>, start: usize, rev: bool) -> PairPlan {
     let (from, to, start, rev, sim) = match sb {
         Some(sb) => {
             let k = sa.pts.len().max(sb.pts.len());
             let from = resample(&sa.pts, sa.closed, k);
             let to = resample(&sb.pts, sb.closed, k);
             // Cyclic start offsets only make sense when both sides are loops.
-            let (start, rev, sim) = align(
-                &from,
-                &to,
-                is_loop(&sa.pts, sa.closed) && is_loop(&sb.pts, sb.closed),
-            );
+            let cyclic = is_loop(&sa.pts, sa.closed) && is_loop(&sb.pts, sb.closed);
+            let start = if cyclic && k > 0 { start % k } else { 0 };
+            let rev = rev && k >= 2;
+            let sim = procrustes(&from, &to, start, rev);
             (from, to, start, rev, sim)
         }
         None => {
@@ -680,39 +1179,116 @@ fn residual(from: &[P3], to: &[P3], start: usize, rev: bool) -> f64 {
     residual_sim(from, to, start, rev, None)
 }
 
-/// Pick direction + start offset (coarse stride, then step 1), then Procrustes.
+/// Largest point count the alignment search scores exhaustively (`2·K` candidates);
+/// above it the coarse stride scan runs and is refined around its winner.
+const EXHAUSTIVE_ALIGN_MAX: usize = 200;
+
+/// Two candidates whose post-alignment residuals agree to within this much of the raw
+/// residual are equally explained by their similarity fits (see [`candidate_better`]).
+const FIT_TIE: f64 = 1e-9;
+
+/// `true` when the candidate `(aligned, raw)` beats the incumbent `(best_aligned,
+/// best_raw)`: a strictly smaller post-alignment residual wins, and a candidate whose
+/// fit is refused (no similarity) is scored by its raw residual.
+///
+/// Two candidates that agree to within `FIT_TIE` of the raw residual are equally well
+/// explained by their fits, and the **raw** residual then decides — by more than the
+/// same tolerance, because a near-tie (a palindromic `from` against a reversed `to`, a
+/// circle against any offset) is a symmetry, not a preference: it keeps the incumbent,
+/// which is the earlier candidate in the visit order. That tie-break is what makes the
+/// search well-posed on a rotation-invariant loop: a circle fits to noise at *every*
+/// offset, so the aligned residuals are noise and only the raw residual knows which
+/// seam the correspondence should draw (a similarity would rather rotate the
+/// correspondence than move the seam).
+fn candidate_better(aligned: f64, raw: f64, best: (f64, f64)) -> bool {
+    if !aligned.is_finite() {
+        return false;
+    }
+    let (best_aligned, best_raw) = best;
+    if !best_aligned.is_finite() || !best_raw.is_finite() {
+        // No incumbent yet (the search starts at +∞): the first finite candidate takes it.
+        return raw.is_finite();
+    }
+    let eps = raw.abs().max(best_raw.abs()) * FIT_TIE;
+    if aligned < best_aligned - eps {
+        true
+    } else if aligned > best_aligned + eps {
+        false
+    } else {
+        raw < best_raw - eps
+    }
+}
+
+/// Pick direction + start offset, each candidate scored by the residual left after its
+/// own Procrustes solve, and keep that fit.
 fn align(from: &[P3], to: &[P3], cyclic: bool) -> (usize, bool, Option<Sim2>) {
     let k = from.len();
     if k < 2 || to.len() != k {
         return (0, false, None);
     }
-    let stride = if cyclic { (k / 32).max(1) } else { k };
-    let mut best = (f64::INFINITY, 0usize, false);
+    // (aligned residual, raw residual) of the incumbent, plus its offset, direction and
+    // fit. Candidates are visited in a fixed order (forward before reversed, ascending
+    // offset) and only a strictly better score replaces the incumbent, so ties resolve
+    // to the first candidate and the result is deterministic.
+    let mut best_score = (f64::INFINITY, f64::INFINITY);
+    let mut best: (usize, bool, Option<Sim2>) = (0, false, None);
+    let consider = |off: usize,
+                    rev: bool,
+                    best: &mut (usize, bool, Option<Sim2>),
+                    best_score: &mut (f64, f64)| {
+        let (aligned, raw, sim) = procrustes_scored(from, to, off, rev);
+        if candidate_better(aligned, raw, *best_score) {
+            *best_score = (aligned, raw);
+            *best = (off, rev, sim);
+        }
+    };
+    if !cyclic {
+        // An open pair has no cyclic offset: only the two directions are candidates.
+        for rev in [false, true] {
+            consider(0, rev, &mut best, &mut best_score);
+        }
+        return best;
+    }
+    if k <= EXHAUSTIVE_ALIGN_MAX {
+        for rev in [false, true] {
+            for off in 0..k {
+                consider(off, rev, &mut best, &mut best_score);
+            }
+        }
+        return best;
+    }
+    let stride = (k / 32).max(1);
     for rev in [false, true] {
         let mut off = 0;
         while off < k {
-            let r = residual(from, to, off, rev);
-            if r < best.0 {
-                best = (r, off, rev);
-            }
+            consider(off, rev, &mut best, &mut best_score);
             off += stride;
         }
     }
-    if cyclic && stride > 1 {
-        let (_, boff, brev) = best;
+    if stride > 1 {
+        let (boff, brev, _) = best;
         for d in 1..stride {
             for sgn in [-1i64, 1i64] {
                 let off = (boff as i64 + sgn * d as i64).rem_euclid(k as i64) as usize;
-                let r = residual(from, to, off, brev);
-                if r < best.0 {
-                    best = (r, off, brev);
-                }
+                consider(off, brev, &mut best, &mut best_score);
             }
         }
     }
-    let (_, start, rev) = best;
-    let sim = procrustes(from, to, start, rev);
-    (start, rev, sim)
+    best
+}
+
+/// The score that ranks one candidate alignment: the residual **after** its own
+/// Procrustes fit, the raw residual before it, and that fit. A refused fit reports the
+/// plain residual as both.
+fn procrustes_scored(from: &[P3], to: &[P3], start: usize, rev: bool) -> (f64, f64, Option<Sim2>) {
+    let k = from.len();
+    if k < 2 {
+        return no_fit(from, to, start, rev);
+    }
+    if is_planar_pair(from, to, start, rev) {
+        return procrustes_planar(from, to, start, rev);
+    }
+    procrustes_3d(from, to, start, rev)
 }
 
 /// Least-squares similarity mapping `to_σ` onto `from`, kept only when it
@@ -721,14 +1297,7 @@ fn align(from: &[P3], to: &[P3], cyclic: bool) -> (usize, bool, Option<Sim2>) {
 /// Planar pairs (constant `z` on both sides, bit-exact) take the historical
 /// 2D closed form unchanged; everything else takes Horn's 3D quaternion solve.
 fn procrustes(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2> {
-    let k = from.len();
-    if k < 2 {
-        return None;
-    }
-    if is_planar_pair(from, to, start, rev) {
-        return procrustes_planar(from, to, start, rev);
-    }
-    procrustes_3d(from, to, start, rev)
+    procrustes_scored(from, to, start, rev).2
 }
 
 /// True when the aligned pair is planar in the sense the old 2D code always
@@ -744,12 +1313,18 @@ fn is_planar_pair(from: &[P3], to: &[P3], start: usize, rev: bool) -> bool {
     from.iter().all(|p| p[2] == za) && (0..k).all(|i| to[b_index(k, start, rev, i)][2] == zb)
 }
 
+/// A refused fit: the plain residual as both score and raw, no similarity.
+fn no_fit(from: &[P3], to: &[P3], start: usize, rev: bool) -> (f64, f64, Option<Sim2>) {
+    let raw = residual(from, to, start, rev);
+    (raw, raw, None)
+}
+
 /// Least-squares 2D similarity (planar fast path): `T(p) = w·p + t` in `xy`
 /// with `z` left untouched, kept only when it strictly lowers the residual.
-fn procrustes_planar(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2> {
+fn procrustes_planar(from: &[P3], to: &[P3], start: usize, rev: bool) -> (f64, f64, Option<Sim2>) {
     let k = from.len();
     if k < 2 {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let inv_k = 1.0 / k as f64;
     let mut ax = 0.0;
@@ -785,11 +1360,11 @@ fn procrustes_planar(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<
         den += vx * vx + vy * vy;
     }
     if !(den > 0.0) || !den.is_finite() || !zr.is_finite() || !zi.is_finite() {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let scale = zr.hypot(zi) / den;
     if !scale.is_finite() || !(1e-6..=1e6).contains(&scale) {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let theta = zi.atan2(zr);
     let (sin, cos) = theta.sin_cos();
@@ -798,7 +1373,7 @@ fn procrustes_planar(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<
     let tx = ax - scale * (cos * bx - sin * by);
     let ty = ay - scale * (sin * bx + cos * by);
     if !tx.is_finite() || !ty.is_finite() {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let sim = Sim2 {
         scale,
@@ -811,9 +1386,9 @@ fn procrustes_planar(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<
     let before = residual(from, to, start, rev);
     let after = residual_sim(from, to, start, rev, Some(sim));
     if after.is_finite() && after < before * (1.0 - 1e-12) {
-        Some(sim)
+        (after, before, Some(sim))
     } else {
-        None
+        (before, before, None)
     }
 }
 
@@ -822,16 +1397,16 @@ fn procrustes_planar(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<
 ///
 /// Needs at least 3 points; fewer keep no similarity. Non-finite coordinates
 /// reject the fit, so no NaN ever reaches the eigenproblem or the output.
-fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2> {
+fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> (f64, f64, Option<Sim2>) {
     let k = from.len();
     if k < 3 {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     for i in 0..k {
         let a = from[i];
         let b = to[b_index(k, start, rev, i)];
         if !a.iter().all(|c| c.is_finite()) || !b.iter().all(|c| c.is_finite()) {
-            return None;
+            return no_fit(from, to, start, rev);
         }
     }
     let inv_k = 1.0 / k as f64;
@@ -865,7 +1440,7 @@ fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2
         den += v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
     }
     if !(den > 0.0) || !den.is_finite() || !s.iter().flatten().all(|c| c.is_finite()) {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let (sxx, sxy, sxz) = (s[0][0], s[0][1], s[0][2]);
     let (syx, syy, syz) = (s[1][0], s[1][1], s[1][2]);
@@ -878,10 +1453,12 @@ fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2
         [sxz - szx, sxy + syx, -sxx + syy - szz, syz + szy],
         [syx - sxy, sxz + szx, syz + szy, -sxx - syy + szz],
     ];
-    let q = largest_eigenvector_sym4(n)?;
+    let Some(q) = largest_eigenvector_sym4(n) else {
+        return no_fit(from, to, start, rev);
+    };
     let qn = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     if !(qn > 0.0) || !qn.is_finite() {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let mut w = q[0] / qn;
     let mut x = q[1] / qn;
@@ -901,7 +1478,7 @@ fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2
         ([1.0, 0.0, 0.0], 0.0)
     };
     if !angle.is_finite() || !axis.iter().all(|c| c.is_finite()) {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let rot = Rot3 { axis, angle };
     let (sin, cos) = angle.sin_cos();
@@ -917,7 +1494,7 @@ fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2
     }
     let scale = corr / den;
     if !scale.is_finite() || !(1e-6..=1e6).contains(&scale) {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     // `t = c_a − s·R·c_b`.
     let rcb = rotate_axis_angle(axis, sin, cos, cb);
@@ -925,7 +1502,7 @@ fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2
     let ty = ca[1] - scale * rcb[1];
     let tz = ca[2] - scale * rcb[2];
     if !tx.is_finite() || !ty.is_finite() || !tz.is_finite() {
-        return None;
+        return no_fit(from, to, start, rev);
     }
     let sim = Sim2 {
         scale,
@@ -938,10 +1515,99 @@ fn procrustes_3d(from: &[P3], to: &[P3], start: usize, rev: bool) -> Option<Sim2
     let before = residual(from, to, start, rev);
     let after = residual_sim(from, to, start, rev, Some(sim));
     if after.is_finite() && after < before * (1.0 - 1e-12) {
-        Some(sim)
+        (after, before, Some(sim))
     } else {
-        None
+        (before, before, None)
     }
+}
+
+/// Unit principal axis of a symmetric 3×3 scatter matrix: the unit eigenvector of its
+/// largest algebraic eigenvalue, by the same deterministic cyclic-max Jacobi rotations
+/// as [`largest_eigenvector_sym4`]. `None` for a non-finite or zero matrix.
+fn principal_axis(mut a: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+    let mut v = [[0.0f64; 3]; 3];
+    for i in 0..3 {
+        v[i][i] = 1.0;
+    }
+    let mut anorm = 0.0f64;
+    for row in &a {
+        for &x in row {
+            if !x.is_finite() {
+                return None;
+            }
+            anorm = anorm.max(x.abs());
+        }
+    }
+    if !(anorm > 0.0) {
+        return None;
+    }
+    let tol = anorm * 1e-15;
+    for _ in 0..64 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max = 0.0f64;
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let x = a[i][j].abs();
+                if x > max {
+                    max = x;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if !(max > tol) {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+        let mut b = a;
+        for r in 0..3 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                let brp = c * arp - s * arq;
+                let brq = s * arp + c * arq;
+                b[r][p] = brp;
+                b[p][r] = brp;
+                b[r][q] = brq;
+                b[q][r] = brq;
+            }
+        }
+        b[p][p] = c * c * app - 2.0 * c * s * apq + s * s * aqq;
+        b[q][q] = s * s * app + 2.0 * c * s * apq + c * c * aqq;
+        b[p][q] = 0.0;
+        b[q][p] = 0.0;
+        a = b;
+        for r in 0..3 {
+            let vrp = v[r][p];
+            let vrq = v[r][q];
+            v[r][p] = c * vrp - s * vrq;
+            v[r][q] = s * vrp + c * vrq;
+        }
+    }
+    // Largest diagonal; ties resolve to the lowest index.
+    let mut best = 0usize;
+    for i in 1..3 {
+        if a[i][i] > a[best][best] {
+            best = i;
+        }
+    }
+    let vec = [v[0][best], v[1][best], v[2][best]];
+    let n = (vec[0] * vec[0] + vec[1] * vec[1] + vec[2] * vec[2]).sqrt();
+    if !(n > 0.0) || !n.is_finite() || !vec.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    Some([vec[0] / n, vec[1] / n, vec[2] / n])
 }
 
 /// Unit eigenvector of the largest algebraic eigenvalue of a symmetric 4×4
@@ -1293,7 +1959,7 @@ mod tests {
     // -------------------------------------------------------------- acceptance
 
     /// The enum's own doc marks `Auto` as the default, so `MorphMode::default()` is it —
-    /// and a default-built plan is the nearest-centroid plan.
+    /// and a default-built plan is the `Auto` (minimum-cost assignment) plan.
     #[test]
     fn morph_mode_default_is_auto() {
         assert_eq!(MorphMode::default(), MorphMode::Auto);
@@ -1855,6 +2521,312 @@ mod tests {
         assert!(saw_no_sim, "no plan had sim == None");
         assert!(saw_rev && saw_fwd, "plans must cover rev true and false");
         assert!(checked > 1_000, "only {checked} points checked");
+    }
+
+    // ---------------------------------------------------- correspondence (#42)
+
+    /// An open horizontal segment of length `len` centred at `(x, y)`.
+    fn seg_at(x: f64, y: f64, len: f64) -> Vec<P3> {
+        vec![[x - len / 2.0, y, 0.0], [x + len / 2.0, y, 0.0]]
+    }
+
+    /// A geometry of open strokes, one per point list.
+    fn strokes_geo(strokes: Vec<Vec<P3>>) -> Geo {
+        let mut b = GeoBuilder::new();
+        for pts in strokes {
+            b.stroke(pts, 1.0, 0);
+        }
+        b.build()
+    }
+
+    /// A lobed closed loop: `r(θ) = 1 + amp·cos(lobes·θ)` sampled at `k` uniform angles,
+    /// then `b = scale·R(phi)·a` with the sample order shifted — a fixture where the raw
+    /// L2 residual and the post-alignment residual disagree about the offset.
+    fn lobed_shifted(
+        lobes: usize,
+        amp: f64,
+        scale: f64,
+        phi_pts: usize,
+        shift: usize,
+    ) -> (Geo, Geo, usize) {
+        let k = 48usize;
+        let pts: Vec<P3> = (0..k)
+            .map(|i| {
+                let th = std::f64::consts::TAU * i as f64 / k as f64;
+                let r = 1.0 + amp * (lobes as f64 * th).cos();
+                [r * th.cos(), r * th.sin(), 0.0]
+            })
+            .collect();
+        let phi = std::f64::consts::TAU * phi_pts as f64 / k as f64;
+        let (sin, cos) = phi.sin_cos();
+        let bp: Vec<P3> = (0..k)
+            .map(|i| {
+                let q = pts[(i + shift) % k];
+                [
+                    scale * (cos * q[0] - sin * q[1]),
+                    scale * (sin * q[0] + cos * q[1]),
+                    0.0,
+                ]
+            })
+            .collect();
+        // `a_i` pairs with `b_{(i + start) mod k}`, and `b_j` is `a_{(j + shift)}`'s image:
+        // the point-for-point correspondence starts at `start = k - shift`.
+        (geo_of(pts, true), geo_of(bp, true), k - shift)
+    }
+
+    /// Issue #42: `Auto` is a minimum-cost assignment, not a greedy nearest-centroid pass.
+    /// Greedy takes the closest pair first and is left paying for the far one; the exact
+    /// assignment takes the two cheap pairs together.
+    #[test]
+    fn issue_42_exact_assignment_beats_greedy() {
+        // a0 at x = 0, a1 at x = 1; b0 at x = 0.9, b1 at x = 2 (all identical segments, so
+        // the cost is the centroid term alone). Greedy pairs a1-b0 (0.1) and then a0-b1
+        // (2.0): 2.1. The exact assignment takes a0-b0 (0.9) and a1-b1 (1.0): 1.9.
+        let a = strokes_geo(vec![seg_at(0.0, 0.0, 0.4), seg_at(1.0, 0.0, 0.4)]);
+        let b = strokes_geo(vec![seg_at(0.9, 0.0, 0.4), seg_at(2.0, 0.0, 0.4)]);
+        let corr = MorphPlan::correspondence(&a, &b, MorphMode::Auto);
+        let matched: Vec<Option<usize>> = corr.pairs.iter().map(|p| p.b).collect();
+        assert_eq!(
+            matched,
+            vec![Some(0), Some(1)],
+            "the exact assignment must pair a0-b0 and a1-b1"
+        );
+        // The greedy rule this replaces would have returned [Some(1), Some(0)].
+        assert_eq!(
+            greedy_auto(&a, &b),
+            vec![Some(1), Some(0)],
+            "fixture must be one greedy gets wrong"
+        );
+
+        // The plan follows the assignment: each `to` is its own partner's stroke.
+        let plan = MorphPlan::build(&a, &b, MorphMode::Auto);
+        assert_eq!(plan.pairs.len(), 2);
+        for (i, pair) in plan.pairs.iter().enumerate() {
+            assert_eq!(
+                pair.to,
+                resample(&b.strokes[i].pts, false, 2),
+                "pair {i} must morph into b stroke {i}"
+            );
+            assert_eq!(pair.from, resample(&a.strokes[i].pts, false, 2));
+        }
+    }
+
+    /// Issue #42: `min_cost_assignment` returns a minimum-cost permutation — checked
+    /// against brute force over all permutations of a matrix greedy cannot solve.
+    #[test]
+    fn issue_42_assignment_is_a_minimum_cost_permutation() {
+        let cost = vec![
+            vec![4.0, 1.0, 3.0, 2.5],
+            vec![2.0, 0.0, 5.0, 1.5],
+            vec![3.0, 2.0, 2.0, 4.0],
+            vec![1.0, 3.0, 4.0, 6.0],
+        ];
+        let cols = min_cost_assignment(&cost);
+        let got: f64 = (0..4).map(|r| cost[r][cols[r]]).sum();
+        // Brute force: every permutation of the four columns.
+        let mut best = f64::INFINITY;
+        for p in [
+            [0, 1, 2, 3],
+            [0, 1, 3, 2],
+            [0, 2, 1, 3],
+            [0, 2, 3, 1],
+            [0, 3, 1, 2],
+            [0, 3, 2, 1],
+            [1, 0, 2, 3],
+            [1, 0, 3, 2],
+            [1, 2, 0, 3],
+            [1, 2, 3, 0],
+            [1, 3, 0, 2],
+            [1, 3, 2, 0],
+            [2, 0, 1, 3],
+            [2, 0, 3, 1],
+            [2, 1, 0, 3],
+            [2, 1, 3, 0],
+            [2, 3, 0, 1],
+            [2, 3, 1, 0],
+            [3, 0, 1, 2],
+            [3, 0, 2, 1],
+            [3, 1, 0, 2],
+            [3, 1, 2, 0],
+            [3, 2, 0, 1],
+            [3, 2, 1, 0],
+        ] {
+            best = best.min((0..4).map(|r| cost[r][p[r]]).sum());
+        }
+        assert_eq!(got, best, "assignment {cols:?} costs {got}, optimum {best}");
+        // A permutation is what comes back, and it is deterministic.
+        let mut seen = cols.clone();
+        seen.sort_unstable();
+        assert_eq!(seen, vec![0, 1, 2, 3]);
+        assert_eq!(min_cost_assignment(&cost), cols);
+    }
+
+    /// Issue #42: leaving a stroke unmatched is a **priced** decision. A pairing whose
+    /// composite cost exceeds both prices leaves its `a` stroke collapsed to its centroid
+    /// and its `b` stroke dropped, even with equal stroke counts; a pair that is merely
+    /// imperfect still matches.
+    #[test]
+    fn issue_42_collapse_is_priced() {
+        // Tiny stroke in the near corner against a long diagonal stroke in the far
+        // corner of the same 3-D box: position, length, extent and axis all disagree.
+        let a = strokes_geo(vec![vec![[0.0, 0.0, 0.0], [0.01, 0.0, 0.0]]]);
+        let b = strokes_geo(vec![vec![[9.0, 9.0, 9.0], [10.0, 10.0, 10.0]]]);
+        let scale = scene_scale(&a, &b);
+        let cost = pair_cost(&shape_of(&a.strokes[0]), &shape_of(&b.strokes[0]), scale);
+        assert!(
+            cost > COLLAPSE_COST + DROP_COST,
+            "fixture cost {cost} must exceed both prices together"
+        );
+        let plan = MorphPlan::build(&a, &b, MorphMode::Auto);
+        assert_eq!(plan.pairs.len(), 1);
+        assert_eq!(plan.points(), 2, "the a stroke keeps its own points");
+        assert!(
+            plan.pairs[0].sim.is_none(),
+            "a collapsed pair carries no similarity"
+        );
+        let c = centroid(&a.strokes[0].pts);
+        for p in &plan.eval(1.0).strokes[0].pts {
+            assert!(
+                dist(*p, c) <= TOL_EXACT,
+                "an unmatched a stroke must collapse to its centroid, got {p:?}"
+            );
+        }
+
+        // Same price, opposite side of the line: a circle and a star cost far less than
+        // both prices together, so they are matched (not collapsed and dropped).
+        let circle_a = circle(48);
+        let star_b = star(48);
+        let cheap = pair_cost(
+            &shape_of(&circle_a.strokes[0]),
+            &shape_of(&star_b.strokes[0]),
+            scene_scale(&circle_a, &star_b),
+        );
+        assert!(
+            cheap < COLLAPSE_COST + DROP_COST,
+            "a circle and a star must still be worth pairing: {cheap}"
+        );
+        let plan = MorphPlan::build(&circle_a, &star_b, MorphMode::Auto);
+        assert_eq!(plan.pairs.len(), 1);
+        let g1 = plan.eval(1.0);
+        let flat = vec![centroid(&g1.strokes[0].pts); plan.points()];
+        assert!(
+            max_dev(&g1.strokes[0].pts, &flat) > 0.1,
+            "a cheap pair must be matched, not collapsed to a point"
+        );
+    }
+
+    /// Issue #42: every candidate alignment is scored by the residual left **after** its
+    /// own Procrustes fit. On a lobed loop the raw L2 residual prefers a different offset
+    /// than the aligned one, and only the aligned one is a correspondence.
+    #[test]
+    fn issue_42_offset_is_scored_after_alignment() {
+        let (a, b, truth) = lobed_shifted(2, 0.25, 0.4, 3, 13);
+        let k = 48usize;
+        // The search compares resampled sides, so the premise is checked there too.
+        let from = resample(&a.strokes[0].pts, true, k);
+        let to = resample(&b.strokes[0].pts, true, k);
+        // The pre-#42 rule: the raw L2 argmin over offsets.
+        let mut raw_argmin = (f64::INFINITY, 0usize);
+        for off in 0..k {
+            let r = residual(&from, &to, off, false);
+            if r < raw_argmin.0 {
+                raw_argmin = (r, off);
+            }
+        }
+        assert_ne!(
+            raw_argmin.1, truth,
+            "fixture: the raw L2 residual must prefer a different offset than the aligned rule"
+        );
+        let (aligned_at_raw, _, _) = procrustes_scored(&from, &to, raw_argmin.1, false);
+        let (aligned_at_truth, _, _) = procrustes_scored(&from, &to, truth, false);
+        assert!(
+            aligned_at_truth * 20.0 < aligned_at_raw,
+            "the truth ({aligned_at_truth:e}) must fit better aligned than the raw argmin ({aligned_at_raw:e})"
+        );
+
+        let plan = MorphPlan::build(&a, &b, MorphMode::Auto);
+        let pair = &plan.pairs[0];
+        assert_eq!(
+            pair.start, truth,
+            "the align search must pick the aligned offset"
+        );
+        assert!(!pair.rev, "a scaled copy must not be reversed");
+        // The points it pairs agree in radius: `from[i]` and its partner are the same
+        // place on the loop, the one scaled by 0.4. (Resampling both sides to a uniform
+        // arc length makes the pairing approximate — a vertex shift is not an arc shift
+        // on a lobed loop — so this is a tolerance, not an identity.)
+        for i in 0..pair.from.len() {
+            let q = pair.from[i];
+            let got = pair.to[pair.b_index(i)];
+            let r_from = (q[0] * q[0] + q[1] * q[1]).sqrt();
+            let r_to = (got[0] * got[0] + got[1] * got[1]).sqrt();
+            assert!(
+                (r_to - 0.4 * r_from).abs() <= 0.05 * r_from,
+                "point {i}: radius {r_to} is not 0.4 x {r_from}"
+            );
+        }
+    }
+
+    /// Issue #42: a correspondence solved once describes **every** pose of the same
+    /// topology. `build_with` reuses the pairing, direction and start offset across a
+    /// sway while the geometry follows the pose; a topology change is refused.
+    #[test]
+    fn issue_42_correspondence_survives_a_swaying_pose() {
+        let rest_a = circle(48);
+        let rest_b = star(48);
+        let corr = MorphPlan::correspondence(&rest_a, &rest_b, MorphMode::Auto);
+        let base = MorphPlan::build_with(&rest_a, &rest_b, MorphMode::Auto, &corr)
+            .expect("the correspondence describes the rest pose");
+        // A similarity per step, small enough to be a sway (beat-driven motion).
+        let sway = |g: &Geo, amp: f64, phase: f64| {
+            let (sin, cos) = phase.sin_cos();
+            map_geo(g, |p| {
+                [
+                    (1.0 + amp) * (cos * p[0] - sin * p[1]) + amp,
+                    (1.0 + amp) * (sin * p[0] + cos * p[1]) - amp,
+                    p[2],
+                ]
+            })
+        };
+        for step in 0..8 {
+            let phase = std::f64::consts::TAU * step as f64 / 8.0;
+            let a = sway(&rest_a, 0.05, phase);
+            let b = sway(&rest_b, 0.05, phase + 0.7);
+            let plan = MorphPlan::build_with(&a, &b, MorphMode::Auto, &corr)
+                .expect("a swayed pose of the same topology fits");
+            let pair = &plan.pairs[0];
+            assert_eq!(pair.start, base.pairs[0].start, "step {step}: seam moved");
+            assert_eq!(pair.rev, base.pairs[0].rev, "step {step}: direction moved");
+            assert_eq!(pair.from.len(), base.pairs[0].from.len());
+            // The geometry is the pose that was passed in, not the pose the
+            // correspondence was solved from: the plan stores this pose's resample.
+            let k = pair.from.len();
+            assert_eq!(
+                plan.eval(0.0).strokes[0].pts,
+                resample(&a.strokes[0].pts, true, k),
+                "step {step}: eval(0) is not the swayed a"
+            );
+            assert_eq!(
+                plan.eval(1.0).strokes[0].pts,
+                resample(&b.strokes[0].pts, true, k),
+                "step {step}: eval(1) is not the swayed b"
+            );
+            assert_ne!(
+                plan.eval(0.0).strokes[0].pts,
+                base.eval(0.0).strokes[0].pts,
+                "step {step}: the frame must follow the sway"
+            );
+        }
+
+        // A different topology is refused, not silently reused.
+        let two = strokes_geo(vec![seg_at(0.0, 0.0, 0.4), seg_at(1.0, 0.0, 0.4)]);
+        assert!(
+            !corr.fits(&two, &rest_b, MorphMode::Auto),
+            "stroke count changed"
+        );
+        assert!(MorphPlan::build_with(&two, &rest_b, MorphMode::Auto, &corr).is_none());
+        // The mode is part of the contract: an `Auto` correspondence is not a `Pair` one.
+        assert!(!corr.fits(&rest_a, &rest_b, MorphMode::Pair));
     }
 
     // ----------------------------------------------------- regressions (#1, #7)
