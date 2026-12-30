@@ -854,3 +854,44 @@ Host: Linux container, 4 cores (shared), rustc 1.101.0, `perf` workspace `--rele
 - The old `features.rs` `order_solve` entry solved the 5-stroke `OWB` text (676 B) and measured
   nothing; it is now `order_solve_1000` on `order_scatter(1000)`, and `benches/order.rs` covers
   the 500 / 1 000 / 5 000 matrix for criterion (`cargo bench --bench order`).
+
+## 10. Issue #42: the morph correspondence is solved once per topology (2026-12-30)
+
+The morph cache is two levels now (`owb-project::engine` module docs, "The morph cache"):
+the **correspondence** — stroke assignment + offset/direction search — is keyed on the
+pair's topology (`TopologyKey`) and solved once from a canonical pose (each side at its own
+local beat 0); the plan **geometry** is re-fitted per pose from it (`MorphPlan::build_with`).
+So a moving morph window no longer re-runs the search every frame.
+
+A/B, same box, same bench, back to back, `5d5994f` (base) vs the #42 branch —
+`cargo bench --bench project -- frame_at_sweep/showcase/cue7_morph_in_out
+--warm-up-time 2 --measurement-time 5`:
+
+| round | base | #42 |
+|---|---:|---:|
+| 1 | 860.3 µs — CI 763–1014 | 717.8 µs — CI 708–728 |
+| 2 | 845.2 µs — CI 808–896 | 722.0 µs — CI 709–736 |
+
+- **−16 % per frame** on the showcase's 4-beat morph-in/out window (≈855 → 720 µs), and the
+  spread narrows (base 763–1014 µs vs 708–736 µs): the per-frame search was both the cost
+  and the variance.
+- The counters printed by the bench group state the mechanism: over the 120-frame sweep of
+  the swaying fixture, base reports `moving-morph: 120` plan builds (one search per frame);
+  #42 reports `moving-morph: 120` **geometry** builds and `correspondences solved: 1 / 1 / 1`
+  (static fixture / swaying fixture / motion-off showcase — asserted in
+  `perf/benches/project.rs`).
+- **How much of a build the search was** depends on the geometry (`cargo bench --bench
+  features -- morph_`, `text` → `other` fixture): `morph_build_auto` 100.6 µs ≈
+  `morph_correspondence_auto` 76.8 µs + `morph_build_with_auto` 36.1 µs — the search is ~2/3
+  of the build there, because its loops are closed on both sides and search `2·K` offsets.
+  On the showcase window the search share is smaller (the refit — arc-length resample plus
+  one Procrustes fit per pair — dominates there), which is why the frame saving is 16 % and
+  not 2/3.
+- **Caveat, stated plainly:** base here is ≈855 µs while §8 measured 569 µs for the same
+  bench from the same window on 2026-12-25; this box is a shared, throttled i5-4570T. Only
+  the within-session A/B is comparable — §8's table stands as measured on its own day.
+- The small `motion` bench fixture (`perf/fixtures/morph-static.owb`, 4 strokes a side) does
+  **not** resolve this window: swaying-scene means across four interleaved runs were
+  2.53 / 2.54 ms (base) and 2.74 / 3.02 ms (#42), i.e. inside the ±0.4 ms noise — on 4
+  strokes the search is a negligible share of a 3 ms frame. Do not quote that fixture for
+  #42.

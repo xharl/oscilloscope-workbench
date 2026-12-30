@@ -120,6 +120,17 @@ fn geom_group(c: &mut Criterion) {
     g.bench_function("morph_build_auto", |b| {
         b.iter(|| MorphPlan::build(black_box(&text), black_box(&other), MorphMode::Auto))
     });
+    // Issue #42's split: the search (`correspondence`, once per topology) against the
+    // per-pose re-fit (`build_with`, what a moving window pays every frame).
+    g.bench_function("morph_correspondence_auto", |b| {
+        b.iter(|| MorphPlan::correspondence(black_box(&text), black_box(&other), MorphMode::Auto))
+    });
+    let corr = MorphPlan::correspondence(&text, &other, MorphMode::Auto);
+    g.bench_function("morph_build_with_auto", |b| {
+        b.iter(|| {
+            MorphPlan::build_with(black_box(&text), black_box(&other), MorphMode::Auto, &corr)
+        })
+    });
     let plan = MorphPlan::build(&text, &other, MorphMode::Auto);
     g.bench_function("morph_eval_0.5", |b| b.iter(|| plan.eval(black_box(0.5))));
     g.finish();
