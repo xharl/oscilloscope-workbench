@@ -225,6 +225,19 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Fixed
 
+- **Releasing REC read `live_take` before the run processed the disarm (issue #71)** — the
+  `live_record` command posted `LiveCommand::Record(false)` and returned the snapshot *at the
+  time of the call* (still `recording: true`), so the GUI's immediate `live_take` read an empty
+  slot, showed `TAKE: NO CONTROL MOVES WERE RECORDED`, hid the take row and lost KEEP until the
+  next arm/release cycle. `LiveHandle::command` now follows the command with an internal
+  `LiveCommand::Sync` on the same FIFO channel: the run drains it in the same turn after
+  applying the command (for a disarm, after `publish_take`), replies with that post-command
+  `LiveStatus` (2 s timeout), so `live_record(false)` returns `recording: false` and the take
+  is already published for the following `live_take`. Tests:
+  `issue_71_live_record_reply_is_the_post_command_status` (fake transport holds the disarm
+  30 ms; pre-fix immediate reply fails on `recording: true`) and
+  `issue_71_runner_sync_replies_after_the_disarm` (real drain path publishes the take before
+  the reply). `docs/gui.md` API table and take-recorder paragraph updated.
 - **Exported MP4s are tagged limited-range BT.709 and the lookup tables are platform-pinned
   (issue #46)** — `pipeline::VideoPipe` streamed full-range RGB24/gray into
   `libx264 -pix_fmt yuv420p` with no colour metadata, so swscale converted with its default
