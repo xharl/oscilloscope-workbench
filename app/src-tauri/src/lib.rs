@@ -3811,6 +3811,12 @@ const LIVE_MAX_CLOCK_STEP: f64 = 0.25;
 /// inputs and the device before it reports a timeout instead of hanging the UI.
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Longest a desk command (`live_arm` / `live_record` / `live_fire`) waits for the
+/// transport thread to drain it and reply with the post-command snapshot (issue #71).
+/// One live frame is ~16.7 ms at the 96 kHz stream rate; two seconds covers a slow
+/// frame while still bounding a wedged transport instead of hanging the webview.
+const LIVE_COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Longest one frame write waits for ring room before the device is declared
 /// wedged (the `owb project play` rule: five seconds of 1 ms turns).
 const LIVE_RING_WAIT: Duration = Duration::from_secs(5);
@@ -4052,7 +4058,7 @@ impl MidiPump for ByteSource {
 /// the jack-bay arm — reach it as messages, drained once per frame. Nothing here carries
 /// audio or MIDI: the commands are the same gestures a controller could make, applied on the
 /// run's own quantise, so the two surfaces cannot drift apart.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 enum LiveCommand {
     /// Arm (`true`) or disarm the jack bay: only an armed bay fires a row (`live_arm`).
     Arm(bool),
@@ -4061,6 +4067,11 @@ enum LiveCommand {
     Record(bool),
     /// Fire trigger row `row` by hand, on the run's quantise (`live_fire`).
     Fire(usize),
+    /// Internal: reply with the snapshot *after* the commands queued before it, so a
+    /// command's reply carries the run's post-command state (`LiveHandle::command`, issue
+    /// #71 — a disarm reply read before the run processes it still said `recording: true`
+    /// and the UI fetched an empty `live_take`).
+    Sync(mpsc::SyncSender<LiveStatus>),
 }
 
 /// The finished take, shared between the transport thread and the handle that serves
@@ -4424,6 +4435,12 @@ impl LiveRunner {
                     }
                 }
                 Ok(LiveCommand::Fire(row)) => self.fire_row(row, now_secs),
+                Ok(LiveCommand::Sync(reply)) => {
+                    // The snapshot is built after the preceding commands were applied:
+                    // this is what `live_record`/`live_arm`/`live_fire` return.
+                    let status = self.snapshot(now_secs, true, None);
+                    let _ = reply.try_send(status);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 // The handle dropped the sender: the run keeps playing, unarmed/no desk.
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -5073,20 +5090,30 @@ impl LiveHandle {
     }
 
     /// Post one command into the running transport (`live_arm` / `live_record` /
-    /// `live_fire`). The run adopts it on its next frame; the snapshot returned is the one at
-    /// the time of the call, so the UI's poll is what shows the effect.
+    /// `live_fire`) and return the snapshot **after** the run has applied it (issue #71).
+    ///
+    /// The command is followed by a `LiveCommand::Sync` on the same channel; the run drains
+    /// in FIFO order and replies from its next turn's drain with a snapshot of the state the
+    /// command produced (for `live_record(false)` the take is already published and
+    /// `recording` is false). Before this, the reply was the snapshot at the time of the
+    /// call, so the UI's immediate `live_take` read an empty slot.
     fn command(&self, command: LiveCommand) -> Result<LiveStatus, String> {
         let shared = self.slot.lock().ok().and_then(|slot| slot.shared.clone());
-        match shared {
-            Some(shared) => {
-                shared.post(command)?;
-                Ok(shared
-                    .status
-                    .lock()
-                    .map(|status| status.clone())
-                    .unwrap_or_default())
+        let Some(shared) = shared else {
+            return Err("live: no run is listening for commands (start the transport)".to_string());
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        shared.post(command)?;
+        shared.post(LiveCommand::Sync(reply_tx))?;
+        match reply_rx.recv_timeout(LIVE_COMMAND_TIMEOUT) {
+            Ok(status) => Ok(status),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
+                "live: the transport did not apply the command within {} s",
+                LIVE_COMMAND_TIMEOUT.as_secs()
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err("live: the transport thread ended before applying the command".to_string())
             }
-            None => Err("live: no run is listening for commands (start the transport)".to_string()),
         }
     }
 
@@ -13010,6 +13037,115 @@ mod tests {
         );
         let status = runner.snapshot(now + period, true, None);
         assert_eq!(status.take_moves, 2, "{status:?}");
+        let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
+    }
+
+    /// #71: a desk command replies with the snapshot *after* the run applied it — the fake
+    /// transport holds `Record(false)` unprocessed for 30 ms, so the pre-fix immediate
+    /// snapshot still said `recording: true` with an empty take (`live_record` returned
+    /// before `drain_commands` ran, and the UI's immediate `live_take` read nothing).
+    #[test]
+    fn issue_71_live_record_reply_is_the_post_command_status() {
+        let (tx, rx) = mpsc::channel::<LiveCommand>();
+        let shared = Arc::new(LiveShared {
+            stop: AtomicBool::new(false),
+            status: Mutex::new(LiveStatus {
+                running: true,
+                recording: true,
+                take_moves: 1,
+                ..LiveStatus::default()
+            }),
+            commands: Mutex::new(Some(tx)),
+            take: Arc::new(Mutex::new(TakeSlot::default())),
+        });
+        let handle = LiveHandle {
+            slot: Arc::new(Mutex::new(LiveSlot {
+                shared: Some(Arc::clone(&shared)),
+                thread: None,
+            })),
+            cc: None,
+        };
+        let moves = vec![AutoMove::new(96_000, "warp.amount", 0.5)];
+        let expected_take = moves.clone();
+        let responder_shared = Arc::clone(&shared);
+        let responder = std::thread::spawn(move || {
+            let first = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("command posted");
+            assert!(matches!(first, LiveCommand::Record(false)), "got {first:?}");
+            // Leave the command unadopted long enough that an immediate reply would be the
+            // pre-command snapshot.
+            std::thread::sleep(Duration::from_millis(30));
+            {
+                let take = responder_shared.take.lock().expect("take");
+                assert!(take.moves.is_empty(), "the take publishes on disarm");
+            }
+            {
+                let mut take = responder_shared.take.lock().expect("take");
+                take.moves = expected_take;
+                take.takes += 1;
+            }
+            let post = {
+                let mut status = responder_shared.status.lock().expect("status");
+                status.recording = false;
+                status.clone()
+            };
+            let reply = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("sync posted");
+            match reply {
+                LiveCommand::Sync(tx) => {
+                    tx.send(post).expect("the caller listens");
+                }
+                other => panic!("expected Sync after the command, got {other:?}"),
+            }
+        });
+        let status = handle
+            .command(LiveCommand::Record(false))
+            .expect("the live record command replies");
+        assert!(
+            !status.recording,
+            "the reply must carry the disarm, not the pre-command snapshot: {status:?}"
+        );
+        assert_eq!(status.take_moves, 1);
+        responder.join().expect("responder");
+        assert_eq!(handle.take(), moves);
+    }
+
+    /// #71: the real drain path answers `Sync` from the same turn that applied the disarm,
+    /// after `publish_take`, so `live_take` is non-empty as soon as `live_record` returns.
+    #[test]
+    fn issue_71_runner_sync_replies_after_the_disarm() {
+        let path = recordable_project("sync");
+        let (mut runner, tx, take) = recordable_runner(&path);
+        tx.send(LiveCommand::Arm(true)).expect("arm");
+        tx.send(LiveCommand::Record(true)).expect("record");
+        step_dry(&mut runner, 2);
+        tx.send(LiveCommand::Fire(1)).expect("fire");
+        step_dry(&mut runner, FRAMES_PER_BEAT + 8);
+        assert!(
+            take.lock().expect("take").moves.is_empty(),
+            "not published while recording"
+        );
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send(LiveCommand::Record(false)).expect("disarm");
+        tx.send(LiveCommand::Sync(reply_tx)).expect("sync");
+        step_dry(&mut runner, 1);
+        let status = reply_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("sync reply");
+        assert!(!status.recording, "post-disarm snapshot: {status:?}");
+        assert!(
+            status.take_moves >= 1,
+            "the snapshot carries the take count: {status:?}"
+        );
+        let moves = take.lock().expect("take").moves.clone();
+        assert!(
+            !moves.is_empty(),
+            "the disarm published the take before the reply"
+        );
+        assert_eq!(moves[0].id, "warp.amount");
         let _ = fs::remove_dir_all(path.parent().unwrap_or(std::path::Path::new(".")));
     }
 }

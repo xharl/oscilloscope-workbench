@@ -393,7 +393,9 @@ the same plate vocabulary.
   Disarmed or not live, a click answers on the status strip and nothing moves; a mapped
   controller note/CC still fires its row either way — the arm only gates the UI's own button.
   The arm is live state (not document data) and is sent to the running transport with
-  `live_arm`, so the run refuses a disarmed fire on its own side too.
+  `live_arm`, so the run refuses a disarmed fire on its own side too. The bay re-renders when a
+  run starts or stops (issue #69), so ARM-then-live arms the scene jacks immediately (and stop
+  drops the armed look/role) without toggling ARM again.
 - **Go live** (`#seqGoLive`): guarded `GO LIVE` (`#wbLiveStart`, `G`), lamp `#seqLiveLamp`,
   `STOP` (`#wbLiveStop`). **Live config** (`#seqLivePanel`): `#wbDry`, `#wbClock`
   (`internal` / `midi`), `#wbMidiPort` + `#wbRefreshPorts`, `#wbOscPort` (0 = off), `#wbQuantise`
@@ -403,8 +405,10 @@ the same plate vocabulary.
   `live_status`, `live_ports`, `live_devices` plus the desk's three verbs and the take read
   (issue #24): `live_arm`, `live_record`, `live_fire`, `live_take`.
   **Take recorder (issue #24):** `REC` (`#wbRecKey`, only while a run is live) arms the
-  recorder for a take; releasing it disarms and publishes the take (`live_take`), and the take
-  row shows `#wbTakeRead` with `KEEP` (`#wbTakeKeep`) and `DISCARD` (`#wbTakeDiscard`). KEEP
+  recorder for a take; releasing it disarms and publishes the take (`live_take`) — the
+  `live_record` reply is the post-disarm snapshot, so the UI's immediate take read has the
+  moves and the take row shows `#wbTakeRead` with `KEEP` (`#wbTakeKeep`) and `DISCARD`
+  (`#wbTakeDiscard`). KEEP
   writes the take into the open `.owb` through the ordinary edit path (`project_save` with one
   `automationSet` op), so it validates and saves like any other SEQ edit; a refused save leaves
   the take on the row. The read line carries `rec N moves` while recording, `bay armed`,
@@ -690,9 +694,9 @@ unchanged, the other 27 are additive.
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
 | `live_stop` | no args → the last `LiveStatus` after stopping/joining the run. |
 | `live_status` | no args → `LiveStatus { running, dry, clock, quantise, bpm, device, music, mixShape, mixMusic, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, oscParams, oscIgnored, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
-| `live_arm` | `{ armed }` → the `LiveStatus` at the time of the call. Arms/disarms the jack bay on the running transport; the run adopts it on its next frame. Error when no run is listening. |
-| `live_record` | `{ armed }` → the status at the time of the call. Arms/disarms the take recorder; disarming publishes the take for `live_take`. Error when no run is listening. |
-| `live_fire` | `{ row }` → the status at the time of the call. Fires trigger row `row` on the run's quantise; a disarmed bay or a row past the end is reported in `lastFire`, not as an error (a live desk must not lose the run over a mis-click). |
+| `live_arm` | `{ armed }` → the `LiveStatus` after the run applies it (its next frame). Arms/disarms the jack bay on the running transport. Error when no run is listening or the command times out. |
+| `live_record` | `{ armed }` → the post-command `LiveStatus` (its next frame). Arms/disarms the take recorder; a disarm publishes the take for `live_take` before the reply, so an immediate `live_take` sees it (issue #71). Error when no run is listening or the command times out. |
+| `live_fire` | `{ row }` → the `LiveStatus` after the run applies it (its next frame). Fires trigger row `row` on the run's quantise; a disarmed bay or a row past the end is reported in `lastFire`, not as an error (a live desk must not lose the run over a mis-click). |
 | `live_take` | no args → `AutoMove { sample, id, value }[]`: the last finished take (empty until a `live_record` disarm publishes one). |
 | `live_ports` | no args → host MIDI input port names (`[]` when none). |
 | `live_devices` | no args → `LiveDevice { id, name, isDefault }[]` (output devices). |
@@ -1084,7 +1088,9 @@ deleted only after every row had a new anchor.
 - **SEQ deck thumbnails** (issue #22) are rendered on demand for the visible nine-cue page at the
   Settings preview raster, one request at a time on the render worker, and deferred while the SEQ
   transport plays, a live run owns the transport or a cue edit is in flight — a freshly edited
-  page shows the dark glass tile until the worker is free. Each thumbnail is the cue's first
+  page shows the dark glass tile until the worker is free. A reply that was already in flight when
+  playback started is cached but left dark and painted from the cache once the transport stops
+  (issue #72). Each thumbnail is the cue's first
   settled frame (`startBeat + transitionBeats`, single exposure), so a `blend` / `morph` tile
   shows the cue itself, not its literal first frame (the outgoing cue at amount 0). A cue whose
   transition spans its whole length has no settled beat and shows its last frame. The cache is

@@ -227,6 +227,9 @@
       // ── control recording + jack bay (#24): the bay's arm, the take the recorder
       // published on disarm (empty until then) ──
       trigArm: false,
+      // The bay's live-run state the DOM was last rendered for (#69): arm-then-live
+      // must re-render the scene jacks once the transport starts (and back on stop).
+      bayLive: false,
       take: [],
     },
   };
@@ -8211,6 +8214,14 @@
   function updateWbLiveUi() {
     const status = wbp().live;
     const running = Boolean(status && status.running);
+    // The jack bay's armed look and click role depend on both ARM and a live run
+    // (#69): a run starting/stopping changes what the scene jacks are, so re-render
+    // the bay on that transition only — this runs at the 15 Hz poll, and a rebuild
+    // each tick would drop focus and flicker the jacks.
+    if (wbp().bayLive !== running) {
+      wbp().bayLive = running;
+      renderSeqJackBay();
+    }
     const line = $('#wbLiveState');
     if (line) {
       if (running) {
@@ -8986,10 +8997,30 @@
       img.draggable = false;
       img.src = entry.url;
       glass.appendChild(img);
+    } else if (img.dataset.thumbKey === key && glass.classList.contains('has-thumb')) {
+      return;
     }
     img.dataset.thumbKey = key;
     glass.classList.add('has-thumb');
     glass.title = seqThumbTitle(entry);
+  }
+
+  // Paint the visible deck's cached thumbnails onto its tiles without a request. A reply
+  // that landed while the transport played is stored but left dark (issue #72); once the
+  // deck is idle again the pump applies it from the cache. Idempotent: a tile already
+  // showing its entry is left untouched.
+  function seqThumbApplyCached() {
+    const doc = wbp().doc;
+    if (!doc || !doc.cues.length) return;
+    const thumbs = wbp().thumbs;
+    if (!thumbs || !thumbs.size) return;
+    const raster = seqThumbRaster();
+    const start = wbp().page * SEQ_CUE_PAGE;
+    const slice = doc.cues.slice(start, start + SEQ_CUE_PAGE);
+    for (const cue of slice) {
+      const key = seqThumbKey(doc, cue, raster);
+      if (key && thumbs.has(key)) seqThumbApplyDom(Number(cue.index), key);
+    }
   }
 
   function seqThumbMissing() {
@@ -9027,6 +9058,7 @@
     if (!state.workbench || p.playing || liveActive() || seqEdits.inflight || p.dirty) return;
     p.thumbBusy = true;
     try {
+      seqThumbApplyCached();
       for (;;) {
         if (!state.workbench || wbp().playing || liveActive() || seqEdits.inflight || wbp().dirty) return;
         const next = seqThumbMissing()[0];
@@ -9053,6 +9085,10 @@
         const cur = wbp().doc;
         const cue = cur && cur.cues[next.cueIndex];
         if (!cur || !cue || seqThumbKey(cur, cue, next.raster) !== next.key) continue;
+        // A request launched just before Space (or GO LIVE) was pressed returns during
+        // playback: keep it cached, leave the tile dark, and let the pump paint it once the
+        // transport stops (issue #72).
+        if (wbp().playing || liveActive()) return;
         seqThumbApplyDom(next.cueIndex, next.key);
       }
     } finally {
