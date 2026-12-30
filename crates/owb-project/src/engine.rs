@@ -2139,9 +2139,11 @@ mod tests {
 
     /// The morph path used to compile a second plan over the pre-scan node's ancestor
     /// subgraph and evaluate it separately; it now reads that `Geo` from the same evaluation
-    /// through `Plan::node_value`. These SHA-256 digests of the frame bytes were captured
-    /// from the engine **before** the change (branch base `1ae1134`) for this fixture, so
-    /// the rewrite has to reproduce them bit for bit.
+    /// through `Plan::node_value`. These SHA-256 digests of the frame bytes were first
+    /// captured from the engine **before** that change (branch base `1ae1134`), so the
+    /// rewrite had to reproduce them bit for bit; they were re-captured after #38 re-laid
+    /// the scan (cyclic tour, stroke reversal, distance-sized gaps — a deliberate output
+    /// change), and now pin the post-#38 bytes for the same fixture.
     #[test]
     fn engine_morph_frames_match_the_pre_change_engine() {
         let p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
@@ -2151,17 +2153,17 @@ mod tests {
             (
                 "a = 0",
                 4.0,
-                "c656bcb19980f3912875cbde4ff19937c43635893b926a0f1b18583f488bca5a",
+                "fcfa1a4e305ba7c8acfd6380fb1e404904b002d5a5e288f9c608e40f598d47a1",
             ),
             (
                 "a = 0.5",
                 6.0,
-                "9eb99d1ae297a09c151e294071cc1b6067ccd954d64382beb6b8991a53f8cfcd",
+                "8de184a97ff3bb6e64429943ea87947dc10f14720e0001b2c0163052a06bb8b6",
             ),
             (
                 "a = 1",
                 8.0,
-                "cb9cc3c8f04665c0e98f8ceac9b5005bc218c542232b82c85e40361e5b69d5fa",
+                "10475744ef871877ec72128911ca2616ae13d5bd42137288ff85fb93ed2add51",
             ),
         ] {
             let frame = engine.frame_at(beat).expect("the frame renders");
@@ -2234,11 +2236,12 @@ mod tests {
     /// parameters when the morph begins — the read must set them per side, not inherit them.
     #[test]
     fn engine_morph_geometry_follows_motion() {
-        // The old "read as compiled" digests for this fixture, captured before the change.
+        // The motion-off ("read as compiled") digests for this fixture, re-captured after
+        // #38 re-laid the scan: the swaying frame must still differ from these.
         const FROZEN_AT_0: &str =
-            "c656bcb19980f3912875cbde4ff19937c43635893b926a0f1b18583f488bca5a";
+            "fcfa1a4e305ba7c8acfd6380fb1e404904b002d5a5e288f9c608e40f598d47a1";
         const FROZEN_AT_HALF: &str =
-            "9eb99d1ae297a09c151e294071cc1b6067ccd954d64382beb6b8991a53f8cfcd";
+            "8de184a97ff3bb6e64429943ea87947dc10f14720e0001b2c0163052a06bb8b6";
 
         let mut p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
         for osc in &mut p.oscillations {
@@ -2256,13 +2259,13 @@ mod tests {
                 "a = 0",
                 4.0,
                 FROZEN_AT_0,
-                "d29fc0782f89818c112231ee7efd13d61e6d7ab298b18a5261291d16820d78c0",
+                "d9ac87b08c7b7fe04a2bcb306638e981cf4258312939f4c2050f3df8056253d3",
             ),
             (
                 "a = 0.5",
                 6.0,
                 FROZEN_AT_HALF,
-                "cde70e79ab755a4afcb94824071dc08f5ec1505a7bb481868b0c77d6cdb9757e",
+                "ecfc5f9f71f3cebec7fb7a85b467b95668c1bead86bfee25ac53274d070a27b4",
             ),
         ] {
             let frame = engine.frame_at(beat).expect("the frame renders");
@@ -2273,11 +2276,11 @@ mod tests {
                 "{label}: the morph geometry froze at the compiled transform"
             );
         }
-        // The window's end is the incoming side's own motion-driven scan: unchanged by this
-        // work, so a cut/steady-state frame still matches its pre-change digest.
+        // The window's end is the incoming side's own motion-driven scan (re-captured
+        // after #38, like the other pins in this file).
         assert_eq!(
             frame_digest(&engine.frame_at(8.0).expect("the frame renders")),
-            "a5222ee0e44400d3bf887825fcf11050671a5635f30c8fb8f4119ebfa25d9b55",
+            "c995a3da6e13bd7c87575d413c87d56e783aa112632505f800e389a5186bf966",
             "the window's end is the incoming side's own motion-driven scan"
         );
         // The moving read stays a pure function of the beat: the second evaluation of a
@@ -2487,7 +2490,7 @@ mod tests {
             }
         }
 
-        // The a = 0.5 frame keeps its pre-change digest (measured with the plan rebuilt every
+        // The a = 0.5 frame keeps its post-#38 digest (measured with the plan rebuilt every
         // frame): the cache changed the cost, not the output.
         let mid = beats
             .iter()
@@ -2495,7 +2498,7 @@ mod tests {
             .expect("the sweep includes a = 0.5");
         assert_eq!(
             frame_digest(&frames[mid]),
-            "9eb99d1ae297a09c151e294071cc1b6067ccd954d64382beb6b8991a53f8cfcd",
+            "8de184a97ff3bb6e64429943ea87947dc10f14720e0001b2c0163052a06bb8b6",
             "the cached mid-morph frame changed"
         );
 
@@ -2555,14 +2558,14 @@ mod tests {
             );
         }
 
-        // The moving window's a = 0.5 frame keeps its post-#35 digest.
+        // The moving window's a = 0.5 frame keeps its post-#38 digest.
         let mid = beats
             .iter()
             .position(|&beat| beat == 6.0)
             .expect("the sweep includes a = 0.5");
         assert_eq!(
             frame_digest(&frames[mid]),
-            "cde70e79ab755a4afcb94824071dc08f5ec1505a7bb481868b0c77d6cdb9757e",
+            "ecfc5f9f71f3cebec7fb7a85b467b95668c1bead86bfee25ac53274d070a27b4",
             "the moving morph frame changed"
         );
 

@@ -765,6 +765,8 @@ static SCAN_PARAMS: [ParamSpec; 5] = [
     ParamSpec::new("allocation", 0.0, 2.0, 0.0, ParamClass::Signal),
     // 0 hard jump, 1 z-blank — display-only: Z is never written to the audio (§4.1).
     ParamSpec::new("blanking", 0.0, 1.0, 0.0, ParamClass::Screen),
+    // Minimum samples per transition: above the floor the gap is sized by the jump
+    // distance (`ScanPlan::gaps`, issue #38).
     ParamSpec::new("blank_samples", 0.0, 64.0, 2.0, ParamClass::Signal),
 ];
 

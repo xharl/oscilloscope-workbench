@@ -10,7 +10,7 @@ pub mod probe;
 pub mod scan;
 pub mod seam;
 
-pub use scan::{scan_plan, scan_with_plan, ScanPlan};
+pub use scan::{scan_plan, scan_with_plan, ScanPlan, RETRACE_FACTOR};
 
 use owb_core::frame::Frame;
 use owb_core::geo::Geo;
@@ -29,9 +29,12 @@ pub enum Allocation {
 /// Stroke visit order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrderMode {
-    /// Solver: nearest-neighbour + 2-opt.
+    /// Solver: a cyclic tour over oriented strokes — nearest-neighbour, then 2-opt,
+    /// Or-opt, 3-opt and ILS with candidate lists (issue #38). Reversal is allowed:
+    /// an open stroke may be drawn from either end. Closed strokes stay forward.
     Solve,
-    /// Keep the import order (trajectories: G-code already encodes the travel).
+    /// Keep the import order and the imported direction (trajectories: G-code already
+    /// encodes the travel).
     Preserve,
 }
 
@@ -50,7 +53,8 @@ pub struct ScanParams {
     pub n: u32,
     pub allocation: Allocation,
     pub order: OrderMode,
-    /// Samples spent on each transition between strokes.
+    /// Minimum samples spent on each transition between strokes (issue #38: a longer
+    /// jump is given more samples so retraces are uniformly dim; this is the floor).
     pub blank_samples: u32,
     pub blanking: Blanking,
     /// Optional slew limiter: max |delta| per sample, normalised units.

@@ -20,7 +20,7 @@ use owb_geom::project::Camera;
 use owb_geom::warp::Axis;
 use owb_graph::{FrameCtx, Graph, Node, Registry};
 use owb_import::ImportOptions;
-use owb_perf::{asset_bytes, dxf_geo, text_geo};
+use owb_perf::{asset_bytes, dxf_geo, order_scatter, text_geo};
 use owb_scan::ScanParams;
 
 fn import_group(c: &mut Criterion) {
@@ -135,8 +135,12 @@ fn scan_group(c: &mut Criterion) {
     let mut xy: Vec<f64> = frame.xy.iter().map(|&v| v as f64).collect();
 
     let mut g = c.benchmark_group("scan");
-    g.bench_function("order_solve", |b| {
-        b.iter(|| owb_scan::order::solve(black_box(&geo)))
+    // Issue #38: the old entry solved the 5-stroke `OWB` text (676 B) — no algorithm
+    // to measure. Use a 1 000-stroke fixture, and see `benches/order.rs` for the
+    // 500 / 1 000 / 5 000-stroke scatter + text matrix.
+    let order_geo = order_scatter(1_000);
+    g.bench_function("order_solve_1000", |b| {
+        b.iter(|| owb_scan::order::solve(black_box(&order_geo)))
     });
     g.bench_function("allocate_1600", |b| {
         b.iter(|| owb_scan::allocate::allocate(black_box(&weights), 1600, 1))

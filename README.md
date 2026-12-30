@@ -119,7 +119,8 @@ file → Geo (strokes) → scanner → Frame (N samples/frame) → DSP → WAV /
 - **Geometry** (`owb-geom`): arc-length resample, RDP, Chaikin, affine transforms, camera
   projection, warps (bend/twist/taper/spherize/polar/noise), morph correspondence plans, fit,
   group select, hatch fill.
-- **Scanner** (`owb-scan`): stroke ordering (NN + 2-opt), budget allocation (largest remainder),
+- **Scanner** (`owb-scan`): stroke ordering (cyclic NN + 2-opt + Or-opt + 3-opt + ILS, stroke
+  reversal, issue #38), distance-sized transition gaps, budget allocation (largest remainder),
   arc-length resampling, transitions (hard jump / Z blank), slew limit / prefilter, seam probe,
   frame metrics.
 - **Simulator** (`owb-sim`): the virtual scope — analog chain (quantization, ZOH/sinc, AC

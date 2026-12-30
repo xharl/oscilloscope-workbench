@@ -823,3 +823,34 @@ which reproduces the note's ~10× retune ratio. 120-beat sweep, one plan build p
   alignment); #49/#55 hold (301 builds = one per morph-window frame).
 - **Dense parametric:** filed as **#57** — the 95k-point frame is 15 ms of O(K) passes paid
   every frame; lowering `n` / `resample.max_step` is still the only remedy today.
+
+## Follow-up (2026-12-29): stroke ordering on 500 / 1 000 / 5 000-stroke fixtures (issue #38 — Linux host)
+
+The #38 solver on deterministic fixtures: `order_scatter(n)` (short random segments in a 20×20
+box) and `order_text(n)` (3-stroke `A`-like glyphs on a 40-glyph line grid) from `perf/src/lib.rs`.
+Travel is deterministic so every run reads the same number; the ms column is median of 3 runs
+after one warm-up of `owb_scan::order::solve_report` (the full plan-time solver).
+
+Host: Linux container, 4 cores (shared), rustc 1.101.0, `perf` workspace `--release` profile
+(`debug = true`, default codegen units). Absolute ms is on a shared box — read the ratios.
+
+| fixture | strokes | naive | NN | +2-opt | +Or-opt | +3-opt | +ILS (solve) | solve/naive | solve/3-opt | plan ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| scatter | 500 | 2559.8 | 185.5 | 158.0 | 147.7 | 146.4 | 146.4 | 0.057 | 1.000 | 27.7 |
+| scatter | 1000 | 5141.2 | 263.1 | 216.2 | 198.1 | 196.0 | 195.5 | 0.038 | 0.997 | 94.3 |
+| scatter | 5000 | 26078.8 | 515.4 | 404.5 | 382.0 | 375.9 | 375.4 | 0.014 | 0.999 | 1103.5 |
+| text | 500 | 426.2 | 342.8 | 248.2 | 236.5 | 231.4 | 228.4 | 0.536 | 0.987 | 30.4 |
+| text | 1000 | 852.2 | 598.3 | 513.9 | 480.7 | 471.1 | 466.5 | 0.547 | 0.990 | 78.7 |
+| text | 5000 | 4286.1 | 2993.9 | 2586.6 | 2401.3 | 2319.6 | 2317.8 | 0.541 | 0.999 | 609.2 |
+
+- **Columns** are the travel after each stage of `solve_report`: import order (naive), NN with
+  orientation, + cyclic 2-opt/reversal, + Or-opt, + 3-opt, + 16 ILS double-bridge kicks.
+  `solve/3-opt` is ILS over the 3-opt local optimum (the "vs 3-opt" number).
+- **Scatter** is far from import order (NN alone cuts travel 5.5–14×; 2-opt and Or-opt remove a
+  further 12–25 %); **text** (the app's real shape — glyphs already arrive in reading order) gains
+  46 % over naive, and 3-opt/ILS still shave ~1–6 % off the 2-opt tour.
+- **3-opt finds the local optimum**: ILS recovers ≤0.4 % on scatter and ≤1.3 % on text at these
+  sizes; the tour is at the 3-opt floor for this fixture family.
+- The old `features.rs` `order_solve` entry solved the 5-stroke `OWB` text (676 B) and measured
+  nothing; it is now `order_solve_1000` on `order_scatter(1000)`, and `benches/order.rs` covers
+  the 500 / 1 000 / 5 000 matrix for criterion (`cargo bench --bench order`).

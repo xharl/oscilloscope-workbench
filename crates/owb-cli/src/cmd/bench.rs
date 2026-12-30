@@ -147,7 +147,7 @@ fn frame_len(spec: &FrameSpec) -> Result<u32, Fail> {
 /// The default pipeline, built in code so the command has no project file to
 /// lose: the same `text -> fit -> scan` chain `owb render` runs, at the
 /// catalogue defaults (`n` 0 = take the budget from the frame context,
-/// solve / length / hard-jump / 2 blank samples).
+/// solve / length / hard-jump / 2-sample blank floor).
 fn pipeline() -> Graph {
     let mut graph = Graph::new();
     let text = graph.add_node(Node::new("text", "text").with_text(BENCH_TEXT));

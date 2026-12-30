@@ -136,12 +136,18 @@ module path is planned).
 
 Input: Shape (all strokes merged), N, style. Steps:
 
-1. **Order** strokes — a cyclic tour: nearest-neighbour + 2-opt priced on the closed tour (the
-   closing edge counts), stroke reversal allowed, Or-opt/3-opt at plan time as the target
-   (#38); cached; stable ids. G-code keeps `order = preserve`.
+1. **Order** strokes — a cyclic tour priced on the closed tour (the closing edge counts):
+   nearest-neighbour, candidate-list 2-opt, Or-opt and 3-opt, then ILS double-bridge
+   kicks (16 deterministic kicks) with a final 3-opt polish; open strokes may be reversed
+   and closed strokes stay forward (#38); cached; stable ids. G-code keeps
+   `order = preserve` (import order and direction).
 2. **Close the loop** — a frame is a cycle; the closing move is a budgeted retrace.
-3. **Allocate**: g blank samples per transition, sized by jump distance rather than a
-   constant (`ceil(d·fs/v_max)` with a minimum, #38); N′ = N − Σg distributed over strokes
+3. **Allocate**: g_i blank samples on transition i, sized by jump distance rather than a
+   constant: `max(blank_samples, ceil(d_i · net0 / (F · L)))` with `F` = `RETRACE_FACTOR`
+   (4.0, the retrace is drawn that many times faster than nominal ink so it is uniformly
+   dim) and `L` the total XY stroke length — equivalent to `ceil(d·fs/v_max)` with
+   `v_max = F·L·fs/net0`, fs cancelling so the plan stays fs-independent — capped at
+   `(N − 2k)/k` so every stroke can get 2 samples (#38); N′ = N − Σg_i distributed over strokes
    **by geometric error** — vertices and high curvature get more, straight runs fewer (#44);
    the `length` and `time-weight` (∝ length × weight) modes remain selectable; deterministic
    rounding (no drift). When strokes cannot each get a usable share, the frame **reports the
@@ -151,7 +157,8 @@ Input: Shape (all strokes merged), N, style. Steps:
    the loop's final arc is drawn inside the block (#43); a closed stroke starved to two
    samples splits the loop rather than collapsing onto the start.
 5. **Speed profile**: constant by default; per-stroke easing gives dwell = brightness.
-6. **Transitions**: Z blank (k samples, Z=0) or fast jump.
+6. **Transitions**: Z blank (g_i samples, Z=0) or fast jump; a reversed stroke is resampled
+   from its last point to its first and its entry/exit swap accordingly (#38).
 7. **Pre-filter / slew limit**: LP ≈ 0.4 fs or bounded curvature; zero-phase offline,
    causal + delay-compensated live; **circular over the closed frame** — the prefilter starts
    from the loop's periodic steady state, so the seam is filtered like the interior — and the

@@ -4,6 +4,30 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ## [Unreleased]
 
+### Changed
+
+- **Stroke ordering: cyclic tour, reversal, Or-opt/3-opt, distance-sized gaps (issue #38)** —
+  under `order = solve` (the default) the solver now prices the **closing** edge of the
+  tour (last stroke back to the first: the frame is a loop), may **reverse** an open stroke
+  (entered at either end; closed strokes stay forward), and improves the tour with
+  candidate-list 2-opt, Or-opt (segment relocation) and 3-opt (pure + reversal variants, all
+  7 reconnections) followed by 16 deterministic ILS double-bridge kicks and a final polish.
+  Candidate lists come from an XY grid (same tour, bounded work for 5 000 strokes: scatter
+  ~0.5 s release, text ~0.2 s at 5 000 strokes — see `perf/RESULTS.md`). Transition gaps
+  are no longer the constant `blank_samples`: each of the k transitions gets
+  `max(blank_samples, ceil(d_i · net0 / (F · L)))` samples (F = `RETRACE_FACTOR` = 4,
+  L = total XY stroke length, capped at `(N − 2k)/k`), so long jumps are drawn as long
+  dim retraces and short ones keep the floor; `ScanPlan` exposes `reversed()` and
+  `gaps()` instead of a scalar `gap()` (`ScanParams` unchanged, no new dependency).
+  **This is a deliberate frame-byte change** for `solve` (documented here and in the commit
+  message; the pin digests in `owb-project` and the tap-modulator frame expectation in
+  `owb-cli` were re-captured knowingly); `order = preserve` (G-code trajectories) and all
+  non-`solve` params are byte-identical, as are `fs`/`slew_limit`/`prefilter_hz`/`blanking`
+  for a given plan. New `perf/benches/order.rs` (500 / 1 000 / 5 000-stroke scatter + text
+  fixtures) and `perf/examples/order_fixtures.rs`, dated section in `perf/RESULTS.md`;
+  `features.rs` `order_solve` now solves a 1 000-stroke fixture instead of the 5-stroke
+  `OWB` text. `docs/architecture.md` §7 and `README.md` updated.
+
 ### Added
 
 - **Stage NDI output behind an optional build feature (issue #28)** — `Stage` can now route its

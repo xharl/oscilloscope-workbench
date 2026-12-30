@@ -5,18 +5,20 @@
 //! need `k` transitions: after every stroke, including the closing one from the
 //! last stroke back to the first.
 //!
-//! Budget arithmetic — `n = p.n` samples, `k` strokes, `g = gap` samples per
-//! transition:
+//! Budget arithmetic — `n = p.n` samples, `k` strokes, `g_i` samples on the transition
+//! after the `i`-th stroke (issue #38: distance-sized, see [`gaps_for`]):
 //!
-//! - `net = n - k * g` samples are left for the strokes and split by
+//! - `net = n - Σ g_i` samples are left for the strokes and split by
 //! [`crate::allocate::allocate`] with `min_each = 2`.
-//! - `g` starts at `p.blank_samples` and is **lowered** to `(n - 2k) / k` when the
-//! budget cannot afford that many blanks and still give every stroke two
-//! samples (see `docs/contracts.md`, "the scanner lowers it if the budget cannot
-//! afford it"). With `n < 2k` the gaps collapse to 0 and `allocate` lowers its
-//! own floor: the frame still has exactly `n` samples, but some strokes then get
-//! fewer than two samples (possibly none) and resample to a single point /
-//! contribute nothing.
+//! - Every `g_i` is `max(p.blank_samples, ceil(d_i · net0 / (RETRACE_FACTOR · L)))` —
+//!   `ceil(d·fs/v_max)` with `v_max = RETRACE_FACTOR · L·fs/net0` — capped at
+//!   `(n - 2k) / k` so the budget can always afford two samples per stroke. With
+//!   `n < 2k` the gaps collapse to 0 and `allocate` lowers its own floor: the frame
+//!   still has exactly `n` samples, but some strokes then get fewer than two samples
+//!   (possibly none) and resample to a single point / contribute nothing.
+//! - **Orientation:** the visit order may reverse a stroke (issue #38, behind
+//!   [`OrderMode::Solve`]); a reversed stroke is resampled from its last point to its
+//!   first. Closed strokes are entered and left at `pts[0]` and are never reversed.
 //!
 //! Degenerate input never panics: an empty geo yields `n` zero samples, a stroke
 //! with no points parks the beam on the origin for its share of the budget, a
@@ -97,20 +99,24 @@ pub fn scan_with_plan(
         let k = plan.order.len();
         for (pos, &si) in plan.order.iter().enumerate() {
             let stroke = &geo.strokes[si];
+            let rev = plan.reversed[pos] && order::reversible(stroke);
             let first = xy.len() / 2;
-            resample_stroke(stroke, plan.counts[pos], &mut xy);
+            resample_stroke(stroke, plan.counts[pos], rev, &mut xy);
             let last = xy.len() / 2;
 
             // The beam leaves from the last emitted sample; a stroke the budget
             // starved of samples contributes no beam position, so the jump
-            // starts (and ends) on its nominal start instead.
+            // starts (and ends) on the stroke's nominal exit point instead (its
+            // start when traversed in reverse).
             let from = if last > first {
                 (xy[2 * (last - 1)], xy[2 * (last - 1) + 1])
             } else {
-                start_of(stroke)
+                exit_xy(stroke, rev)
             };
-            let next = &geo.strokes[plan.order[(pos + 1) % k]];
-            push_transition(from, start_of(next), plan.gap, &mut xy);
+            let next_pos = (pos + 1) % k;
+            let next = &geo.strokes[plan.order[next_pos]];
+            let next_rev = plan.reversed[next_pos] && order::reversible(next);
+            push_transition(from, entry_xy(next, next_rev), plan.gaps[pos], &mut xy);
             for flag in &mut blank[last..xy.len() / 2] {
                 *flag = true;
             }
@@ -144,7 +150,8 @@ pub fn scan_with_plan(
 }
 
 /// A resolved scan plan for one `(geometry, params)` pair: what a scan of that cue will
-/// emit — the visit order, the transition gap and the per-stroke sample counts.
+/// emit — the visit order with directions, the per-transition gaps and the per-stroke
+/// sample counts.
 ///
 /// It depends only on the geometry **content** and on the four plan inputs `n`,
 /// `allocation`, `order` and `blank_samples`. `fs`, `slew_limit`, `prefilter_hz` and
@@ -155,15 +162,19 @@ pub fn scan_with_plan(
 pub struct ScanPlan {
     /// Visit order, indices into `geo.strokes`.
     order: Vec<usize>,
-    /// Samples per transition (lowered from `p.blank_samples` when needed).
-    gap: u32,
-    /// Samples per stroke, aligned with `order` (sums to `p.n - len(order) * gap`).
+    /// Traversal direction per visit, aligned with `order` (`true` = reversed). Always
+    /// `false` for [`OrderMode::Preserve`] and for closed strokes.
+    reversed: Vec<bool>,
+    /// Samples per transition, aligned with `order`: `gaps[i]` is the transition after
+    /// position `i` (to position `(i + 1) % k`).
+    gaps: Vec<u32>,
+    /// Samples per stroke, aligned with `order` (sums to `p.n - gaps().iter().sum()`).
     counts: Vec<u32>,
 }
 
 impl ScanPlan {
     /// Samples per stroke, aligned with [`ScanPlan::order`] (sums to
-    /// `p.n - order().len() * gap()`).
+    /// `p.n - gaps().iter().sum::<u32>()`).
     pub fn counts(&self) -> &[u32] {
         &self.counts
     }
@@ -173,30 +184,44 @@ impl ScanPlan {
         &self.order
     }
 
-    /// Samples spent on each stroke-to-stroke transition.
-    pub fn gap(&self) -> u32 {
-        self.gap
+    /// Traversal direction per visit, aligned with [`ScanPlan::order`] (`true` = the
+    /// stroke is drawn from its last point to its first; issue #38).
+    pub fn reversed(&self) -> &[bool] {
+        &self.reversed
     }
 
-    /// `true` when this plan structurally describes `(geo, p)`: one order entry and one
-    /// count per stroke, every index in range, the planned gap, and blocks + gaps tiling
-    /// `p.n` exactly.
+    /// Samples spent on each stroke-to-stroke transition, aligned with
+    /// [`ScanPlan::order`]: `gaps()[i]` is the transition after position `i`.
+    pub fn gaps(&self) -> &[u32] {
+        &self.gaps
+    }
+
+    /// `true` when this plan structurally describes `(geo, p)`: one order entry, one
+    /// direction flag and one count per stroke, every index in range, the distance-sized
+    /// gaps for this order, and blocks + gaps tiling `p.n` exactly.
     ///
     /// This cannot tell two different stroke sets of the same shape apart (that is the
     /// caller's fingerprint, in `owb-graph`); it exists to keep [`scan_with_plan`] from
     /// indexing out of bounds on a plan it must not trust.
     fn fits(&self, geo: &Geo, p: &ScanParams) -> bool {
         let k = geo.strokes.len();
-        if self.order.len() != k || self.counts.len() != k {
+        if self.order.len() != k
+            || self.reversed.len() != k
+            || self.gaps.len() != k
+            || self.counts.len() != k
+        {
             return false;
         }
         if k == 0 {
             // An empty geometry is a frame of zeros: nothing to tile, nothing to check.
             return true;
         }
-        self.order.iter().all(|&si| si < k)
-            && self.gap == gap_for(p.n, k, p.blank_samples)
-            && u64::from(self.gap) * k as u64
+        if !self.order.iter().all(|&si| si < k) {
+            return false;
+        }
+        let expected = gaps_for(geo, &self.order, &self.reversed, p.n, p.blank_samples);
+        self.gaps == expected
+            && self.gaps.iter().map(|&g| u64::from(g)).sum::<u64>()
                 + self.counts.iter().map(|&c| u64::from(c)).sum::<u64>()
                 == u64::from(p.n)
     }
@@ -209,38 +234,119 @@ impl ScanPlan {
 /// `allocation`, `order` and `blank_samples` give the same plan, whatever `fs`,
 /// `slew_limit`, `prefilter_hz` or `blanking` say, and however the geometry was built.
 pub fn scan_plan(geo: &Geo, p: &ScanParams) -> ScanPlan {
-    let order = match p.order {
+    let tour = match p.order {
         OrderMode::Solve => order::solve(geo),
         // Trajectories (G-code): the import order already encodes the travel.
-        OrderMode::Preserve => (0..geo.strokes.len()).collect(),
+        OrderMode::Preserve => order::Tour {
+            order: (0..geo.strokes.len()).collect(),
+            reversed: vec![false; geo.strokes.len()],
+        },
     };
 
-    let k = order.len();
-    let gap = gap_for(p.n, k, p.blank_samples);
-    // `k * gap <= n` by construction, so the subtraction cannot wrap.
-    let net = u64::from(p.n) - k as u64 * u64::from(gap);
+    let gaps = gaps_for(geo, &tour.order, &tour.reversed, p.n, p.blank_samples);
+    let gap_total: u64 = gaps.iter().map(|&g| u64::from(g)).sum();
+    // `gap_total <= n` by construction, so the subtraction cannot wrap.
+    let net = u64::from(p.n) - gap_total;
 
-    let weights: Vec<f64> = order
+    let weights: Vec<f64> = tour
+        .order
         .iter()
         .map(|&i| weight_of(&geo.strokes[i], p.allocation))
         .collect();
 
     ScanPlan {
-        order,
-        gap,
+        order: tour.order,
+        reversed: tour.reversed,
+        gaps,
         counts: allocate(&weights, net as u32, MIN_PER_STROKE),
     }
 }
 
-/// Samples per transition: `blank_samples`, lowered to leave every stroke
-/// `MIN_PER_STROKE` samples; `0` when even that does not fit (`n < 2k`, or no strokes) —
-/// then `allocate` lowers its own floor so the frame is still exactly `n` samples.
-fn gap_for(n: u32, k: usize, blank_samples: u32) -> u32 {
+/// How much faster than the nominal ink speed a transition is drawn (issue #38): at
+/// `RETRACE_FACTOR` x the ink speed a retrace deposits `1 / RETRACE_FACTOR` of the ink's
+/// energy per unit length, so every retrace is uniformly dim relative to the ink.
+///
+/// This is the one knob behind the `v_max` of `ceil(d·fs/v_max)`: the transition of
+/// length `d` gets `ceil(d · fs / v_max)` interior samples with
+/// `v_max = RETRACE_FACTOR · L · fs / net0` (`L` = total XY stroke length, `net0` = the
+/// budget after every transition's minimum gap), so `fs` cancels and the plan stays
+/// independent of the post-plan params. Flip this constant to make retraces
+/// brighter/dimmer; a transition is never given fewer than `p.blank_samples` samples.
+pub const RETRACE_FACTOR: f64 = 4.0;
+
+/// Samples per transition, one per visit position (aligned with `order`): `gaps[i]` is
+/// the transition from the exit of position `i` to the entry of position `(i+1) % k`.
+///
+/// Each gap is `max(blank_samples, ceil(d · net0 / (RETRACE_FACTOR · L)))`, capped at
+/// `(n - 2k) / k` so the budget can always afford `MIN_PER_STROKE` samples per stroke
+/// (every gap <= the cap implies `Σ gaps <= k · cap <= n - 2k`). `L` is the total XY
+/// stroke length; with `L == 0` (points only) or `net0 == 0` the distance term is 0 and
+/// the gap is the floor. When `n < 2k` the cap is 0 and every gap is 0 — `allocate`
+/// lowers its own floor and the frame still holds exactly `n` samples.
+fn gaps_for(geo: &Geo, order: &[usize], reversed: &[bool], n: u32, blank_samples: u32) -> Vec<u32> {
+    let k = order.len();
+    if k == 0 {
+        return Vec::new();
+    }
     let affordable = u64::from(n)
         .saturating_sub(u64::from(MIN_PER_STROKE) * k as u64)
         .checked_div(k as u64)
         .unwrap_or(0);
-    u64::from(blank_samples).min(affordable) as u32
+    let cap = affordable.min(u64::from(u32::MAX)) as u64;
+    let min_gap = u64::from(blank_samples);
+    let total_len: f64 = geo.strokes.iter().map(xy_length).sum();
+    let net0 = u64::from(n).saturating_sub(min_gap * k as u64) as f64;
+    let scale = if total_len > 0.0
+        && total_len.is_finite()
+        && net0 > 0.0
+        && RETRACE_FACTOR.is_finite()
+        && RETRACE_FACTOR > 0.0
+    {
+        net0 / (RETRACE_FACTOR * total_len)
+    } else {
+        0.0
+    };
+
+    let mut gaps = Vec::with_capacity(k);
+    for pos in 0..k {
+        let a = &geo.strokes[order[pos]];
+        let b = &geo.strokes[order[(pos + 1) % k]];
+        let ra = reversed.get(pos).copied().unwrap_or(false) && order::reversible(a);
+        let rb = reversed.get((pos + 1) % k).copied().unwrap_or(false) && order::reversible(b);
+        let exit = if ra {
+            order::entry_of(a)
+        } else {
+            order::exit_of(a)
+        };
+        let entry = if rb {
+            order::exit_of(b)
+        } else {
+            order::entry_of(b)
+        };
+        let d = xy_dist(exit, entry);
+        let sized = if scale > 0.0 && d.is_finite() && d > 0.0 {
+            // Cap before the integer cast: a huge jump cannot overflow the u64.
+            (d * scale).ceil().min(cap as f64) as u64
+        } else {
+            0
+        };
+        let g = sized.max(min_gap).min(cap);
+        gaps.push(g as u32);
+    }
+    gaps
+}
+
+/// XY arc length of a stroke as the scanner samples it: the closing segment is included
+/// for a closed stroke with more than two points, mirroring [`Stroke::length`] in 2D.
+fn xy_length(stroke: &Stroke) -> f64 {
+    let mut l = 0.0;
+    for w in stroke.pts.windows(2) {
+        l += xy_dist(w[0], w[1]);
+    }
+    if stroke.closed && stroke.pts.len() > 2 {
+        l += xy_dist(*stroke.pts.last().unwrap(), stroke.pts[0]);
+    }
+    l
 }
 
 /// Allocation weight of one stroke for the active [`Allocation`] mode.
@@ -254,9 +360,27 @@ fn weight_of(stroke: &Stroke, mode: Allocation) -> f64 {
     }
 }
 
-/// Beam entry point of a stroke: `pts[0]`, or the origin for a stroke with no points.
-fn start_of(stroke: &Stroke) -> (f64, f64) {
-    stroke.pts.first().map_or((0.0, 0.0), |p| (p[0], p[1]))
+/// Beam entry point of a stroke in the XY plane: `pts[0]` when traversed forward, its
+/// last point when reversed; the origin for a stroke with no points.
+fn entry_xy(stroke: &Stroke, reversed: bool) -> (f64, f64) {
+    let p = if reversed && order::reversible(stroke) {
+        order::exit_of(stroke)
+    } else {
+        order::entry_of(stroke)
+    };
+    (p[0], p[1])
+}
+
+/// Beam exit point of a stroke in the XY plane: its last point when traversed forward,
+/// its first when reversed; the origin for a stroke with no points. A closed stroke
+/// enters and leaves at `pts[0]`.
+fn exit_xy(stroke: &Stroke, reversed: bool) -> (f64, f64) {
+    let p = if reversed && order::reversible(stroke) {
+        order::entry_of(stroke)
+    } else {
+        order::exit_of(stroke)
+    };
+    (p[0], p[1])
 }
 
 /// Append the `gap` interior samples of the straight jump `from` -> `to`.
@@ -289,7 +413,12 @@ fn push_transition(from: (f64, f64), to: (f64, f64), gap: u32, out: &mut Vec<f64
 /// Sampling used to be `s = j/count * L` for every closed stroke, which left the last
 /// sample one step short of the start; the transition then jumped to the *next*
 /// stroke's start and the loop's final arc (length `L/count`) was never emitted.
-fn resample_stroke(stroke: &Stroke, count: u32, out: &mut Vec<f64>) {
+///
+/// `reversed` (issue #38) draws an open stroke from its last point to its first; the
+/// same `s = j/(count-1) * L` runs over the reversed traversal, so both ends are still
+/// hit exactly. A closed stroke is symmetric (entry == exit == `pts[0]`) and ignores
+/// `reversed`; a single-point or single-sample stroke lands on its point either way.
+fn resample_stroke(stroke: &Stroke, count: u32, reversed: bool, out: &mut Vec<f64>) {
     let count = count as usize;
     if count == 0 {
         return;
@@ -313,12 +442,18 @@ fn resample_stroke(stroke: &Stroke, count: u32, out: &mut Vec<f64>) {
         return;
     }
 
+    // Traversal index k maps to the original point index (reversed open strokes walk
+    // pts from the end back to the start; a closed loop always walks forward).
+    let m = pts.len();
+    let rev = reversed && !stroke.closed;
+    let idx = |k: usize| if rev { m - 1 - k } else { k };
+
     // Arc-length table over the XY polyline. The closing segment is included for
     // closed strokes with more than two points, mirroring `Stroke::length`.
     let mut cum: Vec<f64> = Vec::with_capacity(pts.len() + 1);
     cum.push(0.0);
-    for w in pts.windows(2) {
-        let seg = xy_dist(w[0], w[1]);
+    for k in 0..pts.len() - 1 {
+        let seg = xy_dist(pts[idx(k)], pts[idx(k + 1)]);
         cum.push(cum[cum.len() - 1] + seg);
     }
     if stroke.closed && pts.len() > 2 {
@@ -340,25 +475,32 @@ fn resample_stroke(stroke: &Stroke, count: u32, out: &mut Vec<f64>) {
     let mut seg = 0usize;
     for j in 0..count {
         let s = (j as f64 / denom) * total;
-        let (x, y) = point_at(pts, &cum, s, &mut seg);
+        let (x, y) = point_at(pts, &cum, s, &mut seg, rev);
         out.push(x);
         out.push(y);
     }
 }
 
-/// Point at XY arc length `s` on the polyline `pts` with cumulative lengths `cum`.
+/// Point at XY arc length `s` along the traversal of `pts` (forward, or reversed when
+/// `rev`), with cumulative lengths `cum`.
 ///
 /// `seg` is a forward-only cursor into the segment list (see [`resample_stroke`]).
 /// A zero-length segment has no direction to interpolate, so it yields its start.
-fn point_at(pts: &[[f64; 3]], cum: &[f64], s: f64, seg: &mut usize) -> (f64, f64) {
+fn point_at(pts: &[[f64; 3]], cum: &[f64], s: f64, seg: &mut usize, rev: bool) -> (f64, f64) {
     let m = pts.len();
     let segs = cum.len() - 1; // >= 1: `resample_stroke` handles `m < 2` itself
     while *seg + 1 < segs && cum[*seg + 1] <= s {
         *seg += 1;
     }
-    let a = pts[*seg];
-    // The closing segment runs from the last point back to the first.
-    let b = pts[if *seg + 1 == m { 0 } else { *seg + 1 }];
+    let idx = |k: usize| if rev { m - 1 - k } else { k };
+    let a = pts[idx(*seg)];
+    // The closing segment runs from the last point back to the first (closed strokes
+    // are never reversed, so `idx` is the identity on that path).
+    let b = if *seg + 1 == m {
+        pts[0]
+    } else {
+        pts[idx(*seg + 1)]
+    };
     let span = cum[*seg + 1] - cum[*seg];
     let t = if span > 0.0 {
         ((s - cum[*seg]) / span).clamp(0.0, 1.0)
@@ -397,28 +539,31 @@ mod tests {
         b.build()
     }
 
-    /// Every planned stroke block must start on that stroke's first point, and the
-    /// blocks + gaps must tile the frame exactly.
+    /// Every planned stroke block must start on that stroke's entry point (its first
+    /// point, or its last when the plan reverses it), and the blocks + gaps must tile
+    /// the frame exactly.
     fn check_block_starts(geo: &Geo, p: &ScanParams, frame: &Frame) {
         let plan = scan_plan(geo, p);
         assert_eq!(frame.n, p.n);
+        assert_eq!(plan.counts.len(), plan.gaps.len());
         let mut off = 0usize;
         for (i, &cnt) in plan.counts.iter().enumerate() {
             let cnt = cnt as usize;
             if cnt > 0 {
                 let s = &geo.strokes[plan.order[i]];
+                let rev = plan.reversed[i] && order::reversible(s);
+                let (ex, ey) = entry_xy(s, rev);
                 let (x, y) = (
                     f64::from(frame.xy[2 * off]),
                     f64::from(frame.xy[2 * off + 1]),
                 );
                 assert!(
-                    (x - s.pts[0][0]).abs() < 1e-9 && (y - s.pts[0][1]).abs() < 1e-9,
-                    "block {i} (stroke {}) starts at ({x}, {y}), not {:?}",
+                    (x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9,
+                    "block {i} (stroke {}) starts at ({x}, {y}), not ({ex}, {ey})",
                     plan.order[i],
-                    s.pts[0]
                 );
             }
-            off += cnt + plan.gap as usize;
+            off += cnt + plan.gaps[i] as usize;
         }
         assert_eq!(off, frame.n as usize);
     }
@@ -453,10 +598,10 @@ mod tests {
 
         let plan = scan_plan(&geo, &p);
         assert_eq!(plan.order, vec![0, 1, 2, 3]);
-        assert_eq!(plan.gap, 5);
+        assert!(plan.gaps.iter().all(|&g| g >= 5), "{:?}", plan.gaps);
 
         let weights: Vec<f64> = geo.strokes.iter().map(Stroke::length).collect();
-        let net = 400u32 - 4 * 5;
+        let net = 400u32 - plan.gaps.iter().sum::<u32>();
         assert_eq!(plan.counts, allocate(&weights, net, 2));
         assert_eq!(plan.counts.iter().sum::<u32>(), net);
 
@@ -477,7 +622,7 @@ mod tests {
         let mut p = params(200);
         p.order = OrderMode::Preserve;
         p.blank_samples = 4;
-        let net = 200 - 3 * 4; // 188
+        let net = 200 - scan_plan(&geo, &p).gaps.iter().sum::<u32>();
 
         // Length: proportional to the stroke length.
         p.allocation = Allocation::Length;
@@ -504,39 +649,72 @@ mod tests {
 
     #[test]
     fn scan_resamples_arc_length_on_open_strokes() {
-        // Single L-shaped stroke (0,0) -> (3,0) -> (3,4), L = 7; no transitions,
-        // so all 701 samples belong to the stroke: s_j = j/700 * 7 = j/100.
+        // Single L-shaped stroke (0,0) -> (3,0) -> (3,4), L = 7. The closing jump back
+        // to the start is distance-sized (#38), so the stroke's block is `count` samples
+        // and the remaining `gap` samples retrace (3,4) -> (0,0); both ends of the
+        // stroke are still hit exactly at s = j/(count-1) * 7.
         let mut b = GeoBuilder::new();
         b.polyline(&[(0.0, 0.0), (3.0, 0.0), (3.0, 4.0)], 1.0, 0);
         let geo = b.build();
         let mut p = params(701);
         p.blank_samples = 0;
+        let plan = scan_plan(&geo, &p);
+        let count = plan.counts[0] as usize;
+        let gap = plan.gaps[0] as usize;
+        assert_eq!(count + gap, 701);
+        assert!(gap > 0, "the far-end closing jump must be sized");
         let frame = scan(&geo, &p, 0, 0);
 
         let at = |i: usize| (f64::from(frame.xy[2 * i]), f64::from(frame.xy[2 * i + 1]));
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
         assert_eq!(frame.n, 701);
-        assert!(
-            at(0).0.abs() < 1e-6 && at(0).1.abs() < 1e-6,
-            "start {:?}",
-            at(0)
-        );
-        // s = 3 is the corner.
-        assert!(
-            (at(300).0 - 3.0).abs() < 1e-6 && at(300).1.abs() < 1e-6,
-            "{:?}",
-            at(300)
-        );
+        assert!(near(at(0), (0.0, 0.0)), "start {:?}", at(0));
+        // s = 3 is the corner: j = 3/7 * (count - 1).
+        let corner = (3.0 / 7.0 * (count - 1) as f64).round() as usize;
+        assert!(near(at(corner), (3.0, 0.0)), "corner {:?}", at(corner));
         // s = 5 is half way up the vertical leg.
+        let mid = (5.0 / 7.0 * (count - 1) as f64).round() as usize;
+        assert!(near(at(mid), (3.0, 2.0)), "{:?}", at(mid));
+        // s = 7 is the far end, included exactly; the stroke block ends there.
+        assert!(near(at(count - 1), (3.0, 4.0)), "{:?}", at(count - 1));
+    }
+
+    #[test]
+    fn issue_38_reversed_stroke_draws_backwards() {
+        // Two strokes whose near ends coincide: stroke 0 runs (0,0)->(1,0); stroke 1
+        // is written (2,0)->(1,0), so the solver enters it at (1,0) and draws it back
+        // to (2,0) (reversed). The emitted block must start at its last point.
+        let mut b = GeoBuilder::new();
+        b.polyline(&[(0.0, 0.0), (1.0, 0.0)], 1.0, 0);
+        b.polyline(&[(2.0, 0.0), (1.0, 0.0)], 1.0, 0);
+        let geo = b.build();
+        let mut p = params(201);
+        p.blank_samples = 2;
+        let plan = scan_plan(&geo, &p);
+        assert_eq!(plan.order, vec![0, 1]);
+        assert_eq!(plan.reversed, vec![false, true]);
+
+        let frame = scan(&geo, &p, 0, 0);
+        check_block_starts(&geo, &p, &frame);
+        let c0 = plan.counts[0] as usize;
+        let g0 = plan.gaps[0] as usize;
+        let c1 = plan.counts[1] as usize;
+        let at = |i: usize| (f64::from(frame.xy[2 * i]), f64::from(frame.xy[2 * i + 1]));
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        // Block 0: (0,0) -> (1,0). Block 1 starts at (1,0) and ends at (2,0).
+        assert!(near(at(0), (0.0, 0.0)), "{:?}", at(0));
+        assert!(near(at(c0 - 1), (1.0, 0.0)), "{:?}", at(c0 - 1));
         assert!(
-            (at(500).0 - 3.0).abs() < 1e-6 && (at(500).1 - 2.0).abs() < 1e-6,
-            "{:?}",
-            at(500)
+            near(at(c0 + g0), (1.0, 0.0)),
+            "reversed entry {:?}",
+            at(c0 + g0)
         );
-        // s = 7 is the far end, included exactly.
         assert!(
-            (at(700).0 - 3.0).abs() < 1e-6 && (at(700).1 - 4.0).abs() < 1e-6,
-            "{:?}",
-            at(700)
+            near(at(c0 + g0 + c1 - 1), (2.0, 0.0)),
+            "reversed exit {:?}",
+            at(c0 + g0 + c1 - 1)
         );
     }
 
@@ -652,22 +830,27 @@ mod tests {
         let mut p = params(600);
         p.blank_samples = 7;
         p.blanking = Blanking::ZBlank;
+        let plan = scan_plan(&geo, &p);
+        assert!(plan.gaps.iter().all(|&g| g >= 7), "{:?}", plan.gaps);
+        let total_gap: usize = plan.gaps.iter().map(|&g| g as usize).sum();
         let z = scan(&geo, &p, 0, 0).z.expect("ZBlank emits a Z channel");
         assert_eq!(z.len(), 600);
         assert!(z.iter().all(|&v| v == 0.0 || v == 1.0));
-        assert_eq!(z.iter().filter(|&&v| v == 0.0).count(), 5 * 7);
+        assert_eq!(z.iter().filter(|&&v| v == 0.0).count(), total_gap);
 
         // HardJump: same path, no Z channel at all (a dim retrace instead).
         p.blanking = Blanking::HardJump;
         assert!(scan(&geo, &p, 0, 0).z.is_none());
 
-        // A blank larger than the budget is lowered; the gap count follows it.
+        // A blank larger than the budget is lowered to the affordable cap for every
+        // transition; the gap count follows it.
         p.blanking = Blanking::ZBlank;
         p.blank_samples = 1000;
-        let gap = scan_plan(&geo, &p).gap as usize;
-        assert!(gap < 1000);
+        let plan = scan_plan(&geo, &p);
+        let cap = (600u32 - 2 * 5) / 5;
+        assert!(plan.gaps.iter().all(|&g| g == cap), "{:?}", plan.gaps);
         let z = scan(&geo, &p, 0, 0).z.expect("ZBlank emits a Z channel");
-        assert_eq!(z.iter().filter(|&&v| v == 0.0).count(), 5 * gap);
+        assert_eq!(z.iter().filter(|&&v| v == 0.0).count(), 5 * cap as usize);
     }
 
     #[test]
@@ -734,14 +917,18 @@ mod tests {
     fn scan_shrinks_gaps_when_the_budget_is_small() {
         let geo = spread_geo(4);
 
-        // A blank larger than the whole budget: shrink the gaps so every stroke
-        // still gets its two samples.
+        // A blank larger than the whole budget: every gap is lowered to the affordable
+        // cap so every stroke still gets its two samples.
         let mut p = params(64);
         p.blank_samples = 1000;
         let shrunk = scan_plan(&geo, &p);
-        assert_eq!(shrunk.gap, (64 - 8) / 4);
+        let cap = (64 - 8) / 4;
+        assert!(shrunk.gaps.iter().all(|&g| g == cap), "{:?}", shrunk.gaps);
         assert!(shrunk.counts.iter().all(|&c| c >= 2), "{:?}", shrunk.counts);
-        assert_eq!(shrunk.counts.iter().sum::<u32>() + 4 * shrunk.gap, 64);
+        assert_eq!(
+            shrunk.counts.iter().sum::<u32>() + shrunk.gaps.iter().sum::<u32>(),
+            64
+        );
 
         // Budget below 2 samples per stroke: gaps collapse to 0, `allocate` lowers
         // its floor, and the frame is still exactly `p.n` samples.
@@ -749,17 +936,69 @@ mod tests {
         p.blank_samples = 1000;
         let frame = scan(&geo, &p, 0, 0);
         let tiny = scan_plan(&geo, &p);
-        assert_eq!(tiny.gap, 0);
+        assert!(tiny.gaps.iter().all(|&g| g == 0), "{:?}", tiny.gaps);
         assert_eq!(tiny.counts.iter().sum::<u32>(), 5);
         assert_eq!(frame.n, 5);
         assert_eq!(frame.xy.len(), 10);
 
-        // No blanking at all.
+        // A zero floor no longer forces zero gaps: they are still sized by distance
+        // (#38) and still tile the budget with the stroke counts.
         let mut p = params(400);
         p.blank_samples = 0;
         let flat = scan_plan(&geo, &p);
-        assert_eq!(flat.gap, 0);
-        assert_eq!(flat.counts.iter().sum::<u32>(), 400);
+        assert!(flat.gaps.iter().any(|&g| g > 0), "{:?}", flat.gaps);
+        assert_eq!(
+            flat.counts.iter().sum::<u32>() + flat.gaps.iter().sum::<u32>(),
+            400
+        );
+    }
+
+    #[test]
+    fn issue_38_gaps_are_sized_by_jump_distance() {
+        // Three 10-unit strokes at 0 / 10.1 / 30: transitions 0->1 jump 0.1, 1->2 jump
+        // 9.9, 2->0 (closing) jump 40. Total stroke length L = 30 sets the nominal ink
+        // step, so the 9.9 jump gets far more samples than the 0.1 one, the 40 jump hits
+        // the affordable cap, and there is a floor of `blank_samples` below the rule.
+        let mut b = GeoBuilder::new();
+        b.polyline(&[(0.0, 0.0), (10.0, 0.0)], 1.0, 0);
+        b.polyline(&[(10.1, 0.0), (20.1, 0.0)], 1.0, 0);
+        b.polyline(&[(30.0, 0.0), (40.0, 0.0)], 1.0, 0);
+        let geo = b.build();
+        let mut p = params(1000);
+        p.order = OrderMode::Preserve;
+        p.blank_samples = 2;
+        let plan = scan_plan(&geo, &p);
+        assert_eq!(plan.order, vec![0, 1, 2]);
+        let g = &plan.gaps;
+        let cap = (1000u32 - 6) / 3;
+        assert_eq!(g.len(), 3);
+        assert!(g.iter().all(|&v| v >= 2), "floor {g:?}");
+        assert_eq!(g[0], 2, "the 0.1 jump is below the floor: {g:?}");
+        assert!(g[1] > g[0] * 5, "long jump {} vs short {}", g[1], g[0]);
+        // The 40-unit closing jump is capped at the affordable per-gap budget.
+        assert_eq!(g[2], cap, "{g:?}");
+        assert_eq!(
+            plan.counts.iter().sum::<u32>() + g.iter().sum::<u32>(),
+            1000
+        );
+        // The size rule itself: max(blank, ceil(d * net0 / (F * L))).
+        let total_len = 30.0f64;
+        let net0 = 1000.0 - 2.0 * 3.0;
+        let scale = net0 / (RETRACE_FACTOR * total_len);
+        let d01 = xy_dist([20.1, 0.0, 0.0], [30.0, 0.0, 0.0]);
+        assert_eq!(g[1], ((d01 * scale).ceil() as u32).max(2));
+    }
+
+    #[test]
+    fn issue_38_gap_floor_is_blank_samples_for_zero_distance() {
+        // A single closed square: the loop is entered and left at its first point, so
+        // the closing transition distance is 0 and the gap is the blanket floor.
+        let geo = closed_square();
+        let mut p = params(400);
+        p.order = OrderMode::Preserve;
+        p.blank_samples = 6;
+        let plan = scan_plan(&geo, &p);
+        assert_eq!(plan.gaps, vec![6]);
     }
 
     #[test]
@@ -851,11 +1090,13 @@ mod tests {
             worst_interior <= limit + 1e-6,
             "worst interior step {worst_interior} above {limit}"
         );
-        // ... and the figure keeps its size: 99 samples at the cap span 0.099. A whole-frame
-        // rescale to close the 0.099 seam would have collapsed this to 0.001.
+        // ... and the figure keeps its size. Since #38 the closing 1.0 jump is sized at
+        // 25 samples, leaving 75 stroke samples: the slew pass spends 97 steps at the
+        // cap (creeping right, then one step back), span 0.097. A whole-frame rescale to
+        // close the residual seam would have collapsed this to 0.001.
         let span = hi - lo;
         assert!(
-            (span - 0.099).abs() < 1e-6,
+            (span - 0.097).abs() < 1e-5,
             "frame span {span}: the limiter rescaled the figure"
         );
         // The residual seam is left standing rather than paid for out of the figure.
@@ -865,7 +1106,7 @@ mod tests {
             frame.seam_jump()
         );
         assert!(
-            (frame.seam_jump() - 0.099).abs() < 1e-6,
+            (frame.seam_jump() - 0.095).abs() < 1e-5,
             "{}",
             frame.seam_jump()
         );
@@ -966,8 +1207,9 @@ mod tests {
         assert_eq!(frame.generation, 1);
         assert_eq!(plan.counts().len(), geo.strokes.len());
         assert_eq!(plan.order().len(), geo.strokes.len());
+        assert_eq!(plan.reversed().len(), geo.strokes.len());
         assert_eq!(
-            plan.counts().iter().sum::<u32>() + plan.order().len() as u32 * plan.gap(),
+            plan.counts().iter().sum::<u32>() + plan.gaps().iter().sum::<u32>(),
             p.n
         );
 
@@ -975,18 +1217,19 @@ mod tests {
         for (i, &cnt) in plan.counts().iter().enumerate() {
             if cnt > 0 {
                 let s = &geo.strokes[plan.order()[i]];
+                let rev = plan.reversed()[i] && order::reversible(s);
+                let (ex, ey) = entry_xy(s, rev);
                 let (x, y) = (
                     f64::from(frame.xy[2 * off]),
                     f64::from(frame.xy[2 * off + 1]),
                 );
                 assert!(
-                    (x - s.pts[0][0]).abs() < 1e-9 && (y - s.pts[0][1]).abs() < 1e-9,
-                    "block {i} (stroke {}) starts at ({x}, {y}), not {:?}",
+                    (x - ex).abs() < 1e-9 && (y - ey).abs() < 1e-9,
+                    "block {i} (stroke {}) starts at ({x}, {y}), not ({ex}, {ey})",
                     plan.order()[i],
-                    s.pts[0]
                 );
             }
-            off += cnt as usize + plan.gap() as usize;
+            off += cnt as usize + plan.gaps()[i] as usize;
         }
         assert_eq!(off, frame.n as usize);
     }

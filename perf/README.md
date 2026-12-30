@@ -9,6 +9,8 @@ the product workspace or its CI gate.
 | `benches/features.rs` | criterion: every importer, geometry op, scanner stage, DSP node, graph compile/eval, control codec, audio helper |
 | `benches/sim.rs` | criterion: the five scope profiles (grayscale path), CRT one-shot vs cached tables at 256/512/1024², analog chain and beam deposit stages |
 | `benches/project.rs` | criterion: `showcase.owb` parse, engine build, `frame_at` at one beat per cue kind |
+| `benches/order.rs` | criterion: stroke ordering (#38) on the 500 / 1 000 / 5 000-stroke scatter and text-like fixtures |
+| `examples/order_fixtures.rs` | travel after every ordering stage (naive → NN → 2-opt → Or-opt → 3-opt → ILS) + plan time for those fixtures — the table in `RESULTS.md` |
 | `examples/dhat_smoke.rs` | dhat heap profile of text → fit → scan → `render_rgb` 512² |
 | `cli_matrix.sh` | hyperfine over the `owb` CLI subcommands (20 commands, outputs to `results/cli/`) |
 | `gui_profile.py` | drives `owb-gui` over CDP (port 9222): interactive steps, V8 CPU profile, trace, metrics, the performance-budget rows (frame cadence, per-frame split, steady-state UI cost, paused-edit latency), optional `--cc-probe`, `--self-test` |
@@ -22,9 +24,12 @@ the product workspace or its CI gate.
 export PATH="$HOME/.cargo/bin:$PATH"
 cd perf
 
-# microbenchmarks (82 benchmarks, ~10 min; run alone)
-cargo bench --bench project && cargo bench --bench features && cargo bench --bench sim
+# microbenchmarks (~95 benchmarks, ~12 min; run alone)
+cargo bench --bench project && cargo bench --bench features && cargo bench --bench sim && cargo bench --bench order
 python summarize_criterion.py
+
+# ordering stage table (issue #38): 500 / 1 000 / 5 000-stroke fixtures, travel + ms
+cargo run --release --example order_fixtures
 
 # heap
 cargo run --release --example dhat_smoke   # writes dhat-heap.json
