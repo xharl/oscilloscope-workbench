@@ -24,12 +24,15 @@ const WINDOW: (f64, f64) = (4.0, 8.0);
 fn sway_variant(base: &Project) -> Project {
     let mut project = base.clone();
     for osc in &mut project.oscillations {
+        // `Oscillation::motion` is a `MotionSpec` since the motion tracks landed; the
+        // legacy sway description converts into one.
         osc.motion = OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.10,
             phase: 0.0,
-        };
+        }
+        .into();
     }
     project
 }

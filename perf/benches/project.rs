@@ -29,7 +29,8 @@ use owb_project::{parse_project, MotionMode, OscMotion, Project, ProjectEngine};
 /// Distinct beats per pass over a window in the sweep benches.
 const SWEEP_FRAMES: usize = 120;
 
-/// How many `MorphPlan`s the engine built over `frames` sweeps of `[a, b)`.
+/// How many `MorphPlan`s the engine built over `frames` sweeps of `[a, b)`: the plan
+/// geometry, i.e. one per distinct pose of the pair (#49).
 fn builds_over_sweep(engine: &mut ProjectEngine, (a, b): (f64, f64), frames: usize) -> u64 {
     let before = engine.morph_plan_builds();
     for i in 0..frames {
@@ -37,6 +38,17 @@ fn builds_over_sweep(engine: &mut ProjectEngine, (a, b): (f64, f64), frames: usi
         black_box(engine.frame_at(beat).expect("frame"));
     }
     engine.morph_plan_builds() - before
+}
+
+/// How many morph **correspondences** the engine solved over `frames` sweeps of `[a, b)` —
+/// the stroke assignment and the offset/direction search, once per topology (#42).
+fn solves_over_sweep(engine: &mut ProjectEngine, (a, b): (f64, f64), frames: usize) -> u64 {
+    let before = engine.morph_correspondence_solves();
+    for i in 0..frames {
+        let beat = a + (b - a) * (i as f64 + 0.5) / frames as f64;
+        black_box(engine.frame_at(beat).expect("frame"));
+    }
+    engine.morph_correspondence_solves() - before
 }
 
 /// A run of `frame_at` calls with the beat advancing inside one window, wrapping at the
@@ -71,12 +83,15 @@ impl Sweep {
 fn moving_variant(base: &Project) -> Project {
     let mut project = base.clone();
     for osc in &mut project.oscillations {
+        // `Oscillation::motion` is a `MotionSpec` since the motion tracks landed; the
+        // legacy sway description converts into one.
         osc.motion = OscMotion {
             mode: MotionMode::Sway,
             period_beats: 3.0,
             amp: 0.10,
             phase: 0.0,
-        };
+        }
+        .into();
     }
     project
 }
@@ -127,10 +142,25 @@ fn project_group(c: &mut Criterion) {
     let moving = moving_variant(&fixture);
     let mut still_showcase = project.clone();
     for osc in &mut still_showcase.oscillations {
-        osc.motion.mode = MotionMode::Off;
+        osc.motion = Default::default(); // `MotionSpec::default()` is preset Off
     }
     let window = (4.0, 8.0);
 
+    let static_solves = solves_over_sweep(
+        &mut ProjectEngine::new(&fixture).expect("engine"),
+        window,
+        SWEEP_FRAMES,
+    );
+    let moving_solves = solves_over_sweep(
+        &mut ProjectEngine::new(&moving).expect("engine"),
+        window,
+        SWEEP_FRAMES,
+    );
+    let showcase_solves = solves_over_sweep(
+        &mut ProjectEngine::new(&still_showcase).expect("engine"),
+        (52.0, 56.0),
+        SWEEP_FRAMES,
+    );
     let static_builds = builds_over_sweep(
         &mut ProjectEngine::new(&fixture).expect("engine"),
         window,
@@ -147,13 +177,14 @@ fn project_group(c: &mut Criterion) {
         SWEEP_FRAMES,
     );
     eprintln!(
-        "static-morph: {static_builds} build(s) over {SWEEP_FRAMES} frames in {window:?}; \
+        "static-morph: {static_builds} plan build(s) over {SWEEP_FRAMES} frames in {window:?}; \
          moving-morph: {moving_builds} over {SWEEP_FRAMES}; \
-         showcase cue7 with every motion off: {showcase_builds} over {SWEEP_FRAMES}"
+         showcase cue7 with every motion off: {showcase_builds} over {SWEEP_FRAMES}; \
+         correspondences solved: {static_solves} / {moving_solves} / {showcase_solves}"
     );
     assert_eq!(
         static_builds, 1,
-        "static sides must build the correspondence once for the whole window (#49)"
+        "static sides must build the plan geometry once for the whole window (#49)"
     );
     assert_eq!(
         showcase_builds, 1,
@@ -161,7 +192,14 @@ fn project_group(c: &mut Criterion) {
     );
     assert_eq!(
         moving_builds, SWEEP_FRAMES as u64,
-        "a moving side must rebuild the correspondence once per frame (#49)"
+        "a moving side rebuilds the plan geometry once per frame (#49)"
+    );
+    // Issue #42: the correspondence — the expensive search — is solved once per topology,
+    // whether the sides move or not.
+    assert_eq!(
+        [static_solves, moving_solves, showcase_solves],
+        [1, 1, 1],
+        "the correspondence is solved once per topology over a whole sweep (#42)"
     );
 
     let mut g = c.benchmark_group("frame_at_sweep");

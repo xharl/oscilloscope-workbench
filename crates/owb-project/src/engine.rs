@@ -28,20 +28,24 @@
 //!
 //! A `MorphPlan` is a pure function of `(a_geo, b_geo, MorphMode)` — the two pre-scan
 //! geometries and the mode; `amount` only enters at `eval`. Building it is the expensive
-//! part of a morph frame (`resample` + `align`), and inside one window the pair usually does
-//! not change between frames, so the engine keeps the last plan plus a fingerprint of each side
-//! (`GeoFingerprint`, below) and reuses it while both fingerprints still match. That fingerprint
-//! defines what "match" means: stroke topology, point counts and every point's `f64` bits. Two
-//! consequences are worth stating, because the geometries are beat-driven:
+//! part of a morph frame (the stroke assignment and the offset/direction search), and the
+//! geometry is beat-driven, so the cache is two levels (issue #42):
 //!
-//! - both sides `motion = off` → identical `Geo`s every frame → one build for the whole
-//! window;
-//! - either side carrying motion → its points move between beats → a miss and a rebuild per
-//! frame, which is the correct answer: reusing a correspondence built from a different
-//! pair would scan the wrong shape.
+//! - **The correspondence** — the stroke assignment and each pair's direction and start
+//!   offset — is cached on the pair's **topology** (`TopologyKey`: stroke count, ids,
+//!   point counts, closed flags; never a coordinate) and solved from a **canonical pose**:
+//!   each side's geometry at its own local beat 0, with the document's recorded moves
+//!   dropped for that read. A swaying side therefore keeps one correspondence for the
+//!   whole window instead of re-solving (and re-flipping its seam and direction) every
+//!   frame, and the answer cannot depend on which beat happened to be rendered first.
+//! - **The plan geometry** at the current pose is cached separately on a bit-exact
+//!   fingerprint of both sides' points (`GeoFingerprint`, below) and rebuilt with
+//!   [`MorphPlan::build_with`] when the pose moves — resample + one Procrustes fit per
+//!   pair, no search — so a static pair still builds one plan for the whole window and a
+//!   moving pair follows its motion every frame.
 //!
-//! The cache is a value, not an assumption: a hit reproduces exactly the frame the rebuild
-//! would have produced, so seeks, loops and out-of-order evaluation stay bit-identical.
+//! Both levels are pure: a hit reproduces exactly the frame the rebuild would have
+//! produced, so seeks, loops and out-of-order evaluation stay bit-identical.
 //!
 //! # The pre-scan `Geo`
 //!
@@ -65,7 +69,7 @@ use owb_audio::music::MusicBed;
 use owb_core::frame::Frame;
 use owb_core::geo::Geo;
 use owb_dsp::mix::mix_into;
-use owb_geom::morph::{MorphMode, MorphPlan};
+use owb_geom::morph::{Correspondence, MorphMode, MorphPlan};
 use owb_geom::project::{project, Camera};
 use owb_graph::modules::camera_for;
 use owb_graph::{Edge, FrameCtx, Graph, Node, Plan, PortType, Registry, Value};
@@ -839,24 +843,29 @@ fn scan_params(resolved: &[f64], n: u32, fs: f64) -> ScanParams {
     }
 }
 
-/// A cheap identity for an evaluated [`Geo`], compared by **content**.
+/// A cheap identity for an evaluated [`Geo`], compared by **content** (its pose).
 ///
-/// The morph cache reuses a [`MorphPlan`] only while both of its inputs are still the same
-/// geometry, so it needs to compare two `Geo`s that were evaluated separately. Equality of
+/// The morph **plan** is reused only while both of its inputs are still the same geometry,
+/// so the engine needs to compare two `Geo`s that were evaluated separately. Equality of
 /// the value (`Geo: PartialEq`) would be exact but would mean keeping both geometries alive
 /// and re-walking them point by point anyway; a pointer or an allocation address is simply
 /// wrong — the engine evaluates a fresh `Geo` every frame, so the address changes even when
 /// the geometry does not, and an allocator may hand a freed address to a different geometry.
 ///
-/// This fingerprints the bytes [`MorphPlan::build`] actually reads: the stroke count, and per
-/// stroke its `id`, `closed` flag, `weight` bits, `group`, its point count, and the `f64` bits
-/// of every point's `x`, `y`, `z`. Two lanes with different multipliers and seeds run over
-/// that word stream (a 128-bit key), and the stroke count and the total point count are also
-/// carried outside the hash, so a collision has to reproduce both a hash pair and the shape.
-/// For the window-sized geometries here (10²–10⁴ `f64` words) a same-shape collision needs a
-/// deliberate two-lane preimage; the only cost of a false hit would be one frame scanning a
-/// correspondence built from a slightly different pair, and the tests pin that every
-/// structural change (one coordinate bit, one point, one `closed` flag, one weight) separates.
+/// This fingerprints the bytes [`MorphPlan::build_with`] actually reads: the stroke count,
+/// and per stroke its `id`, `closed` flag, `weight` bits, `group`, its point count, and the
+/// `f64` bits of every point's `x`, `y`, `z`. Two lanes with different multipliers and seeds
+/// run over that word stream (a 128-bit key), and the stroke count and the total point count
+/// are also carried outside the hash, so a collision has to reproduce both a hash pair and
+/// the shape. For the window-sized geometries here (10²–10⁴ `f64` words) a same-shape
+/// collision needs a deliberate two-lane preimage; the only cost of a false hit would be one
+/// frame scanning a correspondence applied to a slightly different pose, and the tests pin
+/// that every structural change (one coordinate bit, one point, one `closed` flag, one
+/// weight) separates.
+///
+/// It keys the **pose** only (issue #42): the expensive correspondence search is keyed on
+/// [`TopologyKey`], so a swaying side still rebuilds this plan — the geometry is its pose —
+/// while keeping the correspondence it was built from.
 ///
 /// `Geo::version` is deliberately not part of it: it is a monotonic mutation counter rather
 /// than geometry, the scanner does not read it, and including it would turn every
@@ -864,6 +873,35 @@ fn scan_params(resolved: &[f64], n: u32, fs: f64) -> ScanParams {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct GeoFingerprint {
     /// The two hash lanes over the geometry's words.
+    hashes: [u64; 2],
+    /// Number of strokes, also kept outside the hash.
+    strokes: u32,
+    /// Total number of points over all strokes, also kept outside the hash.
+    points: u64,
+}
+
+/// A cheap identity for the **topology** of an evaluated [`Geo`] — never a coordinate.
+///
+/// This is what the morph **correspondence** is cached on (issue #42). A correspondence
+/// (which `a` stroke pairs with which `b` stroke, each pair's direction and cyclic start
+/// offset) is derived from the two geometries' shapes, so a beat-driven motion pose would
+/// otherwise re-solve it every frame: re-run the assignment and the offset/direction search
+/// on a slightly swaying copy of the same design, whose winner can flip from frame to frame
+/// and take the seam and the direction with it.
+///
+/// The key is the stroke count and, per stroke, its `id`, `closed` flag, `group` and point
+/// count — everything the correspondence's structure depends on, nothing a pose moves.
+///
+/// The correspondence is solved from a **canonical pose** instead of the rendered one — each
+/// side's geometry at its own local beat 0, with the document's recorded moves dropped
+/// ([`ProjectEngine::canonical_geos`]) — which is what keeps `frame_at` a pure function of
+/// the beat: solve it from whichever pose was rendered first and the answer would depend on
+/// visit order. Two consequences worth stating: a static pair solves once for the whole
+/// window (as before), and a pair with a swaying side also solves **once**, keeping one
+/// correspondence for the whole window while its geometry is re-read every frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TopologyKey {
+    /// The two hash lanes over the geometry's topology words.
     hashes: [u64; 2],
     /// Number of strokes, also kept outside the hash.
     strokes: u32,
@@ -894,7 +932,7 @@ impl Fingerprint {
     }
 }
 
-/// The fingerprint of `geo`; see [`GeoFingerprint`] for what is included and why.
+/// The pose fingerprint of `geo`; see [`GeoFingerprint`] for what is included and why.
 fn fingerprint(geo: &Geo) -> GeoFingerprint {
     let mut hasher = Fingerprint::new();
     // Domain separation, so a geometry's stream can never be confused with another type's.
@@ -921,25 +959,80 @@ fn fingerprint(geo: &Geo) -> GeoFingerprint {
     }
 }
 
-/// What a cached [`MorphPlan`] was built from: a fingerprint of each side plus the mode.
+/// The topology key of `geo`; see [`TopologyKey`] for what is included and why.
+fn topology(geo: &Geo) -> TopologyKey {
+    let mut hasher = Fingerprint::new();
+    // Domain separation from the pose fingerprint: the two keys are never interchangeable.
+    hasher.word(0x746f_7031);
+    let mut points = 0u64;
+    hasher.word(geo.strokes.len() as u64);
+    for stroke in &geo.strokes {
+        hasher.word(u64::from(stroke.id.0));
+        hasher.word(u64::from(stroke.closed));
+        hasher.word(u64::from(stroke.group));
+        hasher.word(stroke.pts.len() as u64);
+        points += stroke.pts.len() as u64;
+    }
+    TopologyKey {
+        hashes: hasher.hashes,
+        strokes: u32::try_from(geo.strokes.len()).unwrap_or(u32::MAX),
+        points,
+    }
+}
+
+/// What a cached morph **correspondence** was solved on: the mode plus each side's
+/// topology — no coordinates (issue #42).
 ///
-/// `MorphMode` is constant (`Auto`) today; it is in the key because the plan is a function of
-/// it, so a future mode switch cannot silently reuse the wrong correspondence. The cue pair
-/// and transition identity are **not** in the key: the plan does not depend on them, only on
-/// the two geometries, so two windows evaluating the same pair may share a plan and still
-/// produce their own frames (the amount and the scan parameters come from the frame).
+/// `MorphMode` is constant (`Auto`) today; it is in the key because the correspondence is a
+/// function of it, so a future mode switch cannot silently reuse the wrong pairing. The cue
+/// pair, the transition identity and the **pose** are not in the key: the correspondence does
+/// not depend on them, so a moving window keeps one correspondence and two windows
+/// evaluating the same shapes may share it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MorphKey {
     mode: MorphMode,
-    a: GeoFingerprint,
-    b: GeoFingerprint,
+    a: TopologyKey,
+    b: TopologyKey,
 }
 
-/// The last built morph correspondence and the key it was built from.
+/// Which of the engine's two morph slots a lookup is for: the cross-cue transition morph
+/// or an oscillation's own (local) morph. They keep separate caches — one slot each, so an
+/// interleaving cue simply re-solves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MorphSlot {
+    Cross,
+    Local,
+}
+
+/// The cached morph state for one topology: the correspondence solved on it, plus the plan
+/// geometry last built for a pose of it.
 #[derive(Debug)]
 struct MorphCache {
+    /// The topology the correspondence was solved on.
     key: MorphKey,
-    plan: MorphPlan,
+    /// The correspondence, solved once from the canonical pose.
+    corr: Correspondence,
+    /// Pose fingerprints of the pair the plan below was built from.
+    pose: Option<[GeoFingerprint; 2]>,
+    /// The plan built from `corr` at `pose`.
+    plan: Option<MorphPlan>,
+}
+
+/// How the canonical pose of a morph pair is re-read when its correspondence is solved:
+/// the cross-cue pair (outgoing cue's and incoming cue's oscillation with their spans) or an
+/// oscillation's own local morph.
+#[derive(Debug, Clone, Copy)]
+enum CanonicalPair {
+    Cross {
+        out_osc: usize,
+        out_span: f64,
+        in_osc: usize,
+        in_span: f64,
+    },
+    Local {
+        osc: usize,
+        span: f64,
+    },
 }
 
 /// `[shape_x, shape_y, music_l, music_r]` of the identity gains (`MixGains::SHAPE_ONLY`).
@@ -954,13 +1047,17 @@ pub struct ProjectEngine {
     oscs: Vec<CompiledOsc>,
     /// Cue index -> index into `oscs`.
     cue_osc: Vec<usize>,
-    /// The last morph correspondence, reused while both evaluated sides are unchanged.
+    /// The cross-cue morph state: its correspondence (keyed on the pair's topology) and the
+    /// plan geometry last built for a pose of it.
     morph_cache: Option<MorphCache>,
-    /// The last oscillation-local morph correspondence, kept apart from the cross-cue
-    /// cache (one slot keyed by the pair, so an interleaving cue simply rebuilds).
+    /// The oscillation-local morph state, kept apart from the cross-cue cache (one slot
+    /// each, so an interleaving cue simply re-solves).
     local_morph_cache: Option<MorphCache>,
-    /// How many times a `MorphPlan` has been built: observability and test counter, not API.
+    /// How many `MorphPlan`s this engine has built: observability and test counter, not API.
     morph_plan_builds: u64,
+    /// How many morph **correspondences** this engine has solved: the expensive search, done
+    /// once per topology (issue #42). Observability and test counter, not API.
+    morph_correspondence_solves: u64,
     /// The channel-B bed cache for document file mixes: `(path, fs bits, bed)`, reloaded
     /// when the path or the stream rate changes (the live music-bed rule, one slot).
     mix_bed: Option<(String, u64, MusicBed)>,
@@ -1090,6 +1187,7 @@ impl ProjectEngine {
             morph_cache: None,
             local_morph_cache: None,
             morph_plan_builds: 0,
+            morph_correspondence_solves: 0,
             mix_bed: None,
             mix_notes,
             last_mix: SHAPE_ONLY_GAINS,
@@ -1303,12 +1401,23 @@ impl ProjectEngine {
 
     /// How many `MorphPlan`s this engine has built so far (observability / tests only).
     ///
-    /// A morph frame builds a plan only when the two evaluated sides differ from the pair the
-    /// cached plan was built from, so this counter is the cache's hit/miss record: it grows by
-    /// one per morph window with static sides and by one per frame while either side moves.
-    /// It is not part of the rendering contract — no frame depends on it.
+    /// A plan is the geometry at one pose: it is built when the pair's pose fingerprint
+    /// changes, so this counter grows by one per morph window with static sides and by one
+    /// per frame while either side moves. Each plan is built from the cached correspondence
+    /// of its topology; only a topology change solves a new one
+    /// ([`ProjectEngine::morph_correspondence_solves`]). It is not part of the rendering
+    /// contract — no frame depends on it.
     pub fn morph_plan_builds(&self) -> u64 {
         self.morph_plan_builds
+    }
+
+    /// How many morph **correspondences** this engine has solved so far — the stroke
+    /// assignment and the offset/direction search (observability / tests only, issue #42).
+    ///
+    /// One per topology: a morph window solves its correspondence once, whether its sides
+    /// are static or swaying, and reuses it for the rest of the window.
+    pub fn morph_correspondence_solves(&self) -> u64 {
+        self.morph_correspondence_solves
     }
 
     /// Render the project frame at `beat`.
@@ -1651,59 +1760,204 @@ impl ProjectEngine {
         if t_eff <= 0.0 {
             return Ok(SideGeo { geo: a_geo, camera });
         }
-        let (mode, other) = {
-            let morph = self.oscs[osc]
-                .morph
-                .as_ref()
-                .expect("the oscillation has a morph: checked above");
-            let other = match &morph.target {
-                CompiledMorphTarget::Variant(_) => None,
-                CompiledMorphTarget::Oscillation { index } => Some(*index),
-            };
-            (morph.mode, other)
-        };
-        let b_geo = match other {
-            Some(other) => self.read_pre_cam_geo(other, local_beat)?,
-            None => {
-                let frame_index = self.frame_index(osc, local_beat);
-                let fs = self.oscs[osc].profile.fs;
-                let n = self.n;
-                self.oscs[osc].variant_geo(local_beat, frame_index, n, fs)?
-            }
-        };
+        let mode = self.oscs[osc]
+            .morph
+            .as_ref()
+            .expect("the oscillation has a morph: checked above")
+            .mode;
+        let b_geo = self.local_morph_b(osc, local_beat)?;
         // `t_eff >= 1` is the B branch itself: return its geometry rather than a
         // correspondence evaluated at 1 (alignment at 1 is not B bit-for-bit).
         let geo = if t_eff >= 1.0 {
             b_geo
         } else {
-            self.local_morph_eval(&a_geo, &b_geo, mode, t_eff)
+            self.local_morph_eval(osc, span_beats, &a_geo, &b_geo, mode, t_eff)?
         };
         Ok(SideGeo { geo, camera })
     }
 
-    /// Evaluate the local morph between `a_geo` and `b_geo` at `t_eff`, caching the
-    /// correspondence exactly like the cross-cue cache (`MorphKey` on `mode` + both
-    /// fingerprints) in its own slot, and counting builds in `morph_plan_builds`.
-    fn local_morph_eval(&mut self, a_geo: &Geo, b_geo: &Geo, mode: MorphMode, t_eff: f64) -> Geo {
+    /// The `b` side of one oscillation's local morph at `local_beat`: the variant branch's
+    /// geometry when the morph targets a variant graph, else the named oscillation's own
+    /// pre-camera geometry.
+    fn local_morph_b(&mut self, osc: usize, local_beat: f64) -> Result<Geo, String> {
+        let other = {
+            let morph = self.oscs[osc]
+                .morph
+                .as_ref()
+                .expect("the oscillation has a local morph");
+            match &morph.target {
+                CompiledMorphTarget::Variant(_) => None,
+                CompiledMorphTarget::Oscillation { index } => Some(*index),
+            }
+        };
+        match other {
+            Some(other) => self.read_pre_cam_geo(other, local_beat),
+            None => {
+                let frame_index = self.frame_index(osc, local_beat);
+                let fs = self.oscs[osc].profile.fs;
+                let n = self.n;
+                self.oscs[osc].variant_geo(local_beat, frame_index, n, fs)
+            }
+        }
+    }
+
+    /// Both sides of one oscillation's local morph at `local_beat` — the read the canonical
+    /// pose of its correspondence is solved from — with the camera for that beat's amount.
+    fn local_morph_inputs(
+        &mut self,
+        osc: usize,
+        local_beat: f64,
+        span_beats: f64,
+    ) -> Result<(Geo, Geo, Option<Camera>, f64), String> {
+        let t_eff = self.oscs[osc]
+            .morph
+            .as_ref()
+            .map(|morph| morph.spec.t_at(local_beat, span_beats))
+            .unwrap_or(0.0);
+        let a_geo = self.read_pre_cam_geo(osc, local_beat)?;
+        let camera = self.camera_for_osc(osc, t_eff)?;
+        let b_geo = self.local_morph_b(osc, local_beat)?;
+        Ok((a_geo, b_geo, camera, t_eff))
+    }
+
+    /// Evaluate the local morph between `a_geo` and `b_geo` at `t_eff` through the shared
+    /// morph cache (own slot), whose correspondence is solved on this oscillation's
+    /// canonical pose — both sides at local beat 0.
+    fn local_morph_eval(
+        &mut self,
+        osc: usize,
+        span_beats: f64,
+        a_geo: &Geo,
+        b_geo: &Geo,
+        mode: MorphMode,
+        t_eff: f64,
+    ) -> Result<Geo, String> {
+        let canon = CanonicalPair::Local {
+            osc,
+            span: span_beats,
+        };
+        let plan = self.morph_plan_for(MorphSlot::Local, a_geo, b_geo, mode, &canon)?;
+        Ok(plan.eval(t_eff))
+    }
+
+    /// The morph cache slot for `slot`.
+    fn morph_slot(&self, slot: MorphSlot) -> Option<&MorphCache> {
+        match slot {
+            MorphSlot::Cross => self.morph_cache.as_ref(),
+            MorphSlot::Local => self.local_morph_cache.as_ref(),
+        }
+    }
+
+    /// The morph cache slot for `slot` for writing.
+    fn morph_slot_mut(&mut self, slot: MorphSlot) -> &mut MorphCache {
+        match slot {
+            MorphSlot::Cross => self
+                .morph_cache
+                .as_mut()
+                .expect("a morph correspondence was solved for this slot"),
+            MorphSlot::Local => self
+                .local_morph_cache
+                .as_mut()
+                .expect("a local morph correspondence was solved for this slot"),
+        }
+    }
+
+    /// The plan for `(a_geo, b_geo)` at **this** pose, from the cached correspondence of
+    /// their topology (issue #42).
+    ///
+    /// The correspondence is solved once per topology — from the **canonical pose**
+    /// `canonical_geos` reads — and the plan geometry is rebuilt with
+    /// [`MorphPlan::build_with`] whenever either side's pose fingerprint changes, so the
+    /// geometry follows the frame while the pairing, direction and seam stay put. A static
+    /// pair hits both levels and builds one plan for the whole window; a swaying pair keeps
+    /// its correspondence and rebuilds only the geometry (resample + one Procrustes fit per
+    /// pair, no search).
+    fn morph_plan_for(
+        &mut self,
+        slot: MorphSlot,
+        a_geo: &Geo,
+        b_geo: &Geo,
+        mode: MorphMode,
+        canon: &CanonicalPair,
+    ) -> Result<&MorphPlan, String> {
         let key = MorphKey {
             mode,
-            a: fingerprint(a_geo),
-            b: fingerprint(b_geo),
+            a: topology(a_geo),
+            b: topology(b_geo),
         };
-        let hit = self
-            .local_morph_cache
-            .as_ref()
-            .is_some_and(|cache| cache.key == key);
-        if !hit {
-            let plan = MorphPlan::build(a_geo, b_geo, key.mode);
-            self.morph_plan_builds = self.morph_plan_builds.saturating_add(1);
-            self.local_morph_cache = Some(MorphCache { key, plan });
+        let pose = [fingerprint(a_geo), fingerprint(b_geo)];
+        let solved = self.morph_slot(slot).is_some_and(|cache| cache.key == key);
+        if !solved {
+            let (a_canon, b_canon) = self.canonical_geos(canon)?;
+            let corr = MorphPlan::correspondence(&a_canon, &b_canon, mode);
+            self.morph_correspondence_solves = self.morph_correspondence_solves.saturating_add(1);
+            let cache = MorphCache {
+                key,
+                corr,
+                pose: None,
+                plan: None,
+            };
+            match slot {
+                MorphSlot::Cross => self.morph_cache = Some(cache),
+                MorphSlot::Local => self.local_morph_cache = Some(cache),
+            }
         }
-        self.local_morph_cache
-            .as_ref()
-            .expect("a local morph plan was built or reused above")
-            .plan
-            .eval(t_eff)
+        let fresh = self
+            .morph_slot(slot)
+            .is_some_and(|cache| cache.pose == Some(pose) && cache.plan.is_some());
+        if !fresh {
+            let plan = {
+                let cache = self
+                    .morph_slot(slot)
+                    .expect("a correspondence exists for this topology");
+                MorphPlan::build_with(a_geo, b_geo, mode, &cache.corr).ok_or_else(|| {
+                    format!(
+                        "morph: the cached correspondence does not describe this pair \
+                         (topology {:?} vs {:?}, mode {mode:?})",
+                        cache.key.a, cache.key.b
+                    )
+                })?
+            };
+            self.morph_plan_builds = self.morph_plan_builds.saturating_add(1);
+            let cache = self.morph_slot_mut(slot);
+            cache.pose = Some(pose);
+            cache.plan = Some(plan);
+        }
+        Ok(self
+            .morph_slot(slot)
+            .and_then(|cache| cache.plan.as_ref())
+            .expect("a morph plan was built or reused above"))
+    }
+
+    /// Each side's pre-camera geometry at its own local beat 0 — the **canonical pose** a
+    /// morph correspondence is solved from (see [`TopologyKey`]).
+    ///
+    /// The document's recorded moves are dropped for this read: the correspondence is a
+    /// function of the design, not of the move in force at whichever beat happened to be
+    /// rendered first. They are restored before returning, and the frame being rendered
+    /// holds its own geometries already, so nothing about it changes.
+    fn canonical_geos(&mut self, canon: &CanonicalPair) -> Result<(Geo, Geo), String> {
+        let saved = self.automation_now.take();
+        let out = match canon {
+            CanonicalPair::Cross {
+                out_osc,
+                out_span,
+                in_osc,
+                in_span,
+            } => {
+                let a = self.projected_side_geo(*out_osc, 0.0, *out_span);
+                let b = self.projected_side_geo(*in_osc, 0.0, *in_span);
+                match (a, b) {
+                    (Ok(a), Ok(b)) => Ok((a, b)),
+                    (Err(err), _) | (_, Err(err)) => Err(err),
+                }
+            }
+            CanonicalPair::Local { osc, span } => self
+                .local_morph_inputs(*osc, 0.0, *span)
+                .map(|(a, b, _, _)| (a, b)),
+        };
+        self.automation_now = saved;
+        out
     }
 
     /// One side's geometry as the cross-cue morph consumes it: local-morphed and then
@@ -1759,15 +2013,15 @@ impl ProjectEngine {
     /// `osc_geo`/`side_pre_cam` apply the local morph first and `projected_side_geo`
     /// projects with that side's camera before the cross-cue correspondence is built.
     ///
-    /// The correspondence itself is cached (issue #49): `MorphPlan::build` is the expensive
-    /// part of a morph frame and a plan is a pure function of `(a_geo, b_geo, MorphMode)`, so
-    /// the engine keeps the last plan plus a [`GeoFingerprint`] of both sides and reuses it
-    /// while the fingerprints still match — both sides unchanged means an identical plan, so
-    /// a hit is bit-identical to a rebuild. With static sides the window costs one build; with
-    /// a moving side every frame's geometry differs and the plan is rebuilt, which is the
-    /// correct answer rather than a missed optimisation. A seek (or a loop wrap) that lands on
-    /// the same pair may reuse the cached plan: the plan does not depend on the beat, only the
-    /// `amount` and the scan parameters do.
+    /// The correspondence itself is cached in two levels (issue #42): the **topology**
+    /// decides the [`Correspondence`] (stroke pairing, direction, seam), solved once from
+    /// the pair's canonical pose, and the **pose** decides the plan geometry built from it
+    /// ([`ProjectEngine::morph_plan_for`]). A static pair therefore builds one plan for the
+    /// whole window, and a pair with a swaying side keeps one correspondence for the whole
+    /// window while its geometry follows the motion — the seam cannot flip frame to frame,
+    /// because the frame no longer re-runs the search. A seek (or a loop wrap) that lands on
+    /// the same pair may reuse both: neither level depends on the beat, only the `amount`
+    /// and the scan parameters do.
     ///
     /// At the exact endpoints (`amount <= 0` / `>= 1`) no correspondence is built (and the
     /// cache is neither read nor written): the side's own pre-camera geometry — motion and
@@ -1802,25 +2056,14 @@ impl ProjectEngine {
         }
         let a_geo = self.projected_side_geo(out_osc, out_local, out_span)?;
         let b_geo = self.projected_side_geo(in_osc, in_local, in_span)?;
-        let key = MorphKey {
-            mode: MorphMode::Auto,
-            a: fingerprint(&a_geo),
-            b: fingerprint(&b_geo),
+        let canon = CanonicalPair::Cross {
+            out_osc,
+            out_span,
+            in_osc,
+            in_span,
         };
-        let hit = self
-            .morph_cache
-            .as_ref()
-            .is_some_and(|cache| cache.key == key);
-        if !hit {
-            let plan = MorphPlan::build(&a_geo, &b_geo, key.mode);
-            self.morph_plan_builds = self.morph_plan_builds.saturating_add(1);
-            self.morph_cache = Some(MorphCache { key, plan });
-        }
-        let plan = &self
-            .morph_cache
-            .as_ref()
-            .expect("a morph plan was built or reused above")
-            .plan;
+        let plan =
+            self.morph_plan_for(MorphSlot::Cross, &a_geo, &b_geo, MorphMode::Auto, &canon)?;
         let geo = plan.eval(amount);
         Ok(scan_frame(&geo, &params, frame_index, 0))
     }
@@ -2143,7 +2386,12 @@ mod tests {
     /// captured from the engine **before** that change (branch base `1ae1134`), so the
     /// rewrite had to reproduce them bit for bit; they were re-captured after #38 re-laid
     /// the scan (cyclic tour, stroke reversal, distance-sized gaps — a deliberate output
-    /// change), and now pin the post-#38 bytes for the same fixture.
+    /// change), and again after #42 made the `Auto` pairing a minimum-cost assignment: on
+    /// this fixture's three glyph strokes the exact assignment (a0-b0, a1-b1, a2-b2, cost
+    /// 0.43) beats the greedy nearest-centroid one it replaces (a0-b0, a1-b2, a2-b1, cost
+    /// 0.79), so the mid-window frame is a different — better-paired — morph. `a = 0` and
+    /// `a = 1` are untouched: they scan one side's own geometry and build no
+    /// correspondence.
     #[test]
     fn engine_morph_frames_match_the_pre_change_engine() {
         let p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
@@ -2158,7 +2406,7 @@ mod tests {
             (
                 "a = 0.5",
                 6.0,
-                "8de184a97ff3bb6e64429943ea87947dc10f14720e0001b2c0163052a06bb8b6",
+                "6d0fa1292e6454158ffd9d12293f12b095df406fd45328cb54e5954bf51d15bc",
             ),
             (
                 "a = 1",
@@ -2265,7 +2513,7 @@ mod tests {
                 "a = 0.5",
                 6.0,
                 FROZEN_AT_HALF,
-                "ecfc5f9f71f3cebec7fb7a85b467b95668c1bead86bfee25ac53274d070a27b4",
+                "7cafd1c1dc77f85137c491d0bd42a00b449cc7a4994521817a347777230cf4f4",
             ),
         ] {
             let frame = engine.frame_at(beat).expect("the frame renders");
@@ -2465,8 +2713,13 @@ mod tests {
         assert_eq!(
             engine.morph_plan_builds() - before,
             1,
-            "static sides must build the correspondence once for {} frames",
+            "static sides must build the plan once for {} frames",
             beats.len()
+        );
+        assert_eq!(
+            engine.morph_correspondence_solves(),
+            1,
+            "static sides must solve the correspondence once"
         );
 
         // Every frame is the uncached recipe's frame, byte for byte.
@@ -2498,7 +2751,7 @@ mod tests {
             .expect("the sweep includes a = 0.5");
         assert_eq!(
             frame_digest(&frames[mid]),
-            "8de184a97ff3bb6e64429943ea87947dc10f14720e0001b2c0163052a06bb8b6",
+            "6d0fa1292e6454158ffd9d12293f12b095df406fd45328cb54e5954bf51d15bc",
             "the cached mid-morph frame changed"
         );
 
@@ -2519,11 +2772,45 @@ mod tests {
         );
     }
 
-    /// Issue #49 with the beat-driven rule in force: both sides sway, so every frame's
-    /// pre-scan geometry differs from the previous frame's and the correspondence **must** be
-    /// rebuilt — a hit would scan a plan built from a different pair.
+    /// Reference recipe with the correspondence solved on the **canonical** pose (issue
+    /// #42): each side read at its own local beat 0 — the pose `morph_frame` solves from —
+    /// then applied to the current pose with `build_with`. A frame rendered from the cache
+    /// has to match this byte for byte.
+    fn morph_reference_canonical(
+        engine: &mut ProjectEngine,
+        (out_osc, out_span, out_local): (usize, f64, f64),
+        (in_osc, in_span, in_local): (usize, f64, f64),
+        amount: f64,
+    ) -> Frame {
+        let a_canon = engine
+            .projected_side_geo(out_osc, 0.0, out_span)
+            .expect("the canonical outgoing geo");
+        let b_canon = engine
+            .projected_side_geo(in_osc, 0.0, in_span)
+            .expect("the canonical incoming geo");
+        let corr = MorphPlan::correspondence(&a_canon, &b_canon, MorphMode::Auto);
+        let a_geo = engine
+            .projected_side_geo(out_osc, out_local, out_span)
+            .expect("the current outgoing geo");
+        let b_geo = engine
+            .projected_side_geo(in_osc, in_local, in_span)
+            .expect("the current incoming geo");
+        let plan = MorphPlan::build_with(&a_geo, &b_geo, MorphMode::Auto, &corr)
+            .expect("the canonical correspondence fits this pose");
+        let params = engine.oscs[in_osc].scan.clone();
+        let frame_index = engine.frame_index(in_osc, in_local);
+        scan_frame(&plan.eval(amount), &params, frame_index, 0)
+    }
+
+    /// Issue #42 (the done-when pin): a morph with a **swaying** side keeps **one**
+    /// correspondence for the whole window.
+    ///
+    /// The correspondence is keyed on the pair's topology and solved once from the
+    /// canonical pose, so a window whose sides move re-reads only the geometry: the seam
+    /// and the direction cannot flip from frame to frame, the search runs once, and the
+    /// frame is still the current pose.
     #[test]
-    fn issue_49_morph_plan_rebuilds_when_a_side_moves() {
+    fn issue_42_morph_with_a_swaying_side_keeps_one_correspondence() {
         // The swaying fixture from `engine_morph_geometry_follows_motion`.
         let mut p = project(vec![cue("a", 4.0, cut()), cue("b", 8.0, morph(4.0))], false);
         for osc in &mut p.oscillations {
@@ -2539,45 +2826,92 @@ mod tests {
         // Irregular spacing, so no two frames land on the same motion phase (a sway period is
         // 2 beats: beats exactly 2 apart would legitimately be identical geometry).
         let beats = [4.1, 4.3, 4.6, 4.9, 5.2, 5.7, 6.0];
-        let before = engine.morph_plan_builds();
+        let solves_before = engine.morph_correspondence_solves();
+        let builds_before = engine.morph_plan_builds();
         let mut frames = Vec::new();
         for &beat in &beats {
             frames.push(engine.frame_at(beat).expect("the frame renders"));
         }
         assert_eq!(
-            engine.morph_plan_builds() - before,
-            beats.len() as u64,
-            "a moving side must rebuild the correspondence once per frame"
+            engine.morph_correspondence_solves() - solves_before,
+            1,
+            "a swaying window must solve ONE correspondence for {} frames",
+            beats.len()
         );
+        assert_eq!(
+            engine.morph_plan_builds() - builds_before,
+            beats.len() as u64,
+            "the geometry is the pose, so it is rebuilt once per frame"
+        );
+
+        // Every frame is the canonical-correspondence recipe at that pose, byte for byte.
         for (&beat, frame) in beats.iter().zip(&frames) {
             let in_local = beat - 4.0;
-            let expected = morph_reference(&mut engine, (0, beat), (1, in_local), in_local / 4.0);
+            let expected = morph_reference_canonical(
+                &mut engine,
+                (0, 4.0, beat),
+                (1, 8.0, in_local),
+                in_local / 4.0,
+            );
             assert_eq!(
                 *frame, expected,
-                "beat {beat}: a rebuilt plan must be the fresh plan"
+                "beat {beat}: the cached correspondence must be the canonical one"
             );
         }
 
-        // The moving window's a = 0.5 frame keeps its post-#38 digest.
+        // The frames really do follow the sway (not one frame repeated), and the window's
+        // a = 0.5 frame is pinned at its post-#42 digest.
+        for (i, frame) in frames.iter().enumerate() {
+            for (j, other) in frames.iter().enumerate().skip(i + 1) {
+                assert_ne!(
+                    frame.xy, other.xy,
+                    "beats {} and {} must be different frames",
+                    beats[i], beats[j]
+                );
+            }
+        }
         let mid = beats
             .iter()
             .position(|&beat| beat == 6.0)
             .expect("the sweep includes a = 0.5");
         assert_eq!(
             frame_digest(&frames[mid]),
-            "ecfc5f9f71f3cebec7fb7a85b467b95668c1bead86bfee25ac53274d070a27b4",
+            "7cafd1c1dc77f85137c491d0bd42a00b449cc7a4994521817a347777230cf4f4",
             "the moving morph frame changed"
         );
 
-        // Re-rendering the same beat with the same geometry is still a hit.
-        let builds = engine.morph_plan_builds();
+        // Re-rendering the same beat with the same geometry is still a hit at both levels.
+        let (builds, solves) = (
+            engine.morph_plan_builds(),
+            engine.morph_correspondence_solves(),
+        );
         let again = engine.frame_at(6.0).expect("the frame renders");
         assert_eq!(again, frames[mid]);
         assert_eq!(
             engine.morph_plan_builds(),
             builds,
-            "the same beat, same geometry, must reuse the plan"
+            "same geometry, same plan"
         );
+        assert_eq!(
+            engine.morph_correspondence_solves(),
+            solves,
+            "the topology did not change"
+        );
+
+        // A backwards seek onto a beat already rendered reproduces its frame exactly: the
+        // correspondence is a function of the document, not of the visit order.
+        assert_eq!(
+            engine.frame_at(4.6).expect("the frame renders"),
+            frames[2],
+            "a backwards seek must reproduce the frame"
+        );
+        let mut fresh = ProjectEngine::new(&p).expect("the project loads");
+        assert_eq!(
+            fresh.frame_at(6.0).expect("the frame renders"),
+            frames[mid],
+            "a cold engine at the same beat must render the same frame"
+        );
+        assert_eq!(fresh.morph_correspondence_solves(), 1);
     }
 
     /// Issue #49: the cached plan is valid across seeks. A morph window is re-entered at
@@ -2700,11 +3034,45 @@ mod tests {
         // The mode is part of the cached key, so a mode change cannot reuse a plan either.
         let key = |mode| MorphKey {
             mode,
-            a: fingerprint(&base),
-            b: fingerprint(&geo()),
+            a: topology(&base),
+            b: topology(&geo()),
         };
         assert_eq!(key(MorphMode::Auto), key(MorphMode::Auto));
         assert_ne!(key(MorphMode::Auto), key(MorphMode::Pair));
+
+        // Issue #42: the **topology** key is what the correspondence is cached on. It is
+        // blind to coordinates — that is the point: a sway must keep the correspondence —
+        // and separates every structural change the plan's shape depends on.
+        assert_eq!(topology(&base), topology(&geo()));
+        let mut moved = geo();
+        moved.strokes[0].pts[0] = [9.0, -3.0, 4.0];
+        moved.strokes[0].pts[1][1] = f64::from_bits(moved.strokes[0].pts[1][1].to_bits() ^ 1);
+        assert_eq!(
+            topology(&moved),
+            topology(&base),
+            "a coordinate must not change the topology"
+        );
+        assert_ne!(
+            fingerprint(&moved),
+            fingerprint(&base),
+            "the pose fingerprint must separate a moved point"
+        );
+        assert_ne!(topology(&longer), topology(&base), "one point");
+        assert_ne!(topology(&split), topology(&base), "stroke split");
+        assert_ne!(topology(&closed), topology(&base), "closed");
+        assert_ne!(topology(&group), topology(&base), "group");
+        assert_ne!(topology(&id), topology(&base), "stroke id");
+        // Weight is drawing style: the correspondence never reads it, the plan geometry
+        // copies it from `a` — so the pose fingerprint separates it and the topology does
+        // not.
+        assert_eq!(topology(&weight), topology(&base), "weight is not topology");
+        assert_ne!(
+            fingerprint(&weight),
+            fingerprint(&base),
+            "weight reaches the plan"
+        );
+        // `Geo::version` is neither geometry nor topology.
+        assert_eq!(topology(&bumped), topology(&base));
     }
 
     #[test]
@@ -3662,9 +4030,20 @@ mod tests {
         assert_eq!(
             swept_builds,
             swept_beats.len() as u64,
-            "a swept moving morph must rebuild the correspondence per frame"
+            "a swept moving morph rebuilds the plan geometry per frame"
         );
         assert_ne!(static_builds, swept_builds);
+        // ... but its correspondence is solved once: the topology never changed (issue #42).
+        assert_eq!(
+            engine.morph_correspondence_solves(),
+            1,
+            "the static variant solved one correspondence"
+        );
+        assert_eq!(
+            swept_engine.morph_correspondence_solves(),
+            1,
+            "the swept moving morph keeps ONE correspondence for the whole window"
+        );
     }
 
     #[test]

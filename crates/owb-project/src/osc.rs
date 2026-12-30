@@ -533,7 +533,7 @@ fn default_profile() -> String {
 pub enum OscMorphMode {
     /// Same stroke topology: stroke `i` of A to stroke `i` of B.
     Pair,
-    /// Nearest-centroid stroke matching (the default).
+    /// Minimum-cost stroke assignment (the default, issue #42).
     #[default]
     Auto,
     /// Concatenate each side into one stroke first.

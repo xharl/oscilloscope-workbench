@@ -6,6 +6,29 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Changed
 
+- **Morph correspondence: exact assignment, composite cost, plan keyed on topology (issue
+  #42)** — `owb-geom::morph`: `Auto`'s stroke matching is a minimum-cost assignment
+  (Hungarian / shortest augmenting path) on a composite pairing cost — squared centroid
+  distance over the scene scale, relative arc-length difference, relative RMS-extent
+  difference and principal-axis disagreement — with "unmatched" **priced** (a dummy
+  column/row per stroke at `COLLAPSE_COST` / `DROP_COST`), replacing greedy
+  nearest-centroid matching (exact up to `na + nb = 256` strokes, greedy above; documented
+  limit). The alignment search scores every candidate start offset by the residual left
+  **after** its own Procrustes fit (exhaustive for `K ≤ 200`, else the coarse stride + refine
+  scored the same way), with the raw residual as the tie-break so a rotation-invariant loop
+  still draws the nearest seam. New public API: `MorphPlan::correspondence`,
+  `MorphPlan::build_with`, `Correspondence::fits`. `owb-project`: the morph cache is two
+  levels — the correspondence is keyed on the pair's **topology** (stroke count, ids,
+  point counts, closed flags) and solved once from a canonical pose (each side at its own
+  local beat 0, recorded moves dropped), the plan geometry is re-fitted per pose from it —
+  so a morph with a swaying side keeps one correspondence for the whole window instead of
+  re-running the search (and flipping seam/direction) every frame; `morph_plan_builds()`
+  still counts plan geometry builds, new `morph_correspondence_solves()` counts the
+  searches. **This is a deliberate frame-byte change** for `Auto` morphs: the exact
+  assignment picks a different (cheaper) pairing where the greedy one was trapped, and a
+  moving window's frames come from the canonical-pose correspondence — the pin digests in
+  `owb-project` and `owb-geom` were re-captured knowingly. Endpoints (`a = 0`, `a = 1`) and
+  every non-`Auto` path are byte-identical.
 - **Stroke ordering: cyclic tour, reversal, Or-opt/3-opt, distance-sized gaps (issue #38)** —
   under `order = solve` (the default) the solver now prices the **closing** edge of the
   tour (last stroke back to the first: the frame is a loop), may **reverse** an open stroke
