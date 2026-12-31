@@ -578,8 +578,8 @@ the same plate vocabulary.
 - **Developer drawer** (`#devDrawer`, fixed right 420 px, hidden by default; `D`, the plate
   `DEV` key or `#devClose`; Esc closes): twelve collapsible sections in order — **Timings**
   (`#devSecTimings`: `#mTotalMs`, `#mEvalMs`, `#mCrtMs`, `#mAdvanceMs`), **Budget**
-  (`#devSecBudget`: `#mBudgetPct`, `#budgetFill`), **Client** (`#devSecClient`: `#mIpcMs`,
-  `#mApplyMs`, `#mDecodeMs`, `#mLiveFps`), **Metrics** (`#devSecMetrics`: `#mSamples`,
+  (`#devSecBudget`: `#mBudgetPct`, `#budgetFill`), **Client** (`#devSecClient`: `#mTransportMs`,
+  `#mHandleMs`, `#mApplyMs`, `#mDecodeMs`, `#mLiveFps`), **Metrics** (`#devSecMetrics`: `#mSamples`,
   `#mScopeFps`, `#mSeam`, `#mNodes`, `#mPeak`, `#mLit`), **Pipeline** (`#devSecPipeline`:
   `#pipelineCount`, `#pipeline`), **Profile** (`#devSecProfile`: `#profileTag`, `#profileName`,
   `#profileDesc`, `#profileFs`, `#profileCoupling`, `#profileTau`), **Session log**
@@ -717,10 +717,10 @@ unchanged, the other 28 are additive.
 | `live_take` | no args → `AutoMove { sample, id, value }[]`: the last finished take (empty until a `live_record` disarm publishes one). |
 | `live_ports` | no args → host MIDI input port names (`[]` when none). |
 | `live_devices` | no args → `LiveDevice { id, name, isDefault }[]` (output devices). |
-| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, stage, rack?, path?, project? }`; `stage` is true while the Stage view is up and forwards each frame to the Stage output sink (a no-op unless built with `ndi`). `liveFrames` (issue #36) makes the loop tick on the audio thread's frame bus — the Rack play thread's while it runs, the live show's while a live run is active — and draw the newest published post-mix block latest-wins through the surface's own tube instead of evaluating the graph/document; a tick with no new block sends nothing. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]` (`header { frame, width, height, beat?, cueIndex?, cc: [{id, value}] }`), wrapping the Rack snapshot for the CC echo. |
+| `preview_start` | `{ req: PreviewRequest, channel: Channel<InvokeResponseBody> }` → `Result<(), String>` (Rust `cc_preview_start`, renamed). Starts the preview thread: `req { surface: 'rack'\|'project', fps, playing, loopPlay, previewRes, simRes, values, hasB, mute, liveFrames, stage, rack?, path?, project? }`; `stage` is true while the Stage view is up and forwards each frame to the Stage output sink (a no-op unless built with `ndi`). `liveFrames` (issue #36) makes the loop tick on the audio thread's frame bus — the Rack play thread's while it runs, the live show's while a live run is active — and draw the newest published post-mix block latest-wins through the surface's own tube instead of evaluating the graph/document; a tick with no new block sends nothing. Frames arrive on the channel as `[u32 LE header_len][header JSON][RGBA8]`; the header is `FrameHeader { v, surface, frame, beat, fps, simRes, previewRes, imageBytes, gains, mute, cc, playing, totalMs, evalMs, crtMs, advanceMs, frameN, scopeFps, totalBeats, bpm, looping, sentAtMs }` (`sentAtMs` is the thread's epoch-ms send stamp behind the XFER readout, #50), wrapping the Rack snapshot for the CC echo. |
 | `preview_update` | `{ req: PreviewRequest }` → `()` (Rust `cc_preview_update`, renamed). Replaces the preview snapshot and remembers the Rack snapshot for the CC watcher; no channel argument. |
 | `preview_stop` | no args → `Result<(), String>`; stops the preview thread. |
-| `preview_ack` | `{ frame }` → `()`; acknowledges the drawn frame so the preview pacing releases the next frame. |
+| `preview_ack` | `{ frame }` → `()`; acknowledges frame `frame` (the header's `frame`), releasing it from the preview thread's in-flight window: up to `PLAY_WINDOW` = 3 frames in flight while playing, while a paused exact frame waits for the window to drain and is sent alone (#50). |
 | `midi_ports` | no args → host MIDI input port names (`[]` when none); drives Settings MIDI IN. |
 | `midi_learn` | `{ id?: string }` → `MidiLearnStatus`: arm (`id: Some`) or cancel (`id: None`); the next control change on the MIDI-IN input binds to `id` with the document rules. |
 | `midi_learn_status` | no args → `MidiLearnStatus`; a completed outcome is returned once. |
@@ -848,8 +848,10 @@ saved `audioOutputDevice` setting when left on `default output`.
   (`rack`/`project`/`stage`), receives `[u32 header_len][header][pixels]` (RGBA8 after the
   conversion in `preview.rs`) transferred from the channel, draws the newest frame once per
   `requestAnimationFrame` (dropping older queued frames), and posts `{type:'drawn', frame,
-  drawMs, targets}` back for `preview_ack`. The main thread only does DOM/overlay work and the
-  debug-trace `render` call. A target that is not registered (hidden surface) skips its draw.
+  drawMs, targets}` back for the draw-time readout. The main thread acks each frame on receipt
+  (`preview_ack`, releasing it from the thread's in-flight window). The main thread only does
+  DOM/overlay work and the debug-trace `render` call. A target that is not registered (hidden
+  surface) skips its draw.
 - **Request coalescing**: one paused render in flight; further edits set a pending flag and
   re-run once. `bindParamControl` keeps one `set_param` in flight per parameter: the newest
   value waits behind the in-flight one and intermediate values drop. Preview snapshots coalesce
@@ -908,9 +910,12 @@ saved `audioOutputDevice` setting when left on `default output`.
   `#devSecDebug` are open.
 - **Fast debug canvas**: 12 speed buckets as `Path2D`, a cached offscreen graticule, no
   per-segment `shadowBlur`, one aggregate halo pass paused-only, a `Float32Array` speed buffer.
-- **Telemetry**: `ipcMs`, `applyMs`, `decodeMs`, `drawMs`, rolling `liveFps`, backend timings
-  from `RenderResponse`; shown in the drawer's Timings/Client sections and written by
-  `profile_note` as JSONL when `OWB_GUI_PROFILE_LOG` is set (batched 20 lines or 1 s).
+- **Telemetry**: `transportMs` (send→receive from the header's `sentAtMs`), `handleMs` (JS work
+  in the channel callback — header parse, ack, buffer hand-off; the readout that used to be
+  labelled `ipcMs` / IPC), `applyMs`, `decodeMs`, `drawMs`, rolling `liveFps`, backend timings
+  from the header/`RenderResponse`; shown in the drawer's Client strip as **XFER** / **HANDLE**
+  and written by `profile_note` as JSONL when `OWB_GUI_PROFILE_LOG` is set (batched 20 lines or
+  1 s).
 - **Canvas HiDPI**: the debug canvas recomputes backing pixels from `devicePixelRatio` and CSS
   size on resize via `ResizeObserver`.
 - **Shell overlays**: the Esc chain closes cc-learn → Render → Settings → `?` → trigger sheet →
@@ -953,10 +958,13 @@ window now applies only while the knob is dragged and a commit flushes the queue
 edits take the fast-seek path and stay inside 40 ms (28 ms here; 14.0–22.0 ms per drag in the
 24-sample run). The real backend, cpal output, MIDI input and a 512²-preview cadence are
 hardware checks on the laptop run; the per-frame budgets above are the front-end measurements
-the UI controls. The transport row is the channel send-to-header-parse time (`sendMs`); the
-app's `ipcMs` readout is JS handling after the channel callback entered, not transport (#50),
-and the whole table was measured against the mock bridge, so it does not exercise the real
-ack round trip.
+the UI controls. The table predates #50: its transport row came from the telemetry `sendMs`,
+which timed JS handling after the channel callback entered — the same quantity the client strip
+used to label IPC, not transport. Since #50 that value is labelled **HANDLE** (`handleMs`), and
+the transport row is **XFER** (`transportMs`, from the header's `sentAtMs` stamp, which the mock
+bridge does not send — a fresh profile run on the built app is needed for a real transport
+number). The whole table was measured against the mock bridge, so it does not exercise the
+thread's ack window (now up to `PLAY_WINDOW` = 3 frames in flight while playing).
 
 ### Earlier profiling (2026-12-25, pre-plate desktop, for the record)
 
@@ -1089,9 +1097,12 @@ deleted only after every row had a new anchor.
   producer-side converter sits behind the scan; `rack_play_status.fs` / `n` / `fps` report the
   device-rate stream, `requestedFs` the request and `rateFallback` the difference. On Windows the
   sink is WASAPI shared-mode only (#41).
-- **Preview transport allows one frame in flight** and pays an ack round trip per frame, so play
-  mode cannot beat `1/(render + transport + ack)` (#50). The profiling table above was measured
-  against the mock bridge and does not exercise that path.
+- **Preview transport window**: while playing the preview thread allows up to `PLAY_WINDOW` = 3
+  frames in flight so the ack round trip is off the `1/(render + transport + ack)` critical path
+  (#50); an ack lost for 750 ms drops only that frame instead of wedging the preview. Paused
+  exact frames wait for the window to drain and are still sent one at a time. The worker still
+  draws latest-wins, so a slow consumer shows a frame up to 2 periods behind; the profiling table
+  above was measured against the mock bridge and does not exercise that path.
 - **Render hardware.** MP4 output needs `ffmpeg` on `PATH`; without it the sheet says so and
   offers audio only (same requirement as `owb project render --video`). The mock harness proves
   the job flow; the real ffmpeg WAV+MP4 at 1024²/2048²/4096² and 30/60/120 fps is the laptop

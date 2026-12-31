@@ -162,8 +162,8 @@ it (`● 512² · ideal-dc · frame 17 / 120`). No caption chips (`capPhosphor`,
 `btnNext` disappear from chrome (still in `?`), `rateReadout` folds into the scope status line.
 
 **Developer panel (`D`, overlay drawer on the right, not a tab)**: timings (`mTotalMs`,
-`mEvalMs`, `mCrtMs`, `mAdvanceMs`), budget bar (`mBudgetPct`), client strip (`mIpcMs`,
-`mApplyMs`, `mDecodeMs`, `mLiveFps`), metric grid (`mSamples`, `mScopeFps`, `mSeam`, `mNodes`,
+`mEvalMs`, `mCrtMs`, `mAdvanceMs`), budget bar (`mBudgetPct`), client strip (`mTransportMs`,
+`mHandleMs`, `mApplyMs`, `mDecodeMs`, `mLiveFps`), metric grid (`mSamples`, `mScopeFps`, `mSeam`, `mNodes`,
 `mPeak`, `mLit`), pipeline (`pipeline`), device profile card (`profileName`…`profileTau`),
 session log (`sessionLog`), reading guide, debug trace canvas (`debugCanvas`, legend,
 `debugTooltip`), graph JSON editor (`projectJson`, `btnApplyJson`, `btnCopyJson`,
@@ -320,7 +320,7 @@ telemetry*, not the identity.
 | `timeline`, `frameReadout`, `timeReadout`, `rateReadout` | scrub + `frame N / M · s`; `rateReadout` → scope status line |
 | `selPlayFps` | **Advanced** |
 | Inspector: `inspTabs` (Analyze/Tube/Project) | tabs removed |
-| `mTotalMs`, `mEvalMs`, `mCrtMs`, `mAdvanceMs`, `mBudgetPct`, `budgetFill`, `mIpcMs`, `mApplyMs`, `mDecodeMs`, `mLiveFps` | **Developer drawer** |
+| `mTotalMs`, `mEvalMs`, `mCrtMs`, `mAdvanceMs`, `mBudgetPct`, `budgetFill`, `mTransportMs`, `mHandleMs`, `mApplyMs`, `mDecodeMs`, `mLiveFps` | **Developer drawer** |
 | `mSamples`, `mScopeFps`, `mSeam`, `mNodes`, `mPeak`, `mLit`, `pipeline`, `pipelineCount` | **Developer drawer** |
 | `profileName`, `profileDesc`, `profileFs`, `profileCoupling`, `profileTau`, `profileTag` | **Developer drawer** |
 | `sessionLog` | **Developer drawer** |

@@ -46,7 +46,8 @@ DOM_IDS = {
     "eval": "#mEvalMs",
     "crt": "#mCrtMs",
     "advance": "#mAdvanceMs",
-    "ipc": "#mIpcMs",
+    "transport": "#mTransportMs",
+    "handle": "#mHandleMs",
     "apply": "#mApplyMs",
     "decode": "#mDecodeMs",
     "live_fps": "#mLiveFps",
@@ -194,13 +195,13 @@ PAUSED_EDIT_SELECTORS = {
     "look.exposure": {
         "control": ['#rackLookGrid [data-param="look.exposure"] .pl-knob',
                     '[data-param-id="look.exposure"]', '[data-param="look.exposure"]', "#param-look-exposure"],
-        "readout": ["#mTotalMs", "#mCrtMs", "#mAdvanceMs", "#mApplyMs", "#mIpcMs"],
+        "readout": ["#mTotalMs", "#mCrtMs", "#mAdvanceMs", "#mApplyMs", "#mTransportMs", "#mHandleMs"],
         "value": 5.2,
     },
     "xform.rz": {
         "control": ['#rackShapeGrid [data-param="xform.rz"] .pl-knob',
                     '[data-param-id="xform.rz"]', '[data-param="xform.rz"]', "#param-xform-rz"],
-        "readout": ["#mTotalMs", "#mCrtMs", "#mAdvanceMs", "#mApplyMs", "#mIpcMs"],
+        "readout": ["#mTotalMs", "#mCrtMs", "#mAdvanceMs", "#mApplyMs", "#mTransportMs", "#mHandleMs"],
         "value": 32.0,
     },
 }
@@ -213,8 +214,9 @@ def qjs(sel):
 
 def dom_state_expr():
     """Read the DOM state the legacy steps recorded (same keys as before)."""
-    keys = ["status", "frame", "total", "eval", "crt", "advance", "ipc", "apply",
-            "decode", "live_fps", "budget", "samples", "seam", "osd_res", "osd_frame", "error"]
+    keys = ["status", "frame", "total", "eval", "crt", "advance", "transport", "handle",
+            "apply", "decode", "live_fps", "budget", "samples", "seam", "osd_res",
+            "osd_frame", "error"]
     sel = {k: DOM_IDS[k] for k in keys}
     sel["error_banner"] = DOM_IDS["error_banner"]
     return """(() => {
@@ -229,7 +231,8 @@ def dom_state_expr():
     eval: txt('eval'),
     crt: txt('crt'),
     advance: txt('advance'),
-    ipc: txt('ipc'),
+    transport: txt('transport'),
+    handle: txt('handle'),
     apply: txt('apply'),
     decode: txt('decode'),
     live: txt('live_fps'),
@@ -337,10 +340,13 @@ def normalize_record(obj):
     Two telemetry line shapes are accepted:
       * the flat per-frame line written by the front end (ts, frame, playing,
         res, simRes, mime, backendMs, evalMs, crtMs, encodeMs, advanceMs,
-        imageBytes, ipcMs, applyMs, decodeMs, drawMs, liveFps, debugBytes);
-      * the preview-transport line, which adds sendMs and may carry the frame
-        header as a nested `header` object (header.fps, header.frame,
-        header.imageBytes, header.previewRes, header.simRes).
+        imageBytes, applyMs, decodeMs, drawMs, liveFps, debugBytes);
+      * the preview-transport line, which carries `transportMs` (send→receive from
+        the header's `sentAtMs` stamp, issue #50) and `handleMs` (JS work in the
+        channel callback) and may carry the frame header as a nested `header` object
+        (header.fps, header.frame, header.imageBytes, header.previewRes, header.simRes).
+    Older lines reported `ipcMs` (JS handling, mislabelled as IPC) and `sendMs`
+    (the same callback handling); both are still parsed as the legacy shape.
 
     Common aliases (t/time/timestamp, frameIndex, totalMs, frameBytes, fps) are
     accepted as well, so an added field does not need a parser change.
@@ -364,7 +370,9 @@ def normalize_record(obj):
             playing = False
 
     backend = _first_num(obj.get("backendMs"), obj.get("totalMs"), header.get("backendMs"))
-    ipc = _num(obj.get("ipcMs"))
+    ipc_raw = _num(obj.get("ipcMs"))
+    handle = _first_num(obj.get("handleMs"), ipc_raw)
+    transport = _num(obj.get("transportMs"))
     send = _num(obj.get("sendMs"))
     draw = _first_num(obj.get("drawMs"), header.get("drawMs"))
     image_bytes = _first_num(obj.get("imageBytes"), header.get("imageBytes"), obj.get("frameBytes"))
@@ -388,18 +396,23 @@ def normalize_record(obj):
         "sim_res": int(sim_res) if sim_res is not None else None,
         "mime": mime,
         "backend_ms": backend,
-        "ipc_ms": ipc,
+        "ipc_ms": ipc_raw,
+        "handle_ms": handle,
         "send_ms": send,
-        # The preview-transport line reports sendMs; the legacy flat line reports
-        # ipcMs.  When both are present sendMs is the transport row and both are
-        # also reported separately.
-        "transport_ms": send if send is not None else ipc,
+        # The preview-transport line reports the real send→receive `transportMs`; the
+        # legacy preview line reported `sendMs` and the flat line `ipcMs`, both of which
+        # were JS handling in the channel callback, not transport (#50).
+        "transport_ms": transport if transport is not None else (
+            send if send is not None else handle),
         "draw_ms": draw,
         "image_bytes": image_bytes,
         "reported_fps": reported_fps,
         "reported_fps_source": fps_source,
         "has_header": bool(header),
+        "has_ipc": ipc_raw is not None,
+        "has_handle": _num(obj.get("handleMs")) is not None,
         "has_send": send is not None,
+        "has_transport": transport is not None,
     }
 
 
@@ -520,6 +533,7 @@ def frame_budget(records, window=None):
         "frames": len(recs),
         "backendMs": series_stats([r["backend_ms"] for r in recs]),
         "transportMs": series_stats([r["transport_ms"] for r in recs]),
+        "handleMs": series_stats([r["handle_ms"] for r in recs]),
         "ipcMs": series_stats([r["ipc_ms"] for r in recs]),
         "sendMs": series_stats([r["send_ms"] for r in recs]),
         "drawMs": series_stats([r["draw_ms"] for r in recs]),
@@ -531,12 +545,16 @@ def analyze_log_text(text, window=None):
     """Summarise one OWB_GUI_PROFILE_LOG JSONL text into the budget rows."""
     records, bad = parse_profile_lines(text)
     fields = []
-    if any(r["ipc_ms"] is not None for r in records):
+    if any(r["has_ipc"] for r in records):
         fields.append("ipcMs")
     if any(r["has_send"] for r in records):
         fields.append("sendMs")
     if any(r["has_header"] for r in records):
         fields.append("header")
+    if any(r["has_transport"] for r in records):
+        fields.append("transportMs")
+    if any(r["has_handle"] for r in records):
+        fields.append("handleMs")
     return {
         "lines_parsed": len(records),
         "lines_bad": bad,
@@ -670,7 +688,8 @@ def print_performance(rows, target_fps=DEFAULT_TARGET_FPS):
     bud = rows.get("frame_budget") or {}
     if bud.get("backendMs") or bud.get("transportMs"):
         parts = []
-        for key in ("backendMs", "transportMs", "ipcMs", "sendMs", "drawMs", "imageBytes"):
+        for key in ("backendMs", "transportMs", "handleMs", "ipcMs", "sendMs", "drawMs",
+                    "imageBytes"):
             s = bud.get(key)
             if s:
                 parts.append("%s mean=%s median=%s p95=%s" % (key, s["mean"], s["median"], s["p95"]))
@@ -1090,7 +1109,8 @@ async def run_profile(args, outdir):
             s = json.loads(await c.ev(state_expr))
             out["steps"][tag] = s
             print(f"-- {tag}: total={s['total']} crt={s['crt']} eval={s['eval']} adv={s['advance']} "
-                  f"ipc={s['ipc']} apply={s['apply']} live={s['live']} osd={s['osd']}")
+                  f"xfer={s['transport']} handle={s['handle']} apply={s['apply']} "
+                  f"live={s['live']} osd={s['osd']}")
 
         await state("00_idle")
 
@@ -1249,6 +1269,12 @@ SELF_TEST_EXTENDED_JSONL = """\
 {"ts": 10100, "frame": 5, "playing": true, "backendMs": 8.0, "sendMs": 6.0, "drawMs": 0.5, "header": {"v": 1, "surface": "rack", "frame": 5, "beat": 0.0, "fps": 50.0, "previewRes": 256, "simRes": 512, "imageBytes": 262144, "gains": [1, 1, 0, 0], "mute": false, "cc": []}}
 """
 
+SELF_TEST_HANDLE_JSONL = """\
+{"ts": 20000, "frame": 0, "playing": true, "backendMs": 8.0, "transportMs": 0.3, "handleMs": 0.4, "drawMs": 0.5, "header": {"fps": 60.0, "frame": 0, "previewRes": 256, "simRes": 512, "imageBytes": 262144, "sentAtMs": 1.0}}
+{"ts": 20016, "frame": 1, "playing": true, "backendMs": 8.0, "transportMs": 0.5, "handleMs": 0.6, "drawMs": 0.5, "header": {"fps": 60.0, "frame": 1, "previewRes": 256, "simRes": 512, "imageBytes": 262144, "sentAtMs": 2.0}}
+{"ts": 20033, "frame": 2, "playing": true, "backendMs": 8.0, "transportMs": 0.4, "handleMs": 0.5, "drawMs": 0.5, "header": {"fps": 60.0, "frame": 2, "previewRes": 256, "simRes": 512, "imageBytes": 262144, "sentAtMs": 3.0}}
+"""
+
 SELF_TEST_METRICS_BEFORE = {
     "Timestamp": 100.0, "LayoutCount": 40.0, "RecalcStyleCount": 60.0,
     "LayoutDuration": 1.2, "RecalcStyleDuration": 0.2, "ScriptDuration": 0.3,
@@ -1326,6 +1352,15 @@ def self_test():
     check("ext.draw.mean", eb["drawMs"]["mean"], 0.5)
     check("ext.bytes.median", eb["imageBytes"]["median"], 262144.0)
 
+    handle_log = analyze_log_text(SELF_TEST_HANDLE_JSONL)
+    hc, hb = handle_log["frame_cadence"], handle_log["frame_budget"]
+    check("handle.fields", handle_log["detected_fields"], ["header", "transportMs", "handleMs"])
+    check("handle.frames", hc["frames"], 3)
+    check("handle.transport.mean", hb["transportMs"]["mean"], 0.4)
+    check("handle.handle.mean", hb["handleMs"]["mean"], 0.5)
+    check("handle.ipc.absent", hb["ipcMs"], None)
+    check("handle.send.absent", hb["sendMs"], None)
+
     combined = analyze_log_text(SELF_TEST_LEGACY_JSONL + "\n" + SELF_TEST_EXTENDED_JSONL)
     cc = combined["frame_cadence"]
     check("combined.frames", cc["frames"], 10)
@@ -1400,9 +1435,9 @@ def print_step_ids():
     for key in ("play", "exposure", "rotate", "settings"):
         print("  %s: %s" % (key, DOM_IDS[key]))
     print("state readouts:")
-    for key in ("status", "frame", "total", "eval", "crt", "advance", "ipc", "apply",
-                "decode", "live_fps", "budget", "samples", "seam", "osd_res", "osd_frame",
-                "error", "error_banner"):
+    for key in ("status", "frame", "total", "eval", "crt", "advance", "transport", "handle",
+                "apply", "decode", "live_fps", "budget", "samples", "seam", "osd_res",
+                "osd_frame", "error", "error_banner"):
         print("  %s: %s" % (key, DOM_IDS[key]))
     print("step expression selectors:")
     sel = []
