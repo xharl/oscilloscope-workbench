@@ -35,13 +35,33 @@
   // transferred to `preview-worker.js` untouched.
   const META_DECODER = new TextDecoder('utf-8');
 
+  // Sub-millisecond epoch clock for the transport readout: `performance.now()` added to the
+  // page's time origin (falls back to `Date.now()` when the origin is missing). The preview
+  // thread stamps `header.sentAtMs` with the process clock, so the difference is that
+  // frame's send→receive transport (issue #50).
+  function epochNowMs(perfNow) {
+    const origin = Number(performance.timeOrigin);
+    return Number.isFinite(origin) && origin > 0 ? origin + perfNow : Date.now();
+  }
+
+  // Send→receive transport (ms) of one frame: the thread's header stamp → this channel
+  // callback entering. `NaN` when the header carries no stamp (an older sender or a mock)
+  // or the difference is outside a sane window (a clock step between process and page).
+  function headerTransportMs(header, epochNow) {
+    const sent = Number(header && header.sentAtMs);
+    if (!Number.isFinite(sent) || sent <= 0) return NaN;
+    const dt = epochNow - sent;
+    return dt >= -5 && dt < 5000 ? Math.max(0, dt) : NaN;
+  }
+
   // ───────────────────────── preview transport ─────────────────────────
   // The Rust preview thread renders the visible surface and pushes RGBA8 frames
   // over a Tauri Channel (`[u32 LE header_len][header JSON][RGBA8]`, see
   // preview.rs). This page never polls for frames: it hands each payload to the
   // draw worker (zero-copy ArrayBuffer transfer), acknowledges it so the thread
-  // can send the next one, and touches the DOM only on paused/on-demand frames so
-  // live playback costs zero layouts.
+  // releases it from its in-flight window (up to 3 frames while playing, one while
+  // paused), and touches the DOM only on paused/on-demand frames so live playback
+  // costs zero layouts.
   const pv = {
     gen: 0,              // bumps on every preview_start; stale channel messages drop
     active: false,
@@ -62,7 +82,8 @@
     lastRxAt: 0,
     periods: [],
     periodMs: 0,
-    lastSendMs: 0,
+    lastHandleMs: 0,     // JS handling inside the channel callback (parse + ack + hand-off)
+    lastTransportMs: NaN, // send→receive of the last frame, from the header's sentAtMs
     lastDrawMs: 0,
     sentFastSeek: false,
   };
@@ -147,7 +168,7 @@
     customGraph: null, // parsed object when loaded/applied JSON owns the graph
     profileLog: false,
     perf: {
-      ipcMs: 0, applyMs: 0, decodeMs: 0, drawMs: 0, liveFps: 0,
+      handleMs: 0, transportMs: NaN, applyMs: 0, decodeMs: 0, drawMs: 0, liveFps: 0,
       pipelineKey: '', pending: [], flushTimer: null, uiTick: 0,
     },
     projectPath: null,
@@ -1542,6 +1563,7 @@
   function onPreviewMessage(gen, message) {
     if (gen !== pv.gen) return;
     const t0 = performance.now();
+    const epochNow = epochNowMs(t0);
     if (!(message instanceof ArrayBuffer)) {
       const text = typeof message === 'string'
         ? message
@@ -1563,7 +1585,12 @@
     const imageBytes = Number(header.imageBytes) || (view.byteLength - offset);
     if (view.byteLength - offset < imageBytes) return;
 
-    // One frame in flight: tell the Rust thread this frame landed.
+    // The real transport of this frame: the preview thread's header stamp → now.
+    const transportMs = headerTransportMs(header, epochNow);
+    pv.lastTransportMs = transportMs;
+
+    // Ack the frame: the Rust thread releases it from the in-flight window (up to
+    // PLAY_WINDOW frames while playing; a paused exact frame waits for the drain).
     sendPreviewAck(header.frame);
 
     const now = performance.now();
@@ -1591,9 +1618,12 @@
 
     postPreviewFrame(header, message, offset, imageBytes);
 
-    const sendMs = performance.now() - t0;
-    pv.lastSendMs = sendMs;
-    if (state.profileLog) streamPerfNote(header, sendMs);
+    // JS work in this callback after the channel entered: header parse, ack send and
+    // the buffer hand-off to the draw worker. Not the transport — that is `transportMs`,
+    // measured from the header's `sentAtMs` stamp (#50).
+    const handleMs = performance.now() - t0;
+    pv.lastHandleMs = handleMs;
+    if (state.profileLog) streamPerfNote(header, handleMs, transportMs);
     if (!header.playing) {
       applyFrameHeaderToUi(header);
       lastProjectUiAt = 0;
@@ -1689,7 +1719,8 @@
   // this entirely — no DOM writes during playback (T6).
   function applyFrameHeaderToUi(header) {
     const r = (v, d = 1) => (Number.isFinite(Number(v)) ? Number(v).toFixed(d) : '—');
-    state.perf.ipcMs = pv.lastSendMs;
+    state.perf.handleMs = pv.lastHandleMs;
+    state.perf.transportMs = pv.lastTransportMs;
     state.perf.applyMs = 0;
     state.perf.decodeMs = 0;
     state.perf.drawMs = pv.lastDrawMs;
@@ -1957,7 +1988,8 @@
 
   function updatePerfUi() {
     const p = state.perf;
-    setText('#mIpcMs', p.ipcMs ? `${p.ipcMs.toFixed(1)} ms` : '—');
+    setText('#mTransportMs', Number.isFinite(p.transportMs) ? `${p.transportMs.toFixed(2)} ms` : '—');
+    setText('#mHandleMs', p.handleMs ? `${p.handleMs.toFixed(1)} ms` : '—');
     setText('#mApplyMs', p.applyMs ? `${p.applyMs.toFixed(1)} ms` : '—');
     setText('#mDecodeMs', p.decodeMs ? `${p.decodeMs.toFixed(1)} ms` : '—');
     setText('#mLiveFps', p.liveFps > 0 ? `${p.liveFps.toFixed(1)}` : '—');
@@ -1972,7 +2004,7 @@
     invoke('profile_note', { line: payload }).catch(() => {});
   }
 
-  function streamPerfNote(header, sendMs) {
+  function streamPerfNote(header, handleMs, transportMs) {
     if (!state.profileLog) return;
     const p = state.perf;
     const drawMs = +Number(p.drawMs || 0).toFixed(2);
@@ -1993,10 +2025,11 @@
       encodeMs: 0,
       advanceMs: +Number(header.advanceMs || 0).toFixed(3),
       imageBytes: header.imageBytes,
-      // Transport cost: channel callback → header parsed, acked, buffer handed to the
-      // draw worker (the worker's own draw time is `drawMs`).
-      sendMs: +Number(sendMs || 0).toFixed(2),
-      ipcMs: +Number(sendMs || 0).toFixed(2),
+      // Transport: the preview thread's header stamp → this channel callback entering
+      // (the real send→receive path, #50). handleMs is the JS work after the callback
+      // entered (header parse, ack, buffer hand-off); the worker's draw time is `drawMs`.
+      transportMs: Number.isFinite(transportMs) ? +transportMs.toFixed(2) : null,
+      handleMs: +Number(handleMs || 0).toFixed(2),
       applyMs: 0,
       decodeMs: 0,
       drawMs,

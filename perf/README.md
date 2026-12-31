@@ -95,8 +95,11 @@ parser accepts both shapes and ignores blank/unparseable lines:
 - the flat per-frame line: `ts, frame, playing, res, simRes, look, profile, mime, backendMs,
   evalMs, crtMs, encodeMs, advanceMs, imageBytes, ipcMs, applyMs, decodeMs, drawMs, liveFps,
   debugBytes`;
-- the preview-transport line: the same fields plus `sendMs` and an optional nested `header`
-  object (`header.fps`, `header.frame`, `header.imageBytes`, `header.previewRes`, `header.simRes`).
+- the preview-transport line: the same fields plus `transportMs` (send→receive from the header's
+  `sentAtMs` stamp, #50) and `handleMs` (JS work in the channel callback) and an optional nested
+  `header` object (`header.fps`, `header.frame`, `header.imageBytes`, `header.previewRes`,
+  `header.simRes`, `header.sentAtMs`). Older lines carrying `ipcMs` / `sendMs` (both callback
+  handling, mislabelled as transport) are still parsed as the legacy shapes.
 
 Common aliases (`t`/`time`/`timestamp`, `frameIndex`, `totalMs`, `frameBytes`, `fps`) are also
 accepted. Frame-cadence and per-frame rows use the playback lines (`playing: true`), split into
@@ -106,11 +109,11 @@ runs at `playing: false`; a log with no `playing` field treats every line as pla
 
 | row | what it measures |
 |---|---|
-| `log` | the JSONL actually read: `path`, `lines_parsed`, `lines_bad`, `detected_fields` (`ipcMs` / `sendMs` / `header`), or a `skip` / `error` when no log is available |
+| `log` | the JSONL actually read: `path`, `lines_parsed`, `lines_bad`, `detected_fields` (`ipcMs` / `sendMs` / `header` / `transportMs` / `handleMs`), or a `skip` / `error` when no log is available |
 | `frame_cadence` | frame-period `mean` / `p50` / `p95` in ms over the playback window and the **achieved fps** from the timestamps (`fps_source: "timestamps"`; falls back to the reported `header.fps` / `fps` / `liveFps` when the log has no timestamps). Also reports the rolling reported fps series |
-| `frame_budget` | per-frame budget split, each as `mean` / `median` / `p95` (and `min` / `max` / `n`): `backendMs` (`backendMs` or `totalMs`), `transportMs` (`sendMs` when present, else `ipcMs`; `ipcMs` and `sendMs` are also reported separately when the log has them), `drawMs`, and `imageBytes` (top-level `imageBytes` or `header.imageBytes`) |
+| `frame_budget` | per-frame budget split, each as `mean` / `median` / `p95` (and `min` / `max` / `n`): `backendMs` (`backendMs` or `totalMs`), `transportMs` (`transportMs` from the header's `sentAtMs` stamp when present; legacy fallback `sendMs`, then `ipcMs`), `handleMs` (`handleMs`, else the legacy `ipcMs`; `ipcMs` and `sendMs` are also reported separately when the log has them), `drawMs`, and `imageBytes` (top-level `imageBytes` or `header.imageBytes`) |
 | `steady_state` | `Performance.getMetrics` deltas over the 4 s playback window: `layouts` and `layouts_per_s`, `recalcs` and `recalcs_per_s`, `layout_ms`, `recalc_style_ms`, `script_ms`, `task_ms`, `task_pct` (`TaskDuration` as % of the window), `js_heap_kb` + byte delta, `nodes_delta`; `budget` flags for 0 layouts/s, 0 recalcs/s and TaskDuration ≤ 10 % |
-| `paused_edit` | one screen-class edit (`look.exposure`) and one signal-class edit (`xform.rz`, rotate) timed end-to-end in the page: `performance.now()` from the edit until the next frame is applied. Uses the page's frame hooks when present (`window.__owbPerf` / `window.__owbTest` frame counter, or an `owb:frame-applied` event) and falls back to the DOM readouts (`#mTotalMs`, `#mCrtMs`, `#mAdvanceMs`, `#mApplyMs`, `#mIpcMs`); reports `exposure_ms`, `rotate_ms` and the method |
+| `paused_edit` | one screen-class edit (`look.exposure`) and one signal-class edit (`xform.rz`, rotate) timed end-to-end in the page: `performance.now()` from the edit until the next frame is applied. Uses the page's frame hooks when present (`window.__owbPerf` / `window.__owbTest` frame counter, or an `owb:frame-applied` event) and falls back to the DOM readouts (`#mTotalMs`, `#mCrtMs`, `#mAdvanceMs`, `#mApplyMs`, `#mTransportMs`, `#mHandleMs`); reports `exposure_ms`, `rotate_ms` and the method |
 | `budget_checks` | the measured rows compared with the budgets table below (`ok` / `OVER`), printed after the pass |
 
 `--cc-probe` writes `cc_probe.json`: `mode`, `skipped`, `skip`, and when it ran, `summary`
@@ -136,7 +139,7 @@ cleanly when no CDP page is reachable.
 | steady-state per-frame UI cost | **0 layouts, 0 style recalcs, 0 DOM writes** except changed text; main-thread TaskDuration **≤ 10 %** of a core at 60 fps |
 | paused screen-class (look) edit → new frame | **≤ 20 ms** |
 | paused signal-class edit → new frame, modulating | **≤ 40 ms** (fast seek), exact convergence when idle |
-| IPC per preview frame | **≤ 5 ms** at 256² RGBA (262 KB), **one** message, no request round-trip |
+| preview transport per frame (XFER) | **≤ 5 ms** send→receive at 256² RGBA (262 KB), **one** message, no request round-trip; JS callback work (HANDLE) is reported separately |
 | memory | flat JS heap and Rust RSS over 60 s playback; zero per-frame allocations on either side |
 | audio under preview load | 0 underruns while preview drops frames (preview is droppable, audio never) |
 
@@ -152,7 +155,7 @@ numbers from `gui_profile.json` → `performance` and `cc_probe.json`.
 | frame period p50 / p95 | 16.7 ms / ≤ 20.8 ms (1.25× target) | `frame_cadence.period_ms` p50 / p95 | |
 | achieved fps | 60 fps | `frame_cadence.fps` | |
 | backend ms (mean / median / p95) | ≤ 9 ms | `frame_budget.backendMs` | |
-| transport/IPC ms (mean / median / p95) | ≤ 5 ms at 256² RGBA (262 KB) | `frame_budget.transportMs` | |
+| transport ms (mean / median / p95) | ≤ 5 ms at 256² RGBA (262 KB) | `frame_budget.transportMs` | |
 | draw ms (mean / median / p95) | ≤ 2 ms | `frame_budget.drawMs` | |
 | bytes per frame | 262 144 (256² RGBA) | `frame_budget.imageBytes` | |
 | layouts / style recalcs | 0 / 0 per second | `steady_state.layouts_per_s` / `recalcs_per_s` | |

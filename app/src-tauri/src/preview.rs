@@ -18,10 +18,12 @@
 //! snapshot at the start of each frame. While the snapshot is playing it ticks on one
 //! deadline grid at the snapshot's fps — sleep to the next deadline, and an overrun
 //! drops the missed ticks instead of catching up (`next_deadline`). While paused it
-//! renders one frame on demand when an update arrives. Exactly one frame is in flight:
-//! the thread will not send another until the front end acknowledges the last one with
-//! `preview_ack` (a timed-out acknowledgement is treated as a dropped frame so a lost
-//! ack can never wedge the preview). Audio and live playback threads are never touched
+//! renders one frame on demand when an update arrives. While playing up to
+//! [`PLAY_WINDOW`] frames may be in flight so a slow ack round trip is off the cadence
+//! critical path; a paused exact frame waits for the window to drain and is sent alone
+//! (one frame in flight). The front end acknowledges each frame by its header `frame`
+//! with `preview_ack`, and a timed-out acknowledgement is treated as a dropped frame so
+//! a lost ack can never wedge the preview. Audio and live playback threads are never touched
 //! by this module; rendering goes through the one engine worker queue like every other
 //! document command.
 //!
@@ -38,7 +40,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -61,6 +63,10 @@ const MAX_FPS: f64 = 240.0;
 /// Longest the thread will hold a sent frame against its acknowledgement before it
 /// treats the frame as dropped and allows the next send.
 const ACK_TIMEOUT: Duration = Duration::from_millis(750);
+/// Frames the transport may have in flight at once while the snapshot plays (issue
+/// #50): the ack round trip is then off the `1/(render + transport + ack)` critical
+/// path. Paused exact frames are still sent one at a time, after the window drains.
+pub const PLAY_WINDOW: usize = 3;
 /// Upper bound of one condvar wait slice (keeps the stop flag responsive).
 const MAX_WAIT: Duration = Duration::from_millis(250);
 /// Cool-down before a halted loop (a failed preview job) retries on its own, so one
@@ -215,6 +221,11 @@ pub struct FrameHeader {
     pub bpm: f64,
     #[serde(default)]
     pub looping: bool,
+    /// Wall-clock epoch milliseconds when the thread stamped this header (before the
+    /// encode and the channel send); the webview subtracts it from its own clock for
+    /// the send→receive transport readout (issue #50). `0` from an older sender.
+    #[serde(default)]
+    pub sent_at_ms: f64,
 }
 
 /// One rendered frame handed from the engine worker to the preview thread.
@@ -384,6 +395,78 @@ pub fn next_deadline(deadline: Instant, now: Instant, period: Duration) -> Insta
     let ticks = behind_ns / period_ns + 1;
     let add = period_ns.saturating_mul(ticks);
     deadline + Duration::from_nanos(add.min(u64::MAX as u128) as u64)
+}
+
+/// The sent-but-unacknowledged preview frames (frame id, send time), oldest first.
+///
+/// While the transport plays up to [`PLAY_WINDOW`] frames may be in flight so the ack
+/// round trip is off the cadence critical path (#50); while paused the window must be
+/// empty before the next exact frame is sent, so paused output stays one frame at a
+/// time and an older playing frame can never land after the exact one.
+#[derive(Debug, Default)]
+pub struct FlightWindow {
+    sent: VecDeque<(u32, Instant)>,
+}
+
+impl FlightWindow {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.sent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sent.is_empty()
+    }
+
+    /// Record a frame sent at `at`.
+    pub fn push(&mut self, frame: u32, at: Instant) {
+        self.sent.push_back((frame, at));
+    }
+
+    /// Drop frame `frame` because its ack landed; returns `true` when it was in flight.
+    /// The oldest matching entry goes first — consecutive frames can share an id when a
+    /// one-frame loop wraps the frame counter.
+    pub fn ack(&mut self, frame: u32) -> bool {
+        match self.sent.iter().position(|(id, _)| *id == frame) {
+            Some(pos) => {
+                self.sent.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drop every entry whose ack has waited `timeout` or longer (a lost ack never wedges
+    /// the preview); returns how many were dropped.
+    pub fn expire(&mut self, now: Instant, timeout: Duration) -> usize {
+        let before = self.sent.len();
+        self.sent
+            .retain(|(_, at)| now.saturating_duration_since(*at) < timeout);
+        before - self.sent.len()
+    }
+
+    /// Whether the transport may send another frame in this state: while playing up to
+    /// [`PLAY_WINDOW`] in flight, while paused only when the window is empty (the exact
+    /// frame is sent alone).
+    pub fn admits(&self, playing: bool) -> bool {
+        if playing {
+            self.sent.len() < PLAY_WINDOW
+        } else {
+            self.sent.is_empty()
+        }
+    }
+}
+
+/// Wall-clock epoch milliseconds for the header's `sentAtMs` stamp (`0` when the system
+/// clock predates the Unix epoch).
+fn epoch_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
 }
 
 /// Sliding-window send-rate meter behind the header's `fps`.
@@ -852,7 +935,9 @@ impl Engine {
 struct RunState {
     snapshot: Option<Arc<PreviewRequest>>,
     revision: u64,
-    ack: Option<u32>,
+    /// Frame ids the front end has acknowledged since the loop last drained them (a
+    /// queue, not a slot: more than one frame can be in flight while playing, #50).
+    acks: VecDeque<u32>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -948,7 +1033,7 @@ impl PreviewHandle {
         let mut st = lock(&inner.state);
         st.snapshot = Some(Arc::new(req));
         st.revision = st.revision.wrapping_add(1);
-        st.ack = None;
+        st.acks.clear();
         let thread_inner = Arc::clone(&inner);
         match std::thread::Builder::new()
             .name("owb-preview".into())
@@ -979,10 +1064,14 @@ impl PreviewHandle {
         st.snapshot = None;
     }
 
-    /// Acknowledge frame `frame`: the one frame in flight is now delivered.
+    /// Acknowledge frame `frame`: that frame is delivered and leaves the in-flight
+    /// window.
     pub fn ack(&self, frame: u32) {
         let mut st = lock(&self.inner.state);
-        st.ack = Some(frame);
+        // Bounded: a stopped or wedged loop must not grow this without limit.
+        if st.acks.len() < 16 {
+            st.acks.push_back(frame);
+        }
         drop(st);
         self.inner.wake.notify_all();
     }
@@ -1033,7 +1122,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
     let mut meter = FpsMeter::new(Duration::from_secs(1));
     let mut period = target_period(DEFAULT_FPS);
     let mut deadline = Instant::now();
-    let mut in_flight: Option<(u32, Instant)> = None;
+    let mut flight = FlightWindow::new();
     let mut revision_seen = 0u64;
     let mut last_playing = false;
     let mut pending_paused = false;
@@ -1067,16 +1156,10 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
             if inner.stop.load(Ordering::Acquire) {
                 return;
             }
-            if let Some(acked) = st.ack.take() {
-                if matches!(in_flight, Some((frame, _)) if frame == acked) {
-                    in_flight = None;
-                }
+            while let Some(acked) = st.acks.pop_front() {
+                flight.ack(acked);
             }
-            if let Some((_, sent_at)) = in_flight {
-                if sent_at.elapsed() >= ACK_TIMEOUT {
-                    in_flight = None;
-                }
-            }
+            flight.expire(now, ACK_TIMEOUT);
             let mut wait = MAX_WAIT;
             if let Some(snap) = st.snapshot.clone() {
                 let updated = st.revision != revision_seen;
@@ -1119,7 +1202,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 // the producer and the loop draws whatever it publishes (issue #36).
                 let playing = (snap.playing || snap.live_frames) && !halted;
                 if pending_paused && !playing {
-                    if in_flight.is_some() {
+                    if !flight.admits(false) {
                         wait = Duration::from_millis(15);
                     } else {
                         pending_paused = false;
@@ -1131,7 +1214,9 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                         });
                     }
                 } else if playing && now >= deadline {
-                    if in_flight.is_some() {
+                    if !flight.admits(true) {
+                        // Window full: wait for an ack (it notifies the condvar) and keep
+                        // the tick on the grid.
                         deadline = next_deadline(deadline, now, period);
                         wait = Duration::from_millis(5);
                     } else {
@@ -1178,7 +1263,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                         .saturating_duration_since(now)
                         .min(MAX_WAIT)
                         .max(Duration::from_millis(1));
-                } else if pending_paused && in_flight.is_some() {
+                } else if pending_paused && !flight.admits(false) {
                     wait = Duration::from_millis(15);
                 }
             }
@@ -1371,6 +1456,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
             total_beats: frame.total_beats,
             bpm: frame.bpm,
             looping: frame.looping,
+            sent_at_ms: round_ms(epoch_ms()),
         };
         let payload = match encode_frame(&header, rgba) {
             Ok(payload) => payload,
@@ -1395,7 +1481,7 @@ fn preview_loop(inner: Arc<PreviewHandleInner>, channel: Channel<InvokeResponseB
                 .video_out
                 .send_rgba(width, frame.height, rgba, action.snap.fps);
         }
-        in_flight = Some((header.frame, sent_at));
+        flight.push(header.frame, sent_at);
         let drew_live = if let Some(block) = &live_block {
             live_cursor = block.seq;
             true
@@ -1482,8 +1568,10 @@ pub async fn preview_stop(handle: State<'_, PreviewHandle>) -> Result<(), String
     .map_err(|err| format!("preview stop task failed: {err}"))?
 }
 
-/// Acknowledge frame `frame` (the header's `frame` field): the one frame in flight
-/// is delivered, so the thread may send the next one.
+/// Acknowledge frame `frame` (the header's `frame` field): that frame is delivered and
+/// leaves the in-flight window, so the thread may send another one. While playing the
+/// window holds up to [`preview::PLAY_WINDOW`] frames; a paused exact frame waits for
+/// it to drain.
 #[tauri::command]
 pub fn preview_ack(handle: State<'_, PreviewHandle>, frame: u32) {
     handle.ack(frame);
@@ -1521,6 +1609,7 @@ mod tests {
             total_beats: 68.0,
             bpm: 120.0,
             looping: true,
+            sent_at_ms: 1_767_225_600_123.456,
         }
     }
 
@@ -1556,6 +1645,7 @@ mod tests {
         assert_eq!(json["mute"], false);
         assert_eq!(json["cc"][0]["id"], "motion.amp");
         assert_eq!(json["cc"][0]["value"], 0.42);
+        assert_eq!(json["sentAtMs"], 1_767_225_600_123.456);
     }
 
     #[test]
@@ -1716,6 +1806,69 @@ mod tests {
         // A non-finite tempo falls back to 120 bpm.
         let (b, _) = advance_beat(0.0, Duration::from_millis(500), (0.0, 8.0, true));
         assert!((b - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn flight_window_admits_a_play_window_and_drains_for_paused_frames() {
+        let base = Instant::now();
+        let mut window = FlightWindow::new();
+        assert!(
+            window.admits(true),
+            "an empty window admits a playing frame"
+        );
+        // Three frames can be in flight while playing (issue #50), then the window is full.
+        for i in 0..PLAY_WINDOW {
+            assert!(window.admits(true), "frame {i} fits in the play window");
+            window.push(i as u32, base);
+        }
+        assert_eq!(window.len(), PLAY_WINDOW);
+        assert!(
+            !window.admits(true),
+            "a full window holds the next playing frame"
+        );
+        // A paused exact frame needs the window empty, not merely under capacity.
+        assert!(!window.admits(false));
+        assert!(window.ack(1), "a landed ack leaves the window");
+        assert!(!window.ack(1), "the same ack twice is not a second release");
+        assert!(window.admits(true));
+        assert!(!window.admits(false));
+        // Drain the rest: only now may a paused exact frame go out, alone.
+        assert!(window.ack(0) && window.ack(2));
+        assert!(window.is_empty());
+        assert!(window.admits(false));
+        window.push(7, base);
+        assert!(
+            !window.admits(false),
+            "a paused frame is sent one at a time"
+        );
+    }
+
+    #[test]
+    fn flight_window_acks_the_oldest_duplicate_id_and_expires_lost_acks() {
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        let mut window = FlightWindow::new();
+        // A one-frame loop wraps the id: three sends share frame id 0.
+        window.push(0, base);
+        window.push(0, base + ms(10));
+        window.push(0, base + ms(20));
+        // One ack releases one entry (the oldest), not all duplicates.
+        assert!(window.ack(0));
+        assert_eq!(window.len(), 2);
+        // A lost ack expires on its own at ACK_TIMEOUT and only that entry drops.
+        assert_eq!(
+            window.expire(base + ms(10) + ACK_TIMEOUT - ms(1), ACK_TIMEOUT),
+            0
+        );
+        assert_eq!(window.expire(base + ms(10) + ACK_TIMEOUT, ACK_TIMEOUT), 1);
+        assert_eq!(window.len(), 1);
+        assert_eq!(
+            window.expire(base + ms(20) + ACK_TIMEOUT, ACK_TIMEOUT),
+            1,
+            "the newest entry expires at its own deadline"
+        );
+        assert!(window.is_empty());
+        assert!(window.admits(false));
     }
 
     #[test]

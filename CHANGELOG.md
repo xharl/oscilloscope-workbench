@@ -6,6 +6,18 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Changed
 
+- **Preview transport: a play window of in-flight frames and an honest transport readout (issue
+  #50)** — the preview thread now allows up to `PLAY_WINDOW` = 3 frames in flight while playing
+  (`FlightWindow`, released by frame id through `preview_ack`; an ack that waits past the 750 ms
+  timeout drops only that frame), so the ack round trip is off the
+  `1/(render + transport + ack)` cadence path; a paused exact frame still waits for the window to
+  drain and is sent one at a time. `FrameHeader` carries `sentAtMs` (the thread's epoch-ms send
+  stamp), the client strip shows **XFER** (`transportMs`: header stamp → channel callback entry)
+  and **HANDLE** (`handleMs`: the JS callback work that used to be labelled IPC), and the
+  profile JSONL writes `transportMs` / `handleMs` (`gui_profile.py` reads those and still
+  parses the legacy `ipcMs` / `sendMs` lines). Tests: `FlightWindow` unit tests in `preview.rs`
+  (play window + paused drain, duplicate-id acks, ack expiry) and the `sentAtMs` header
+  round-trip pin. `docs/gui.md`, `perf/README.md` updated.
 - **Latency and glitch telemetry: underruns split by cause, status `latencyMs` everywhere, audio
   thread promoted to real-time where the platform allows (issue #49)** — `CpalSink` counted
   every callback silence sample in one `underrun_samples` counter, so device startup, the drain
