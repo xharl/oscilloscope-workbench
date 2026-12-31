@@ -3958,8 +3958,23 @@ pub struct LiveStatus {
     /// `/owb/param/...` datagrams ignored — an unknown id, a non-numeric or wrong-arity
     /// argument, or the reply-less query form: counted, never fatal.
     pub osc_ignored: u64,
-    /// Device underruns since the run started (0 in dry mode).
+    /// Device underruns since the run started (0 in dry mode), all causes summed.
     pub underruns: u64,
+    /// Underrun samples before the first frame was queued (device startup, #49).
+    pub underruns_startup: u64,
+    /// Underrun samples after the producer finished the stream (drain tail; `0`
+    /// for a live run, which never drains).
+    pub underruns_drain: u64,
+    /// Underrun samples while a primed producer was late: real xruns (#49).
+    pub underruns_xrun: u64,
+    /// Estimated output latency in milliseconds: the ring fill plus the device's
+    /// own lead (`OutputCallbackInfo` `playback - callback`). `0` in dry mode, or
+    /// when the backend reports no device timestamp (issue #49).
+    pub latency_ms: f64,
+    /// The backend refused the real-time priority promotion (`RealtimeDenied`):
+    /// the audio thread runs at normal priority. `false` in dry mode and on a
+    /// backend that did not attempt promotion (not proof the thread is real-time).
+    pub realtime_denied: bool,
     /// The jack bay is armed: a row fired from it lands on the run's quantise (`live_arm`).
     pub armed: bool,
     /// The take recorder is armed (`live_record`).
@@ -4006,6 +4021,11 @@ impl Default for LiveStatus {
             osc_params: 0,
             osc_ignored: 0,
             underruns: 0,
+            underruns_startup: 0,
+            underruns_drain: 0,
+            underruns_xrun: 0,
+            latency_ms: 0.0,
+            realtime_denied: false,
             armed: false,
             recording: false,
             take_moves: 0,
@@ -4170,6 +4190,12 @@ struct LiveRunner {
     /// Set by the live thread once the device is open.
     device: Option<String>,
     underruns: u64,
+    /// The underrun breakdown and latency the live thread reads off the sink (#49).
+    underruns_startup: u64,
+    underruns_drain: u64,
+    underruns_xrun: u64,
+    latency_ms: f64,
+    realtime_denied: bool,
     /// The music bed (`music`), already converted to `LIVE_FS`; `None` = shape only.
     music: Option<owb_audio::music::MusicBed>,
     /// The bed's path as given (`music`), published in `LiveStatus` so the preview can
@@ -4347,6 +4373,11 @@ impl LiveRunner {
             last_bpm: project_bpm,
             device: None,
             underruns: 0,
+            underruns_startup: 0,
+            underruns_drain: 0,
+            underruns_xrun: 0,
+            latency_ms: 0.0,
+            realtime_denied: false,
             music,
             music_path,
             mix_gains,
@@ -4780,6 +4811,11 @@ impl LiveRunner {
             osc_params: self.osc_params,
             osc_ignored: self.osc_ignored,
             underruns: self.underruns,
+            underruns_startup: self.underruns_startup,
+            underruns_drain: self.underruns_drain,
+            underruns_xrun: self.underruns_xrun,
+            latency_ms: self.latency_ms,
+            realtime_denied: self.realtime_denied,
             armed: self.armed,
             recording: self.recording,
             take_moves: self.take.len(),
@@ -5063,10 +5099,30 @@ fn live_thread(
                 }
             }
         }
-        runner.underruns = sink
-            .as_ref()
-            .map(|sink| sink.underrun_samples())
-            .unwrap_or(0);
+        // Issue #49: the same telemetry the Rack status carries — underruns split by
+        // cause, the estimated output latency (ring fill + device lead) and whether
+        // the backend refused the real-time promotion.
+        match sink.as_ref() {
+            Some(sink) => {
+                let counts = sink.underruns();
+                runner.underruns = counts.total();
+                runner.underruns_startup = counts.startup;
+                runner.underruns_drain = counts.drain;
+                runner.underruns_xrun = counts.xrun;
+                let rate = f64::from(sink.sample_rate()).max(1.0);
+                let fill_ms = sink.queued_samples() as f64 / (2.0 * rate) * 1000.0;
+                runner.latency_ms = fill_ms + sink.device_latency_ms();
+                runner.realtime_denied = sink.realtime_denied();
+            }
+            None => {
+                runner.underruns = 0;
+                runner.underruns_startup = 0;
+                runner.underruns_drain = 0;
+                runner.underruns_xrun = 0;
+                runner.latency_ms = 0.0;
+                runner.realtime_denied = false;
+            }
+        }
         publish_live_status(&shared, runner.snapshot(now, true, None));
         k += 1;
         if dry {

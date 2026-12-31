@@ -234,9 +234,12 @@ thread "owb-rack-play" (started by Play, stopped by Pause):
   5 ms `RampedGains` ramp; a change of `values` or `source` recompiles the graph, a change
   of gain/fader/law only never recompiles.
 - **Status** (`rack_play_status`, polled ~15 Hz like `live_status`):
-  `{ running, muted, device, fs, n, fps, requestedFs, rateFallback, frames, underruns, error,
+  `{ running, muted, device, fs, n, fps, requestedFs, rateFallback, frames, bufferedMs, latencyMs,
+     dropouts, underruns, underrunsStartup, underrunsDrain, underrunsXrun, realtimeDenied, error,
      mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns,
-            deviceRate, deviceChannels, deviceNote } }` — the capture fields are `None`/0
+            deviceRate, deviceChannels, deviceNote } }` — `underruns` sums the startup / drain /
+  xrun split (#49; drain stays 0 for a play thread that never drains) and `realtimeDenied` says
+  the backend refused the real-time promotion; the capture fields are `None`/0
   without a stream; `device` is the id the capture is open on and `deviceNote` carries the D7
   fallback or a stream error. `requestedFs` is the rate the snapshot asked for; when the output
   device runs a fallback rate (`rateFallback`), `fs` / `n` / `fps` describe the stream built at

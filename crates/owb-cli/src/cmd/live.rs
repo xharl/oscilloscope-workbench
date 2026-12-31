@@ -1270,7 +1270,9 @@ fn live_run(
 
     // Let the device finish what is queued, then report (the `owb play` teardown).
     // The queue may hold the lead (or the whole ring with a large `--lead-ms`),
-    // so the wait is sized from what is still queued.
+    // so the wait is sized from what is still queued. The stream is finished:
+    // silence from here on is the drain tail, not an xrun (issue #49).
+    sink.begin_drain();
     let queued_secs = sink.queued_samples() as f64 / (2.0 * f64::from(sink.sample_rate()));
     let drain_deadline = Instant::now() + Duration::from_secs_f64(queued_secs + 0.5);
     while sink.queued_samples() > 0 && Instant::now() < drain_deadline {
@@ -1279,7 +1281,7 @@ fn live_run(
     let errors = sink.stream_errors();
     let last_error = sink.last_error();
     let played = sink.samples_played();
-    let underruns = sink.underrun_samples();
+    let underruns = sink.underruns();
     let callbacks = sink.callbacks();
     sink.close();
 
@@ -1291,7 +1293,11 @@ fn live_run(
     let _ = writeln!(
         out,
         "owb project play: device {device_label}: {played} samples played in {callbacks} \
-         callbacks, {underruns} silence samples (startup/drain included)"
+         callbacks, {} silence samples (startup {}, drain {}, xrun {})",
+        underruns.total(),
+        underruns.startup,
+        underruns.drain,
+        underruns.xrun
     );
     let _ = writeln!(out, "{}", outcome.line());
     if let Some(fail) = failed {

@@ -391,6 +391,9 @@ fn play(args: &Args) -> Result<(), Fail> {
     }
     sink.flush()
         .map_err(|e| Fail::failed(format!("owb play: {e}")))?;
+    // The stream is finished: silence from here on is the drain tail, not an
+    // xrun (issue #49).
+    sink.begin_drain();
 
     // Let the device finish consuming what is queued (plus a small guard). The
     // ring is kept full now (ring-paced), so the wait is sized from what is
@@ -405,7 +408,7 @@ fn play(args: &Args) -> Result<(), Fail> {
     let errors = sink.stream_errors();
     let last_error = sink.last_error();
     let played = sink.samples_played();
-    let underruns = sink.underrun_samples();
+    let underruns = sink.underruns();
     let callbacks = sink.callbacks();
     let name = sink.device_name().to_string();
     let id = sink.device_id().to_string();
@@ -424,8 +427,12 @@ fn play(args: &Args) -> Result<(), Fail> {
         String::new()
     };
     println!(
-        "owb play: {name} ({id}) @ {device_rate} Hz stereo {format}{rate_note}, {total_frames} {frames_noun} x {n} samples x {} {passes_noun}, {secs:.3} s, played {played}/{expected_samples} samples in {callbacks} callbacks, silence {underruns} samples (incl. startup/drain)",
-        args.loops
+        "owb play: {name} ({id}) @ {device_rate} Hz stereo {format}{rate_note}, {total_frames} {frames_noun} x {n} samples x {} {passes_noun}, {secs:.3} s, played {played}/{expected_samples} samples in {callbacks} callbacks, silence {} samples (startup {}, drain {}, xrun {})",
+        args.loops,
+        underruns.total(),
+        underruns.startup,
+        underruns.drain,
+        underruns.xrun
     );
     if errors > 0 {
         return Err(Fail::failed(format!(
