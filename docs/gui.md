@@ -710,7 +710,7 @@ unchanged, the other 28 are additive.
 | `project_trigger` | `{ beat, trigger }` → `TriggerOutcome { kind: play\|hold\|resume, beat, cueIndex }`: the same semantics a live session applies, exposed as a per-row Fire button. |
 | `live_start` | `{ path, options }` → `LiveStatus` of the started run. Opens the project, OSC listener, MIDI port and device; errors name the failing input (dry-mode hint on a device failure; arm-timeout/dead-thread errors leave the status stopped). |
 | `live_stop` | no args → the last `LiveStatus` after stopping/joining the run. |
-| `live_status` | no args → `LiveStatus { running, dry, clock, quantise, bpm, device, music, mixShape, mixMusic, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, oscParams, oscIgnored, underruns, armed, recording, takeMoves, lastFire, scene, error }`. |
+| `live_status` | no args → `LiveStatus { running, dry, clock, quantise, bpm, device, music, mixShape, mixMusic, midiPort, oscPort, beat, cueIndex, cueName, beatInCue, totalBeats, playing, held, state, frames, silentFrames, oscMessages, lastMessage, oscParams, oscIgnored, underruns, underrunsStartup, underrunsDrain, underrunsXrun, latencyMs, realtimeDenied, armed, recording, takeMoves, lastFire, scene, error }`; `underruns` is device silence samples summed by cause (`underrunsStartup` / `underrunsDrain` / `underrunsXrun`), `latencyMs` is the ring fill plus the device lead (`OutputCallbackInfo` `playback − callback`; 0 in dry mode), and `realtimeDenied` says the backend refused the real-time promotion (issue #49). |
 | `live_arm` | `{ armed }` → the `LiveStatus` after the run applies it (its next frame). Arms/disarms the jack bay on the running transport. Error when no run is listening or the command times out. |
 | `live_record` | `{ armed }` → the post-command `LiveStatus` (its next frame). Arms/disarms the take recorder; a disarm publishes the take for `live_take` before the reply, so an immediate `live_take` sees it (issue #71). Error when no run is listening or the command times out. |
 | `live_fire` | `{ row }` → the `LiveStatus` after the run applies it (its next frame). Fires trigger row `row` on the run's quantise; a disarmed bay or a row past the end is reported in `lastFire`, not as an error (a live desk must not lose the run over a mis-click). |
@@ -729,7 +729,7 @@ unchanged, the other 28 are additive.
 | `rack_play_update` | `{ request: RackRequest }` → `RackPlayStatus`; coalesced snapshot update while playing. |
 | `rack_play_mute` | `{ muted: boolean }` → `RackPlayStatus`; live mute via the 5 ms ramp. |
 | `rack_play_stop` | no args → `Result<RackPlayStatus, String>`; stops and joins the thread. |
-| `rack_play_status` | no args → `RackPlayStatus { running, muted, dry, device, fs, n, fps, requestedFs, rateFallback, frame, frames, bufferedMs, latencyMs, dropouts, underruns, error, mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } … }`; `bufferedMs` is the ring fill and `latencyMs` the estimate (fill + the device lead); `requestedFs` is the rate the snapshot asked for and `rateFallback` says the device runs a fallback rate (`fs` / `n` / `fps` then describe the stream built at the device's rate, #39); the audio line and drawer poll it. |
+| `rack_play_status` | no args → `RackPlayStatus { running, muted, dry, device, fs, n, fps, requestedFs, rateFallback, frame, frames, bufferedMs, latencyMs, dropouts, underruns, underrunsStartup, underrunsDrain, underrunsXrun, realtimeDenied, error, mix: { source, gainA, gainB, xfade, law, file, device, bufferedMs, underruns, overruns } … }`; `bufferedMs` is the ring fill and `latencyMs` the estimate (fill + the device lead); `underruns` sums the three causes (`underrunsStartup` / `underrunsDrain` / `underrunsXrun`, #49 — drain stays 0 because the play thread never drains) and `realtimeDenied` says the backend refused the real-time promotion; `requestedFs` is the rate the snapshot asked for and `rateFallback` says the device runs a fallback rate (`fs` / `n` / `fps` then describe the stream built at the device's rate, #39); the audio line and drawer poll it. |
 | `set_fullscreen` | `{ fullscreen: boolean }` → `boolean` (the state set on the `main` webview window); error `main window not found` or `fullscreen: …`. |
 | `render_capabilities` | no args → `{ ffmpeg: boolean }` — whether an `ffmpeg` on `PATH` answers `-version`; checked when the Render sheet opens. |
 | `render_start` | `{ job: RenderJob }` → job id (`u64`). One `RenderJob`, tag `kind` with `deny_unknown_fields`: `{kind:'project', path, wav?, video?, png?, beat, res, fps, look, music?, mixShape?, mixMusic?}` or `{kind:'rack', request: RackRequest, frames, res, fps, look, profile, exposure?, bloom?, halo?, persistence?, wav?, video?}`. One job at a time; `fps` becomes the stream rate (`fps × samples per frame`: the document's budget, or the Rack `scan.samples`/`samples`) before the worker starts; the render runs on a cancel-flag thread. |
@@ -1069,10 +1069,20 @@ deleted only after every row had a new anchor.
   is `rack_play_status.latencyMs` = ring fill + the device lead from `OutputCallbackInfo`
   (`playback − callback`; `0` when the backend reports no timestamp), shown in the audio line as
   `· <ms> ms`; `bufferedMs` stays the ring fill alone. The device term is real-hardware only (no
-  output device in the headless environment — laptop row HW18 reads it), underruns are still one
-  counter covering startup, drain and xruns (#49), and the library's 682.7 ms default ring stays
-  for the ring-paced callers (`owb play`, `owb project play`, the SEQ live transport, which keep
-  the wall-clock lead). The output **rate** is settled before the frame is built (#39):
+  output device in the headless environment — laptop row HW18 reads it). The library's 682.7 ms
+  default ring stays for the ring-paced callers (`owb play`, `owb project play`, the SEQ live
+  transport, which keep the wall-clock lead). Underruns are split by cause since #49 —
+  `underrunsStartup` (callbacks before the producer's first write), `underrunsDrain` (after
+  `CpalSink::begin_drain`, which `owb play` / `owb project play` call before their drain wait) and
+  `underrunsXrun` (a primed producer that fell behind), with `underruns` their sum; the same
+  fields and `latencyMs` ride `LiveStatus`, and both statuses carry `realtimeDenied` — cpal's
+  `realtime` feature promotes the audio thread on Windows (MMCSS/`avrt`) and the sink's first
+  Linux callback asks for `SCHED_FIFO` 10 itself (needs `CAP_SYS_NICE` or an `RLIMIT_RTPRIO`
+  allowance; cpal's `realtime-dbus`/RTKit path is not used because it pulls the C `libdbus`
+  build dependency). A refusal is recorded there instead of failing the stream, and `false`
+  does not prove the thread is real-time (CoreAudio's HAL thread is managed by the OS and
+  reports nothing; the laptop row reads the number). The output **rate** is settled before the
+  frame is built (#39):
   `rack_play_start` asks the device (`CpalSink::negotiate_rate`) and a device that only runs
   48 kHz retargets the 96 kHz / 1600-sample request to 48 kHz / 800 (`N = fs_device / fps`, the
   same 60 fps) before the runner compiles, so the sink opens at that exact rate and no

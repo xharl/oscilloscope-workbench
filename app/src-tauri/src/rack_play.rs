@@ -34,7 +34,10 @@
 //! fallback rate), `frame` (the last rendered absolute frame index), `frames` (frames
 //! rendered since start), `bufferedMs` (device ring fill), `latencyMs` (estimated output
 //! latency: ring fill + the device's own lead from `OutputCallbackInfo`), `dropouts`
-//! (frames the sink refused), `underruns` (device underrun samples), `error` (a run that
+//! (frames the sink refused), `underruns` (device underrun samples) with the same
+//! samples split by cause in `underrunsStartup` / `underrunsDrain` / `underrunsXrun`
+//! (issue #49; drain stays 0 for a run that never drains), `realtimeDenied` (the backend
+//! refused the real-time promotion), `error` (a run that
 //! ended by itself) and the `mix` echo (`source`, `gainA` / `gainB` in dB, `xfade`, `law`,
 //! `file`, `device`, `bufferedMs`, `underruns`, `overruns`, `deviceRate`,
 //! `deviceChannels`, `deviceNote`).
@@ -74,7 +77,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use owb_audio::capture::CaptureSource;
-use owb_audio::cpal_sink::CpalSink;
+use owb_audio::cpal_sink::{CpalSink, UnderrunCounts};
 use owb_audio::device::{AudioSink, NullSink};
 use owb_audio::music::MusicBed;
 use owb_core::frame::Frame;
@@ -209,8 +212,22 @@ pub struct RackPlayStatus {
     pub latency_ms: f64,
     /// Frames the output sink refused because the ring was full (`0` in dry mode).
     pub dropouts: u64,
-    /// Device underrun samples since the run started (`0` in dry mode).
+    /// Device underrun samples since the run started (`0` in dry mode): all three
+    /// causes summed. Split in `underruns_startup` / `underruns_drain` /
+    /// `underruns_xrun` (issue #49).
     pub underruns: u64,
+    /// Underrun samples the callback filled before the first frame was queued
+    /// (device startup, issue #49).
+    pub underruns_startup: u64,
+    /// Underrun samples after the producer finished the stream (drain tail; `0`
+    /// for a continuous live run, which never drains).
+    pub underruns_drain: u64,
+    /// Underrun samples while a primed producer was late: real xruns (issue #49).
+    pub underruns_xrun: u64,
+    /// The backend refused the real-time priority promotion (`RealtimeDenied`): the
+    /// audio thread runs at normal priority. `false` in dry mode and on a backend
+    /// that did not attempt promotion (not proof the thread is real-time).
+    pub realtime_denied: bool,
     /// A run that ended by itself leaves its error here; a `rack_play_update` snapshot
     /// the runner refused (a bad bed path, an input device that cannot be opened) is
     /// reported here too while the last good request keeps playing. `None` while healthy.
@@ -237,6 +254,10 @@ impl Default for RackPlayStatus {
             latency_ms: 0.0,
             dropouts: 0,
             underruns: 0,
+            underruns_startup: 0,
+            underruns_drain: 0,
+            underruns_xrun: 0,
+            realtime_denied: false,
             error: None,
             mix: RackPlayMix::default(),
         }
@@ -956,6 +977,22 @@ impl RackRunner {
 // ---------------------------------------------------------------------------
 // Sink + thread
 
+/// The device telemetry one status snapshot carries, read from the sink: zeros
+/// in dry mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct SinkTelemetry {
+    /// Ring fill in milliseconds.
+    buffered_ms: f64,
+    /// Ring fill + the device's own lead (`playback - callback`).
+    latency_ms: f64,
+    /// Frames refused because the ring was full.
+    dropouts: u64,
+    /// Underrun samples split by cause (issue #49).
+    underruns: UnderrunCounts,
+    /// The backend refused the real-time promotion.
+    realtime_denied: bool,
+}
+
 /// The play loop's output: the real cpal device or the host-free null sink.
 enum RackSink {
     Dry(NullSink),
@@ -1004,10 +1041,28 @@ impl RackSink {
         }
     }
 
-    fn underruns(&self) -> u64 {
+    fn underruns(&self) -> UnderrunCounts {
         match self {
-            RackSink::Dry(_) => 0,
-            RackSink::Live(sink) => sink.underrun_samples(),
+            RackSink::Dry(_) => UnderrunCounts::default(),
+            RackSink::Live(sink) => sink.underruns(),
+        }
+    }
+
+    fn realtime_denied(&self) -> bool {
+        match self {
+            RackSink::Dry(_) => false,
+            RackSink::Live(sink) => sink.realtime_denied(),
+        }
+    }
+
+    /// Everything a status snapshot reports about the device.
+    fn telemetry(&self) -> SinkTelemetry {
+        SinkTelemetry {
+            buffered_ms: self.buffered_ms(),
+            latency_ms: self.latency_ms(),
+            dropouts: self.dropouts(),
+            underruns: self.underruns(),
+            realtime_denied: self.realtime_denied(),
         }
     }
 
@@ -1180,16 +1235,13 @@ fn rack_start_failure(error: &mpsc::RecvTimeoutError, timeout: Duration) -> Stri
     }
 }
 
-/// Build a status snapshot from the runner and the sink counters.
+/// Build a status snapshot from the runner and the sink telemetry.
 fn runner_status(
     runner: &RackRunner,
     running: bool,
     dry: bool,
     device: Option<String>,
-    buffered_ms: f64,
-    latency_ms: f64,
-    dropouts: u64,
-    underruns: u64,
+    sink: SinkTelemetry,
     error: Option<String>,
 ) -> RackPlayStatus {
     let mut mix = mix_echo(&runner.request, &runner.values_eff);
@@ -1224,10 +1276,14 @@ fn runner_status(
         rate_fallback: runner.rate_fallback(),
         frame: runner.last_frame,
         frames: runner.frames,
-        buffered_ms,
-        latency_ms,
-        dropouts,
-        underruns,
+        buffered_ms: sink.buffered_ms,
+        latency_ms: sink.latency_ms,
+        dropouts: sink.dropouts,
+        underruns: sink.underruns.total(),
+        underruns_startup: sink.underruns.startup,
+        underruns_drain: sink.underruns.drain,
+        underruns_xrun: sink.underruns.xrun,
+        realtime_denied: sink.realtime_denied,
         error,
         mix,
     }
@@ -1280,7 +1336,14 @@ fn rack_play_thread(
     };
     let dry = options.dry;
     let device = sink.device_label();
-    let startup = runner_status(&runner, true, dry, device.clone(), 0.0, 0.0, 0, 0, None);
+    let startup = runner_status(
+        &runner,
+        true,
+        dry,
+        device.clone(),
+        SinkTelemetry::default(),
+        None,
+    );
     publish_status(&shared, startup.clone());
     if ready.send(Ok(startup)).is_err() {
         // The command that asked for this run is gone: do not play on, and leave a
@@ -1291,10 +1354,7 @@ fn rack_play_thread(
             false,
             dry,
             device,
-            0.0,
-            0.0,
-            0,
-            0,
+            SinkTelemetry::default(),
             Some("rack: start canceled".to_string()),
         );
         publish_status(&shared, final_status);
@@ -1371,10 +1431,7 @@ fn rack_play_thread(
             true,
             dry,
             device.clone(),
-            sink.buffered_ms(),
-            sink.latency_ms(),
-            sink.dropouts(),
-            sink.underruns(),
+            sink.telemetry(),
             update_error.clone(),
         );
         status.muted = shared.muted.load(Ordering::Relaxed);
@@ -1392,14 +1449,9 @@ fn rack_play_thread(
             }
         }
     }
-    let buffered = sink.buffered_ms();
-    let latency = sink.latency_ms();
-    let dropouts = sink.dropouts();
-    let underruns = sink.underruns();
+    let telemetry = sink.telemetry();
     sink.close();
-    let mut final_status = runner_status(
-        &runner, false, dry, device, buffered, latency, dropouts, underruns, error,
-    );
+    let mut final_status = runner_status(&runner, false, dry, device, telemetry, error);
     final_status.muted = shared.muted.load(Ordering::Relaxed);
     publish_status(&shared, final_status);
     live.clear();
@@ -2056,10 +2108,7 @@ mod tests {
             true,
             false,
             Some("dev".into()),
-            0.0,
-            0.0,
-            0,
-            0,
+            SinkTelemetry::default(),
             None,
         );
         assert_eq!(status.fs, 48_000.0);
@@ -2082,7 +2131,7 @@ mod tests {
             RackRunner::prepare_at(request(base_values(), None), 0, None, None, None, Some(FS))
                 .expect("the 96 kHz run prepares");
         assert!(!at_rate.rate_fallback());
-        let status = runner_status(&at_rate, true, false, None, 0.0, 0.0, 0, 0, None);
+        let status = runner_status(&at_rate, true, false, None, SinkTelemetry::default(), None);
         assert_eq!(status.requested_fs, FS);
         assert!(!status.rate_fallback);
         assert_eq!(status.n, N);
@@ -2245,7 +2294,7 @@ mod tests {
         values.insert("mix.law".into(), 1.0);
         let req = request(values, Some(file_mix(&bed_file.text(), true)));
         let runner = RackRunner::prepare(req.clone(), 0).expect("prepare");
-        let status = runner_status(&runner, true, true, None, 0.0, 0.0, 0, 0, None);
+        let status = runner_status(&runner, true, true, None, SinkTelemetry::default(), None);
         assert!(status.muted);
         let echo = status.mix.clone();
         let law = match echo.law.as_str() {
@@ -2365,7 +2414,7 @@ mod tests {
             f1.xy.iter().all(|v| *v == 0.0),
             "a starved stream with B only is silence"
         );
-        let status = runner_status(&runner, true, true, None, 0.0, 0.0, 0, 0, None);
+        let status = runner_status(&runner, true, true, None, SinkTelemetry::default(), None);
         assert_eq!(status.mix.source, "stream");
         assert_eq!(status.mix.device_rate, Some(96_000));
         assert_eq!(status.mix.device_channels, Some(2));
@@ -2441,7 +2490,7 @@ mod tests {
         let req_none = request(values, None);
         runner.update(req_none).expect("the update is adopted");
         assert_eq!(runner.source, MixSource::None);
-        let status = runner_status(&runner, true, true, None, 0.0, 0.0, 0, 0, None);
+        let status = runner_status(&runner, true, true, None, SinkTelemetry::default(), None);
         assert_eq!(status.mix.source, "none");
         assert_eq!(status.mix.underruns, 0, "no capture is open any more");
         assert!(status.mix.device_rate.is_none());

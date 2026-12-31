@@ -5,9 +5,10 @@
 //! Z channel, so `Frame::z` is ignored). Frames written through [`AudioSink`]
 //! are queued into a wait-free SPSC ring ([`rtrb`]) and drained by the audio
 //! callback; the callback never allocates and never blocks. When the ring runs
-//! dry the callback emits silence (counted as `underrun_samples`, which
-//! includes device startup and the drain tail), so a late producer is audible as
-//! a gap rather than a stall or panic.
+//! dry the callback emits silence, counted by cause ([`UnderrunCounts`]: startup
+//! before the first write, drain after [`CpalSink::begin_drain`], and xrun for a
+//! primed producer that fell behind), so a late producer is audible as a gap
+//! rather than a stall or panic.
 //!
 //! This is the T-601 device binding: it fills the seam left by `audio-core`
 //! (`NullSink` remains the headless default). [`NullSink`] is still what
@@ -45,9 +46,25 @@
 //! and [`CpalSink::device_latency_ms`] (`playback − callback` from
 //! [`cpal::OutputCallbackInfo`], the device delay the backend reports; 0 when the
 //! backend reports none). Neither is observable before the first callback.
+//!
+//! # Realtime priority
+//!
+//! cpal's `realtime` feature is enabled, so the backend promotes its audio thread
+//! before the callback loop where the host implements it (MMCSS/`avrt` on Windows).
+//! Linux has no such step without cpal's `realtime-dbus` feature — that path pulls
+//! the C `libdbus` build dependency, so the sink does it itself: the first callback
+//! calls `pthread_setschedparam(SCHED_FIFO, 10)` on the device thread, which the
+//! kernel grants where the process has `CAP_SYS_NICE` or an `RLIMIT_RTPRIO`
+//! allowance (`@audio - rtprio` limits.conf) and refuses otherwise. RTKit is not
+//! used. A refusal arrives as [`cpal::ErrorKind::RealtimeDenied`] on the hosts
+//! cpal promotes, or as the failed `SCHED_FIFO` call on Linux; either way it is
+//! recorded ([`CpalSink::realtime_denied`]) and never counted as a stream error —
+//! the stream still plays at normal priority. No refusal is not proof of promotion
+//! (a platform that manages its own audio threads, like CoreAudio's HAL thread,
+//! reports nothing).
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -103,13 +120,140 @@ pub struct RateChoice {
 struct StreamStats {
     callbacks: AtomicU64,
     samples_played: AtomicU64,
-    underrun_samples: AtomicU64,
+    /// Silence before the producer queued its first sample (device startup).
+    startup_silence: AtomicU64,
+    /// Silence after [`CpalSink::begin_drain`] (a finished stream's tail).
+    drain_silence: AtomicU64,
+    /// Silence while a primed, non-draining producer was late: a real xrun.
+    xrun_silence: AtomicU64,
     stream_errors: AtomicU64,
     rejected_full: AtomicU64,
     /// Largest callback block seen, in frames (one device period).
     block_frames: AtomicU64,
     /// Device lead of the latest callback, nanoseconds (`playback − callback`).
     device_lead_ns: AtomicU64,
+    /// The producer has queued at least one sample since `open`: silence after
+    /// this is not startup.
+    primed: AtomicBool,
+    /// The producer finished the stream ([`CpalSink::begin_drain`]): silence
+    /// after this is the drain tail, not an xrun.
+    draining: AtomicBool,
+    /// The backend refused the real-time priority promotion (`RealtimeDenied`).
+    rt_denied: AtomicBool,
+    /// The one-shot real-time promotion has been attempted on the device thread.
+    rt_attempted: AtomicBool,
+}
+
+/// Where one underrun's silence came from, decided from the producer's state
+/// when the callback found the ring empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SilenceCause {
+    /// Before the first sample was ever queued: the device started and the
+    /// producer had not written yet.
+    Startup,
+    /// After [`CpalSink::begin_drain`]: the tail of a finished stream.
+    Drain,
+    /// A primed, non-draining producer fell behind the device: a real xrun.
+    Xrun,
+}
+
+/// True when a cpal stream error is a refused real-time promotion rather than a
+/// stream failure: the device still plays, just at normal priority (issue #49).
+fn is_realtime_denial(err: &cpal::Error) -> bool {
+    err.kind() == cpal::ErrorKind::RealtimeDenied
+}
+
+/// `SCHED_FIFO` priority the sink asks for on Linux (1..=99, matching the RTKit
+/// default priority; a priority inside any sane `rtprio` allowance).
+const LINUX_RT_PRIORITY: i32 = 10;
+
+/// Clamp a requested priority into the `SCHED_FIFO` range `1..=99`.
+fn clamp_rt_priority(priority: i32) -> i32 {
+    priority.clamp(1, 99)
+}
+
+/// Promote the calling thread to `SCHED_FIFO` at `priority` on Linux. Returns
+/// `true` when the thread is real-time afterwards (promoted here, or already
+/// `SCHED_FIFO` / `SCHED_RR`), `false` when the kernel refused it (no
+/// `CAP_SYS_NICE` and no `RLIMIT_RTPRIO` allowance) — the caller records the
+/// refusal and the stream plays on at normal priority.
+#[cfg(target_os = "linux")]
+fn promote_current_thread_to_fifo(priority: i32) -> bool {
+    // SAFETY: `pthread_self()` is always valid, and the `sched_param` structs are
+    // zero-initialised before use; `pthread_setschedparam` reads only them.
+    unsafe {
+        let mut policy = 0;
+        let mut param: libc::sched_param = std::mem::zeroed();
+        if libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0
+            && (policy == libc::SCHED_FIFO || policy == libc::SCHED_RR)
+        {
+            return true;
+        }
+        let mut want: libc::sched_param = std::mem::zeroed();
+        want.sched_priority = clamp_rt_priority(priority);
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_FIFO, &want) == 0
+    }
+}
+
+/// One-shot real-time promotion of the device thread from inside the callback
+/// (the thread cpal spawned *is* the audio thread). Linux does the `SCHED_FIFO`
+/// call here; on the hosts whose backend already promoted the thread before the
+/// loop (Windows via cpal's `realtime` feature) this is a no-op that reports
+/// success.
+fn promote_device_thread() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        promote_current_thread_to_fifo(LINUX_RT_PRIORITY)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+/// Classify a callback's silence from the producer state: startup until the
+/// first write, drain once the producer finished, else a real xrun.
+fn classify_silence(primed: bool, draining: bool) -> SilenceCause {
+    if !primed {
+        SilenceCause::Startup
+    } else if draining {
+        SilenceCause::Drain
+    } else {
+        SilenceCause::Xrun
+    }
+}
+
+/// Silence samples the device filled because the ring was empty, split by cause
+/// (issue #49). Their sum is [`CpalSink::underrun_samples`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnderrunCounts {
+    /// Device startup: the callback ran before the producer's first write.
+    pub startup: u64,
+    /// Drain tail: the callback emptied a stream after [`CpalSink::begin_drain`].
+    pub drain: u64,
+    /// Real xruns: a primed, not-draining producer fell behind the device.
+    pub xrun: u64,
+}
+
+impl UnderrunCounts {
+    /// All three causes summed.
+    pub fn total(&self) -> u64 {
+        self.startup
+            .saturating_add(self.drain)
+            .saturating_add(self.xrun)
+    }
+}
+
+impl StreamStats {
+    /// Add `samples` of callback silence to the counter for `cause`.
+    fn record_silence(&self, cause: SilenceCause, samples: u64) {
+        let slot = match cause {
+            SilenceCause::Startup => &self.startup_silence,
+            SilenceCause::Drain => &self.drain_silence,
+            SilenceCause::Xrun => &self.xrun_silence,
+        };
+        slot.fetch_add(samples, Ordering::Relaxed);
+    }
 }
 
 /// cpal-backed [`AudioSink`] (ALSA on Linux, WASAPI/CoreAudio elsewhere via cpal).
@@ -436,12 +580,23 @@ impl CpalSink {
         self.stats.samples_played.load(Ordering::Relaxed)
     }
 
-    /// Samples the callback filled with silence because the ring was empty.
-    ///
-    /// Includes device startup (before the producer's first write) and the
-    /// drain tail after the last frame — not only mid-stream underruns.
+    /// Samples the callback filled with silence because the ring was empty, as
+    /// a total. The sum of [`underruns`](Self::underruns); kept for callers
+    /// that only want one number.
     pub fn underrun_samples(&self) -> u64 {
-        self.stats.underrun_samples.load(Ordering::Relaxed)
+        self.underruns().total()
+    }
+
+    /// Silence samples the callback filled because the ring was empty, split by
+    /// cause (issue #49): device **startup** before the first write, **drain**
+    /// after [`begin_drain`](Self::begin_drain), and **xrun** while a primed
+    /// producer was late. A live run that never drains has `drain = 0`.
+    pub fn underruns(&self) -> UnderrunCounts {
+        UnderrunCounts {
+            startup: self.stats.startup_silence.load(Ordering::Relaxed),
+            drain: self.stats.drain_silence.load(Ordering::Relaxed),
+            xrun: self.stats.xrun_silence.load(Ordering::Relaxed),
+        }
     }
 
     /// Stream error callbacks observed.
@@ -467,6 +622,23 @@ impl CpalSink {
     /// 0 as unknown, not as zero latency.
     pub fn device_latency_ms(&self) -> f64 {
         self.stats.device_lead_ns.load(Ordering::Relaxed) as f64 / 1_000_000.0
+    }
+
+    /// `true` when the backend refused the real-time priority promotion
+    /// (`cpal::ErrorKind::RealtimeDenied`): the stream plays at normal priority.
+    /// `false` does not prove the thread is real-time — a backend that did not
+    /// attempt promotion (or the `owb-gui` dry sink) reports nothing.
+    pub fn realtime_denied(&self) -> bool {
+        self.stats.rt_denied.load(Ordering::Relaxed)
+    }
+
+    /// Mark the stream as finished: silence from now on is the drain tail, not
+    /// an xrun. Call it after the last [`write`](AudioSink::write) / [`flush`]
+    /// and before waiting for the ring to empty (`owb play`, `owb project play`);
+    /// a continuous live run never calls it and keeps classifying late silence
+    /// as xruns.
+    pub fn begin_drain(&mut self) {
+        self.stats.draining.store(true, Ordering::Release);
     }
 
     /// Most recent stream error text, if any.
@@ -561,6 +733,7 @@ impl CpalSink {
             }
         }
         self.scratch.clear();
+        self.stats.primed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -622,6 +795,14 @@ impl CpalSink {
                 config,
                 move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                     stats.callbacks.fetch_add(1, Ordering::Relaxed);
+                    // Issue #49: put the device thread in real-time class once, where
+                    // the platform allows it. Windows was promoted by cpal before the
+                    // loop; on Linux this is the SCHED_FIFO call. A refusal is recorded
+                    // (the status carries `realtimeDenied`) and the stream plays on.
+                    if !stats.rt_attempted.swap(true, Ordering::AcqRel) && !promote_device_thread()
+                    {
+                        stats.rt_denied.store(true, Ordering::Relaxed);
+                    }
                     // Latency telemetry: the block is one device period (channels are
                     // always 2 here), and the backend's `playback − callback` is the
                     // device delay (ALSA: queued buffer + hardware). The lead is stored
@@ -639,6 +820,13 @@ impl CpalSink {
                         let lead = u64::try_from(lead).unwrap_or(u64::MAX);
                         stats.device_lead_ns.store(lead, Ordering::Relaxed);
                     }
+                    // Where any silence in this block belongs (issue #49): read
+                    // the producer's state once per block — startup before the
+                    // first write, drain after `begin_drain`, else a real xrun.
+                    let cause = classify_silence(
+                        stats.primed.load(Ordering::Acquire),
+                        stats.draining.load(Ordering::Acquire),
+                    );
                     let mut under: u64 = 0;
                     let mut played: u64 = 0;
                     for sample in data.iter_mut() {
@@ -660,10 +848,17 @@ impl CpalSink {
                         stats.samples_played.fetch_add(played, Ordering::Relaxed);
                     }
                     if under > 0 {
-                        stats.underrun_samples.fetch_add(under, Ordering::Relaxed);
+                        stats.record_silence(cause, under);
                     }
                 },
                 move |err: cpal::Error| {
+                    // A refused real-time promotion is not a stream failure: the
+                    // device still plays, just at normal priority. Record it so a
+                    // status can say so instead of flagging the stream as broken.
+                    if is_realtime_denial(&err) {
+                        err_stats.rt_denied.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     err_stats.stream_errors.fetch_add(1, Ordering::Relaxed);
                     if let Ok(mut slot) = last_error.lock() {
                         *slot = Some(format!("{err}"));
@@ -830,6 +1025,8 @@ impl AudioSink for CpalSink {
             // The chunk has been queued: drop it from the scratch, or `flush` would see it
             // as a pending tail and push the last chunk again instead of the converter's.
             self.scratch.clear();
+            // The producer is primed: silence from here is an xrun, not startup.
+            self.stats.primed.store(true, Ordering::Release);
             self.written += 1;
             return Ok(());
         }
@@ -843,6 +1040,8 @@ impl AudioSink for CpalSink {
                 return Err("CpalSink: ring push failed unexpectedly".to_string());
             }
         }
+        // The producer is primed: silence from here is an xrun, not startup.
+        self.stats.primed.store(true, Ordering::Release);
         self.written += 1;
         Ok(())
     }
@@ -1138,6 +1337,152 @@ mod tests {
         let sink = CpalSink::new();
         assert_eq!(sink.block_frames(), 0);
         assert_eq!(sink.device_latency_ms(), 0.0);
+        assert_eq!(sink.underruns(), UnderrunCounts::default());
+        assert_eq!(sink.underrun_samples(), 0);
+        assert!(!sink.realtime_denied());
+    }
+
+    /// Silence is classified from the producer's state, not lumped (issue #49):
+    /// startup before the first write, drain once `begin_drain` was called, a
+    /// real xrun for a primed producer that fell behind.
+    #[test]
+    fn silence_is_classified_startup_drain_or_xrun() {
+        assert_eq!(classify_silence(false, false), SilenceCause::Startup);
+        assert_eq!(classify_silence(false, true), SilenceCause::Startup);
+        assert_eq!(classify_silence(true, false), SilenceCause::Xrun);
+        assert_eq!(classify_silence(true, true), SilenceCause::Drain);
+        let c = UnderrunCounts {
+            startup: 8,
+            drain: 32,
+            xrun: 4,
+        };
+        assert_eq!(c.total(), 44);
+        assert_eq!(UnderrunCounts::default().total(), 0);
+    }
+
+    /// The sink's counters are fed through the same entry points the callback
+    /// uses: each cause lands in its own bucket, `underrun_samples()` is their
+    /// sum (the pre-#49 single counter), and `begin_drain` moves the stream from
+    /// xrun to drain. Host-free — the device-gated test below proves the
+    /// callback itself reaches these counters.
+    #[test]
+    fn underrun_counters_split_by_cause_and_sum() {
+        let mut sink = CpalSink::new();
+        assert_eq!(sink.underruns(), UnderrunCounts::default());
+        assert_eq!(sink.underrun_samples(), 0);
+        let cause = |sink: &CpalSink| {
+            classify_silence(
+                sink.stats.primed.load(Ordering::Acquire),
+                sink.stats.draining.load(Ordering::Acquire),
+            )
+        };
+        // Nothing written yet: silence is startup.
+        let c = cause(&sink);
+        sink.stats.record_silence(c, 64);
+        // Primed, not draining: silence is an xrun.
+        sink.stats.primed.store(true, Ordering::Release);
+        let c = cause(&sink);
+        sink.stats.record_silence(c, 100);
+        // The producer finished: silence is the drain tail.
+        sink.begin_drain();
+        let c = cause(&sink);
+        sink.stats.record_silence(c, 32);
+
+        assert_eq!(
+            sink.underruns(),
+            UnderrunCounts {
+                startup: 64,
+                drain: 32,
+                xrun: 100,
+            }
+        );
+        assert_eq!(sink.underrun_samples(), 196);
+    }
+
+    /// A refused real-time promotion is recognised by kind so the stream keeps
+    /// playing at normal priority instead of being flagged as failed; any other
+    /// cpal error stays a stream error.
+    #[test]
+    fn realtime_denied_error_is_not_a_stream_failure() {
+        let denial = cpal::Error::new(cpal::ErrorKind::RealtimeDenied);
+        assert!(is_realtime_denial(&denial));
+        assert!(!is_realtime_denial(&cpal::Error::new(
+            cpal::ErrorKind::Xrun
+        )));
+        assert!(!is_realtime_denial(&cpal::Error::new(
+            cpal::ErrorKind::DeviceNotAvailable
+        )));
+    }
+
+    /// The Linux promotion asks for a priority inside the `SCHED_FIFO` range and
+    /// clamps a bad value instead of failing the call; the promotion helper itself
+    /// returns a verdict without panicking on whatever privileges the test runner
+    /// has (granted → real-time, refused → false, never a crash).
+    #[test]
+    fn realtime_priority_is_clamped_and_reported_not_panicking() {
+        assert_eq!(clamp_rt_priority(LINUX_RT_PRIORITY), LINUX_RT_PRIORITY);
+        assert_eq!(clamp_rt_priority(0), 1);
+        assert_eq!(clamp_rt_priority(-5), 1);
+        assert_eq!(clamp_rt_priority(200), 99);
+        // Whatever the environment grants, the call answers a bool.
+        let _verdict: bool = promote_device_thread();
+    }
+
+    /// On a real device (issue #49): callbacks before the first write are
+    /// startup silence; silence after `begin_drain` is the drain tail; a run
+    /// that wrote and played never reports a real xrun. Skips without a device.
+    #[test]
+    fn cpal_device_underruns_split_startup_and_drain() {
+        let _device_guard = device_guard();
+        if !device_available() {
+            eprintln!("skipping cpal_device_underruns_split_startup_and_drain: no device");
+            return;
+        }
+        let mut sink = CpalSink::new().with_ring_ms(100.0);
+        sink.open(48_000.0, 2).expect("open");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while sink.callbacks() < 3 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(sink.callbacks() >= 3, "callbacks must run before any write");
+        let startup = sink.underruns();
+        assert!(
+            startup.startup > 0,
+            "silence before the first write is startup: {startup:?}"
+        );
+        assert_eq!(
+            startup.xrun, 0,
+            "no producer yet is not an xrun: {startup:?}"
+        );
+        assert_eq!(startup.drain, 0, "not draining yet: {startup:?}");
+
+        let before = sink.callbacks();
+        sink.write(&frame(0, 1_600, 0.1)).expect("write frame");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while sink.samples_played() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(sink.samples_played() > 0, "the frame must reach the device");
+        sink.begin_drain();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while sink.callbacks() < before + 12 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let after = sink.underruns();
+        assert!(
+            after.drain > 0,
+            "silence after begin_drain is drain: {after:?}"
+        );
+        assert_eq!(after.xrun, 0, "the written frame must not xrun: {after:?}");
+        assert!(after.startup >= startup.startup, "{after:?}");
+        eprintln!(
+            "underruns: startup {} drain {} xrun {} · realtime_denied {}",
+            after.startup,
+            after.drain,
+            after.xrun,
+            sink.realtime_denied()
+        );
+        sink.close();
     }
 
     #[test]

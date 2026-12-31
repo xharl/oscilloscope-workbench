@@ -6,6 +6,31 @@ All notable changes to Oscilloscope Workbench. Dates are UTC.
 
 ### Changed
 
+- **Latency and glitch telemetry: underruns split by cause, status `latencyMs` everywhere, audio
+  thread promoted to real-time where the platform allows (issue #49)** — `CpalSink` counted
+  every callback silence sample in one `underrun_samples` counter, so device startup, the drain
+  tail and real mid-stream xruns were indistinguishable. The callback now classifies its silence
+  from the producer's state, read once per block: **startup** before the first successful `write`
+  / `flush`, **drain** after the new `CpalSink::begin_drain()` (`owb play` and `owb project play`
+  call it after the last write / flush, before their drain wait), and **xrun** while a primed
+  producer was late. New `CpalSink::underruns() -> UnderrunCounts { startup, drain, xrun }`
+  (`underrun_samples()` is their sum, kept for existing callers); the CLI summary lines print
+  the three counts. `RackPlayStatus` and `LiveStatus` carry `underrunsStartup` /
+  `underrunsDrain` / `underrunsXrun` next to `underruns`, and `LiveStatus` gains `latencyMs` (ring
+  fill + the device lead from `OutputCallbackInfo`, computed like the Rack's `latencyMs`, #35).
+  cpal is built with the `realtime` feature (Windows: MMCSS/`avrt` before the callback loop);
+  on Linux — where cpal's own path needs the `realtime-dbus` feature and its C `libdbus` build
+  dependency, which this repo does not take — the sink's first callback calls
+  `pthread_setschedparam(SCHED_FIFO, 10)` on the device thread itself, granted where the
+  process has `CAP_SYS_NICE` or an `RLIMIT_RTPRIO` allowance. A refused promotion
+  (`ErrorKind::RealtimeDenied`, or the failed `SCHED_FIFO` call) is recorded in
+  `CpalSink::realtime_denied()` / status `realtimeDenied` and **not** counted as a stream error
+  (the stream still plays at normal priority). Tests:
+  `silence_is_classified_startup_drain_or_xrun`,
+  `underrun_counters_split_by_cause_and_sum`, `realtime_denied_error_is_not_a_stream_failure`,
+  `realtime_priority_is_clamped_and_reported_not_panicking` and the device-gated
+  `cpal_device_underruns_split_startup_and_drain` (skips without a device; the real number is
+  laptop row HW20). `docs/gui.md`, `docs/rack-mixer.md`, `docs/laptop-test.md` updated.
 - **Morph correspondence: exact assignment, composite cost, plan keyed on topology (issue
   #42)** — `owb-geom::morph`: `Auto`'s stroke matching is a minimum-cost assignment
   (Hungarian / shortest augmenting path) on a composite pairing cost — squared centroid

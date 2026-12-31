@@ -7,9 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-cpal = "0.18.2"
+cpal = { version = "0.18.2", features = ["realtime"] }
 # the music bed decode (24-bit PCM / float stereo WAV)
 hound = "3.5.1"
 owb-core = { workspace = true }
 owb-dsp = { workspace = true }
 rtrb = "0.4.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# SCHED_FIFO promotion of the audio callback thread (issue #49); pure extern bindings.
+libc = "0.2"
